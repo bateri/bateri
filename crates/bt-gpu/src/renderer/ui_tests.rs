@@ -423,6 +423,90 @@ fn a_soft_edge_and_round_corners_both_cut_what_a_clip_holds() {
     );
 }
 
+/// A clip that is a strip of a box whose corners are rounded: the rectangle is the strip (10 wide, at
+/// the left of the box, as the gutter of a rounded editor is), the corners are those of the box (8, 8,
+/// 32, 32) by 12.
+fn strip_of_a_round_box() -> UiClip {
+    UiClip {
+        rect: UiRect::new(8.0, 8.0, 10.0, 32.0),
+        round: Some(UiRound {
+            rect: UiRect::new(8.0, 8.0, 32.0, 32.0),
+            radii: [12.0; 4],
+        }),
+        fade: None,
+    }
+}
+
+#[test]
+fn a_clip_that_is_a_strip_of_a_rounded_box_is_cut_by_the_curve_of_the_box_and_by_the_strip() {
+    let clear = (0x1a, 0x1c, 0x21);
+    let mut list = UiList::new();
+    list.quad(
+        UiQuad::new(UiRect::new(0.0, 0.0, 64.0, 64.0))
+            .fill(tint(WHITE, 1.0))
+            .clipped(strip_of_a_round_box()),
+    );
+    let pixels = paint(MIDTONE, &list);
+    // The corners at the strip's left are the box's: cut, though the strip's own are square.
+    for corner in [(8, 8), (8, 39)] {
+        let seen = at(&pixels, corner.0, corner.1);
+        assert!(
+            near(seen, clear, 1),
+            "the corner {corner:?} is cut: {seen:?}"
+        );
+    }
+    // The strip is filled along the box's edge and in the middle, and ends where the strip does,
+    // inside the box and not at the box's edge.
+    for inside in [(8, 24), (12, 24), (17, 24), (17, 12), (17, 36)] {
+        assert_eq!(
+            at(&pixels, inside.0, inside.1),
+            (255, 255, 255),
+            "{inside:?}"
+        );
+    }
+    for past in [(18, 24), (24, 24), (30, 12)] {
+        let seen = at(&pixels, past.0, past.1);
+        assert!(near(seen, clear, 1), "{past:?} is past the strip: {seen:?}");
+    }
+    assert!(near(at(&pixels, 7, 24), clear, 1));
+}
+
+#[test]
+fn text_is_cut_by_the_curve_of_a_rounded_box_and_by_the_strip_of_it_that_is_the_clip() {
+    if !proportional() {
+        return;
+    }
+    let r = renderer();
+    let font = r
+        .ui_font(&style(Family::System, 32.0, 400))
+        .expect("the system face opens");
+    let line = r.ui_shape(font, "HHHHHH").expect("shapes");
+    let whole = UiRect::new(0.0, 0.0, SHEET as f32, SHEET as f32);
+    let ink = |clip: UiClip, region: (usize, usize, usize, usize)| {
+        let mut list = UiList::new();
+        r.ui_text_clipped(&mut list, &line, [4.0, 4.0], tint(WHITE, 1.0), clip);
+        let pixels = r.render_ui_offscreen(SHEET as u32, BACKGROUND, &list);
+        ink_box(&pixels, (0, 0, 0), region)
+    };
+    // A circle in the sheet leaves its corners out, and the strip of it that clips is the left 40
+    // pixels: the first letter's top left is in a corner of the circle, and nothing is past the strip.
+    let strip = UiClip {
+        rect: UiRect::new(0.0, 0.0, 40.0, SHEET as f32),
+        round: Some(UiRound {
+            rect: whole,
+            radii: [64.0; 4],
+        }),
+        fade: None,
+    };
+    assert_eq!(
+        ink(strip, (0, 0, 16, 16)),
+        None,
+        "the corner is the circle's"
+    );
+    let (_, _, right, _) = ink(strip, (0, 0, SHEET, SHEET)).expect("the strip has ink");
+    assert!(right < 40, "nothing past the strip: {right}");
+}
+
 #[test]
 fn an_image_thins_out_at_the_soft_edge_of_its_clip() {
     let r = renderer();

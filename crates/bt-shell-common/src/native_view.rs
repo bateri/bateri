@@ -1098,6 +1098,42 @@ mod tests {
         );
     }
 
+    /// The clip of a strip of a box with round corners (the gutter of a rounded editor, the band of
+    /// the line the caret is in): the rectangle that cuts is smaller than the box whose corners are
+    /// cut, and the box that fades is neither.
+    fn strip_clip() -> Clip {
+        Clip {
+            rect: Rect::new(2.0, 2.0, 20.0, 196.0),
+            round: Some(Round {
+                rect: Rect::new(0.0, 0.0, 100.0, 200.0),
+                radii: [8.0; 4],
+            }),
+            fade: None,
+        }
+        .faded(Rect::new(4.0, 2.0, 60.0, 196.0), [0.0, 0.0, 10.0, 0.0])
+    }
+
+    #[test]
+    fn a_clip_whose_rectangle_is_smaller_than_its_rounded_box_goes_to_the_renderer_with_each_where_it_is()
+     {
+        let seen = clip_at(strip_clip(), (3.0, 32.0));
+        assert_eq!(seen.rect, UiRect::new(5.0, 34.0, 20.0, 196.0));
+        assert_eq!(
+            seen.round,
+            Some(UiRound {
+                rect: UiRect::new(3.0, 32.0, 100.0, 200.0),
+                radii: [8.0; 4],
+            })
+        );
+        assert_eq!(
+            seen.fade,
+            Some(UiFade {
+                rect: UiRect::new(7.0, 34.0, 60.0, 196.0),
+                widths: [0.0, 0.0, 10.0, 0.0],
+            })
+        );
+    }
+
     #[test]
     fn a_clip_goes_to_the_renderer_with_its_soft_edge_moved_by_the_origin_and_its_widths_as_they_are()
      {

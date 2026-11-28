@@ -59,10 +59,11 @@ use objc2_app_kit::{
     NSAccessibilityTableRole, NSAccessibilityTextAreaRole, NSAccessibilityValueChangedNotification,
     NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType, NSColor, NSControl,
     NSEvent, NSEventModifierFlags, NSEventType, NSFocusRingType, NSFont,
-    NSFontDescriptorSymbolicTraits, NSLayoutManager, NSLayoutManagerDelegate, NSLineBreakMode,
-    NSResponder, NSScrollView, NSScroller, NSScrollerPart, NSScrollerStyle, NSSecureTextField,
-    NSText, NSTextContainer, NSTextField, NSTextStorage, NSTextView, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindow, NSWindowStyleMask,
+    NSFontDescriptorSymbolicTraits, NSFontTraitsAttribute, NSFontWeightTrait, NSLayoutManager,
+    NSLayoutManagerDelegate, NSLineBreakMode, NSResponder, NSScrollView, NSScroller,
+    NSScrollerPart, NSScrollerStyle, NSSecureTextField, NSText, NSTextContainer, NSTextField,
+    NSTextStorage, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+    NSWindowStyleMask,
 };
 use objc2_core_foundation::CGFloat;
 use objc2_foundation::{
@@ -305,7 +306,8 @@ impl PageFields {
         // font, which a field that says nothing of its text is set in; the others are measured as the
         // page's outline names them ([`PageFields::apply`]).
         let own = default_font(zoom);
-        line.restart(&own, line_of(pane.mtm(), family.as_deref(), &own));
+        let (height, baseline) = line_of(pane.mtm(), family.as_deref(), &own);
+        line.restart(&own, height, baseline);
         Rc::new(Self {
             pane: WeakId::new(pane),
             host,
@@ -339,10 +341,8 @@ impl PageFields {
         let mut measured = false;
         for said in &outline.fields {
             if !self.line.knows(&said.font) {
-                self.line.set(
-                    &said.font,
-                    line_of(pane.mtm(), self.family.as_deref(), &said.font),
-                );
+                let (height, baseline) = line_of(pane.mtm(), self.family.as_deref(), &said.font);
+                self.line.set(&said.font, height, baseline);
                 measured = true;
             }
         }
@@ -821,8 +821,8 @@ impl PageFields {
             // Every font of the page is another size now: the page's own is said again, and the
             // others are measured as the outline brings them.
             let own = default_font(zoom);
-            self.line
-                .restart(&own, line_of(pane.mtm(), self.family.as_deref(), &own));
+            let (height, baseline) = line_of(pane.mtm(), self.family.as_deref(), &own);
+            self.line.restart(&own, height, baseline);
         }
     }
 
@@ -1191,8 +1191,9 @@ fn lines_natural_line(text: &PageLinesText) -> f64 {
     }
 }
 
-/// The line of a text field's cell in `family` at `size`, and where its baseline stands in it:
-/// what a field of lines is laid out in, so that the two stand alike in every face.
+/// The line of a text field's cell in `family` at `size`, and where AppKit's own baseline stands in
+/// it: what a field of lines is laid out in, so that the two stand alike in every face (its first
+/// baseline is [`baseline_in`], and its hint, a text field's cell, is put that much off AppKit's).
 fn cell_line(mtm: MainThreadMarker, family: Option<&str>, font: &Font) -> (f64, f64) {
     let probe = field_of(mtm, FieldKind::Line, Weak::new(), family, font);
     let line = probe.line_height();
@@ -1347,6 +1348,10 @@ pub(crate) struct PageTextFieldIvars {
     /// the field has no place yet, and its text view's own lines stand.
     line: Cell<f64>,
     baseline: Cell<f64>,
+    /// How far lower the first line's baseline stands in a field of lines than where a hint (a text
+    /// field's cell, which draws at AppKit's own baseline) draws its own: the hint is put that far
+    /// lower, so that it stands on the line the typed text will.
+    hint_drop: Cell<f64>,
     /// How far a field of lines' text stands in from the edges of its box (the padding box: what the
     /// scroll view shows), `[left, top, right, bottom]` in points, the page's: a text view insets
     /// by one size on both sides, which is not what the page lays out ([`PageLinesText`]).
@@ -1769,9 +1774,10 @@ define_class!(
 
     unsafe impl NSLayoutManagerDelegate for PageLinesText {
         /// Every line of the text is as tall as the page was told a line is, with its baseline where
-        /// a text field's cell has it: a text view's line is the font's with its leading left out,
-        /// which is the cell's in some faces and a point less in others, and rows are laid out as
-        /// that many of the page's lines.
+        /// the page was told the words of a field stand ([`baseline_in`], not AppKit's own for the
+        /// cell: the hint, which is the cell's, is put that far off to stand on it): a text view's
+        /// line is the font's with its leading left out, which is the cell's in some faces and a
+        /// point less in others, and rows are laid out as that many of the page's lines.
         #[unsafe(method(layoutManager:shouldSetLineFragmentRect:lineFragmentUsedRect:baselineOffset:inTextContainer:forGlyphRange:))]
         unsafe fn should_set_line_fragment(
             &self,
@@ -2530,19 +2536,36 @@ fn terminal(points: f64) -> Font {
     }
 }
 
-/// How tall one line of a field set in `font` is, in the host's points: the line of the very cell a
-/// page's field is drawn with (a field made as a page's, which nobody sees), at the size the field is
-/// set in. The line of a face is not in proportion to its size (Monaco's 12.5 points has 16, its 25
-/// has 31), so it is asked of AppKit for each font, not scaled. A field of text and a field of lines
-/// each have theirs (the cell's and the text view's, which agree in the faces tried:
-/// `field_problems`); the page is told the taller, so that no box of rows is shorter than the lines it
-/// holds.
-pub(crate) fn line_of(mtm: MainThreadMarker, family: Option<&str>, font: &Font) -> f32 {
+/// How one line of a field set in `font` stands, in the host's points: how tall it is, and how far
+/// below its top the baseline of its words is.
+///
+/// The height is the line of the very cell a page's field is drawn with (a field made as a page's,
+/// which nobody sees), at the size the field is set in. The line of a face is not in proportion to its
+/// size (Monaco's 12.5 points has 16, its 25 has 31), so it is asked of AppKit for each font, not
+/// scaled. A field of text and a field of lines each have theirs (the cell's and the text view's,
+/// which agree in the faces tried: `field_problems`); the page is told the taller, so that no box of
+/// rows is shorter than the lines it holds.
+///
+/// The baseline is where the pane draws the words ([`baseline_in`]), so that a row of the page that
+/// stands its children on a baseline stands the field's words on its label's.
+pub(crate) fn line_of(mtm: MainThreadMarker, family: Option<&str>, font: &Font) -> (f32, f32) {
     let line = [FieldKind::Line, FieldKind::Lines]
         .into_iter()
         .map(|kind| field_of(mtm, kind, Weak::new(), family, font).line_height())
         .fold(0.0, f64::max);
-    line as f32
+    let baseline = baseline_in(line, &face(family, font));
+    (line as f32, baseline as f32)
+}
+
+/// How far below the top of a line of `line` points the baseline of the words set in `face` is, as
+/// the pane draws them: a field of one line stands its capitals centred on the middle of its text box
+/// ([`text_top`]), which is the middle of its line, so half a line and half a capital down; a field
+/// of lines draws its first line's words at the same distance ([`PageLinesText`]). AppKit's own
+/// baseline for the cell ([`cell_line`]) is a fraction of a point off it (a quarter to nearly a half
+/// in the faces tried: AppKit rounds the line up and its ascent with it), which the layout is not
+/// told, or a label on that baseline would stand that far from the words beside it.
+fn baseline_in(line: f64, face: &NSFont) -> f64 {
+    line / 2.0 + face.capHeight() / 2.0
 }
 
 /// A text field of `kind` as a page's are made, set in `font` (its size in points): no border and no
@@ -2568,6 +2591,7 @@ fn field_of(
         undo: RefCell::new(None),
         line: Cell::new(0.0),
         baseline: Cell::new(0.0),
+        hint_drop: Cell::new(0.0),
         pad: Cell::new([0.0; 4]),
     };
     if kind == FieldKind::Lines {
@@ -2837,11 +2861,15 @@ fn place_field(field: &FieldView, place: &Field, family: Option<&str>) {
         if let Some((_, hint)) = view.ivars().hint.borrow().as_ref() {
             hint.setFont(view.font().as_deref());
         }
-        // The line of the page's and the cell's baseline in it, in this face at this size: what every
-        // line of the text is laid out in from now on.
-        let (cell, baseline) = cell_line(view.mtm(), family, &place.font);
-        view.ivars().line.set(cell.max(lines_natural_line(view)));
+        // The line of the page's and the baseline the page was told for it, in this face at this
+        // size: what every line of the text is laid out in from now on. The hint is a text field's
+        // cell, which draws at AppKit's own baseline: it is put as far off as the text is.
+        let (cell, appkit) = cell_line(view.mtm(), family, &place.font);
+        let line = cell.max(lines_natural_line(view));
+        let baseline = baseline_in(line, &wanted);
+        view.ivars().line.set(line);
         view.ivars().baseline.set(baseline);
+        view.ivars().hint_drop.set(baseline - appkit);
         // SAFETY: the text view was made with its layout manager, and the range is the text's.
         if let Some(manager) = unsafe { view.layoutManager() } {
             let all = NSRange::new(0, view.string().length());
@@ -2944,11 +2972,12 @@ fn place_field(field: &FieldView, place: &Field, family: Option<&str>) {
     // text box is and as tall as the text view is below the padding there.
     if let Some((_, hint)) = view.ivars().hint.borrow().as_ref() {
         let bounds = view.bounds();
+        let drop = view.ivars().hint_drop.get();
         let stands = NSRect::new(
-            NSPoint::new(pads[0] - CELL_INSET, pads[1]),
+            NSPoint::new(pads[0] - CELL_INSET, pads[1] + drop),
             NSSize::new(
                 f64::from(text.w) + 2.0 * CELL_INSET,
-                (bounds.size.height - pads[1] - pads[3]).max(0.0),
+                (bounds.size.height - pads[1] - drop - pads[3]).max(0.0),
             ),
         );
         if hint.frame() != stands {
@@ -3193,9 +3222,10 @@ fn place_at(field: &FieldView, place: &Field, zoom: f32, family: Option<&str>) {
     );
 }
 
-/// [`line_of`] for the page's own font at `zoom`, in the page's points (the host's over the zoom).
+/// [`line_of`]'s line for the page's own font at `zoom`, in the page's points (the host's over the
+/// zoom).
 fn line_at_zoom(mtm: MainThreadMarker, family: Option<&str>, zoom: f32) -> f32 {
-    line_of(mtm, family, &default_font(zoom)) / zoom
+    line_of(mtm, family, &default_font(zoom)).0 / zoom
 }
 
 /// What is wrong with how a page's fields stand in their rooms, as AppKit lays them out (the page
@@ -3538,6 +3568,7 @@ pub(crate) fn field_problems(mtm: MainThreadMarker) -> Vec<String> {
     drop(said);
     first_glyph_problems(mtm, &mut problems);
     field_font_problems(mtm, &mut problems);
+    field_baseline_problems(mtm, &mut problems);
     field_reach_problems(mtm, &mut problems);
     lines_overflow_problems(mtm, &mut problems);
     lines_padding_problems(mtm, &mut problems);
@@ -3664,7 +3695,7 @@ fn field_font_problems(mtm: MainThreadMarker, problems: &mut Vec<String>) {
     let id = Id::named("a field");
     for size in [9.0_f64, 13.5, 20.0] {
         let font = terminal(size);
-        let told = line_of(mtm, Some("Monaco"), &font);
+        let (told, _) = line_of(mtm, Some("Monaco"), &font);
         for kind in [FieldKind::Line, FieldKind::Secret, FieldKind::Lines] {
             let host = FieldsHost::with_frame(mtm, host_frame);
             let view = field_of(mtm, kind, Weak::new(), Some("Monaco"), &terminal(12.5));
@@ -3757,9 +3788,214 @@ fn field_font_problems(mtm: MainThreadMarker, problems: &mut Vec<String>) {
             "a bold italic face is {both:?}, with traits {traits:?}"
         ));
     }
+    // The system's faces with a weight and an italic together, at the sizes a page sets a field in:
+    // the italic of that weight, not a regular italic (`fontDescriptorWithSymbolicTraits` keeps the
+    // weight of the face it is given, in every weight of the system's own).
+    // Where a face has no italic at a weight, it has the one CSS's matching takes, which is the
+    // weight below for 500: the system's monospaced face has none at Medium here, and gives
+    // Regular's (a system that has one passes as well).
+    for size in [13.0_f32, 20.0, 34.0] {
+        for family in [Family::System, Family::Terminal] {
+            for css in [300_u16, 400, 500, 600, 700] {
+                let asked = Font {
+                    family,
+                    size,
+                    weight: css,
+                    italic: true,
+                };
+                let got = face(None, &asked);
+                let italic = got
+                    .fontDescriptor()
+                    .symbolicTraits()
+                    .contains(NSFontDescriptorSymbolicTraits::TraitItalic);
+                let weight = weight_trait(&got);
+                let upright = weight_trait(&face(
+                    None,
+                    &Font {
+                        italic: false,
+                        ..asked
+                    },
+                ));
+                // The weight below 500 where the face has no italic at 500, if it has none.
+                let below = family == Family::Terminal && css == 500 && weight.abs() < 0.01;
+                if !italic || ((weight - upright).abs() > 0.01 && !below) {
+                    problems.push(format!(
+                        "{family:?} at {size} points, {css} and italic: {got:?} is italic {italic}, in weight {weight}, not the upright's {upright}"
+                    ));
+                }
+            }
+        }
+    }
     let heavy = weight_of(900) > weight_of(700) && weight_of(700) > weight_of(400);
     if !heavy || weight_of(400) != 0.0 || (weight_of(450) - 0.115).abs() > 1e-9 {
         problems.push("the weights of the CSS scale are not AppKit's, in order".to_owned());
+    }
+}
+
+/// The weight a face is in, on AppKit's scale (`NSFontWeight`, -1 to 1): 0, regular, where its
+/// descriptor says none.
+fn weight_trait(face: &NSFont) -> f64 {
+    let Some(traits) = face
+        .fontDescriptor()
+        // SAFETY: a static AppKit string, which is only read.
+        .objectForKey(unsafe { NSFontTraitsAttribute })
+    else {
+        return 0.0;
+    };
+    // SAFETY: the traits of a descriptor are a dictionary, and the weight in it an `NSNumber`.
+    let number: Option<Retained<AnyObject>> =
+        unsafe { msg_send![&*traits, objectForKey: NSFontWeightTrait] };
+    // SAFETY: an `NSNumber`'s `doubleValue`, which takes nothing.
+    number.map_or(0.0, |number| unsafe { msg_send![&*number, doubleValue] })
+}
+
+/// The baseline of the words of a field stands in the line where the page is told it does
+/// ([`line_of`]), in every face and size tried: the kit puts a field of one line with its line in the
+/// middle of its text box and a field of lines at the top of its, and a row that stands its children
+/// on a baseline puts the field by the number it was told. The box is taller than the line, so that
+/// the middle is not the top. What each check holds to:
+/// - a field of text is asked its own baseline where it was put, which is where the cell draws, hint
+///   or text, within the pixel the pane rounds its frame to (a quarter of a point without a window):
+///   the kit's number and the pane's placement ([`text_top`]) are the one;
+/// - every field is drawn and its capitals' feet read, within a pixel of the display (the ink is as
+///   low as the pixel it ends in): a gross check that the cell draws where it says (it is no
+///   finer, and AppKit's own baseline is a quarter to nearly a half point off the one told);
+/// - the hint of a field of lines stands on the line its text will, to a hundredth of a point.
+///
+/// Faces and sizes where AppKit's cell draws off its own baseline are not here: the system's faces
+/// at 9 points draw a point higher than they say.
+fn field_baseline_problems(mtm: MainThreadMarker, problems: &mut Vec<String>) {
+    let host_frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(400.0, 300.0));
+    let id = Id::named("a field");
+    let system = |size: f32| Font {
+        family: Family::System,
+        ..terminal(f64::from(size))
+    };
+    let faces: [(Option<&str>, Font); 7] = [
+        (Some("Monaco"), terminal(12.5)),
+        (Some("Monaco"), terminal(13.5)),
+        (Some("Menlo"), terminal(20.0)),
+        (Some("SF Mono"), terminal(10.0)),
+        (None, terminal(12.5)),
+        (None, system(13.0)),
+        (None, system(20.0)),
+    ];
+    for (family, font) in faces {
+        let (line, baseline) = line_of(mtm, family, &font);
+        if !(baseline > 0.0 && baseline < line) {
+            problems.push(format!(
+                "{family:?} {font:?}: the baseline told is {baseline} in a line of {line}"
+            ));
+        }
+        for kind in [FieldKind::Line, FieldKind::Secret, FieldKind::Lines] {
+            let host = FieldsHost::with_frame(mtm, host_frame);
+            let view = field_of(mtm, kind, Weak::new(), family, &terminal(12.5));
+            host.addSubview(&view);
+            let text = Rect::new(20.0, 40.0, 200.0, line + 14.0);
+            let room = Rect::new(8.0, 30.0, 224.0, text.h + 20.0);
+            place_field(
+                &view,
+                &Field {
+                    id,
+                    kind,
+                    rect: room,
+                    padding_box: room,
+                    text,
+                    font,
+                    hint: None,
+                    label: None,
+                    covered: false,
+                },
+                family,
+            );
+            // Where the kit stands the baseline of the words, from what it was told.
+            let told = f64::from(if kind == FieldKind::Lines {
+                text.y + baseline
+            } else {
+                text.y + (text.h - line) / 2.0 + baseline
+            });
+            if let Some(field) = view.text_field() {
+                // SAFETY: NSView's `firstBaselineOffsetFromTop`, which takes nothing and gives a
+                // CGFloat.
+                let offset: f64 = unsafe { msg_send![field, firstBaselineOffsetFromTop] };
+                let drawn = view.frame().origin.y + offset;
+                // The frame is rounded to the screen's pixels, two to a point where there is no
+                // window: a quarter of a point.
+                if (drawn - told).abs() > 0.26 {
+                    problems.push(format!(
+                        "a {kind:?} in {family:?} {font:?}: the words' baseline is drawn at {drawn}, the page was told {told}"
+                    ));
+                }
+            }
+            // A secret draws dots, which stand on no baseline.
+            if kind == FieldKind::Secret {
+                continue;
+            }
+            view.set_text("XXXX");
+            let window = window_over(mtm, &host);
+            let ink = ink_in(&host);
+            let scale = host
+                .bitmapImageRepForCachingDisplayInRect(host.bounds())
+                .map_or(1.0, |rep| {
+                    rep.pixelsWide() as f64 / host.bounds().size.width
+                });
+            window.setContentView(None);
+            match ink {
+                // The capitals stand on the baseline, and the ink is as low as the pixel it ends in.
+                Some((_, _, _, foot)) if (foot - told).abs() <= 1.0 / scale + 0.05 => {}
+                Some((_, _, _, foot)) => problems.push(format!(
+                    "a {kind:?} in {family:?} {font:?}: the capitals end at {foot} ({scale} pixels to a point), the baseline the page was told is {told}"
+                )),
+                None => problems.push(format!(
+                    "a {kind:?} in {family:?} {font:?}: nothing was drawn to read the baseline of"
+                )),
+            }
+        }
+    }
+    // The hint of a field of lines stands on the line its text will: the baseline of the hint (a
+    // text field's cell) is the one of the text, from the top of the text box.
+    for (family, font) in [(Some("Monaco"), terminal(12.5)), (None, system(20.0))] {
+        let host = FieldsHost::with_frame(mtm, host_frame);
+        let view = field_of(mtm, FieldKind::Lines, Weak::new(), family, &terminal(12.5));
+        host.addSubview(&view);
+        let (line, _) = line_of(mtm, family, &font);
+        let text = Rect::new(20.0, 40.0, 200.0, 3.0 * line);
+        let room = Rect::new(8.0, 30.0, 224.0, text.h + 12.0);
+        place_field(
+            &view,
+            &Field {
+                id,
+                kind: FieldKind::Lines,
+                rect: room,
+                padding_box: room,
+                text,
+                font,
+                hint: Some("a hint".to_owned()),
+                label: None,
+                covered: false,
+            },
+            family,
+        );
+        let FieldView::Lines(lines) = &view else {
+            continue;
+        };
+        let typed = lines.text.ivars().pad.get()[1] + lines.text.ivars().baseline.get();
+        match lines.text.ivars().hint.borrow().as_ref() {
+            Some((_, hint)) => {
+                // SAFETY: NSView's `firstBaselineOffsetFromTop`, which takes nothing and gives a
+                // CGFloat.
+                let offset: f64 = unsafe { msg_send![&**hint, firstBaselineOffsetFromTop] };
+                let drawn = hint.frame().origin.y + offset;
+                if (drawn - typed).abs() > 0.01 {
+                    problems.push(format!(
+                        "lines in {family:?} {font:?}: the hint's baseline is {drawn}, the typed text's {typed}"
+                    ));
+                }
+            }
+            None => problems.push(format!(
+                "lines in {family:?} {font:?}: no hint was made to read the baseline of"
+            )),
+        }
     }
 }
 

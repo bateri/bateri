@@ -29,11 +29,14 @@ of every installed copy. A version without a section is not released.
 - **The scroll bars of a box with a border stand inside the border** in a program's screen, as on a web page.
 - **A program's text field is set in the text its box says.** Its size, face, weight and italic are the box's, as on a web page (a field in a 13.5-point box is drawn in 13.5), and a box of rows is as tall as that many lines of the field's own font.
 - **A text field's words start at the edge of its box**, where the program's own text does, not a couple of points in from it.
+- **A program's text field stands on the same baseline as the words beside it**, so a label and its field read as one line.
 
 ### Fixed
 
 - **A program's text fields stay in their boxes after a floating pane comes back from its capsule.** If the pane had changed size while minimized, a field such as a browser's address bar stood a row above its box until you resized the pane.
 - **A program's rounded boxes cut what they hold at their corners.** A picture, a list or a canvas inside a card with rounded corners no longer pokes out of them; a web page in a card still has square corners.
+- **A program's rounded text editor is cut at its corners**, gutter and highlighted line included, and a hint at the end of a long line fades out with the text instead of ending in “…”.
+- **Words in different faces in one text stand on one baseline** in a program's screen, as they do on a web page.
 - **browserpen no longer asks for your keychain password.** Opening a page could bring up a macOS dialog about “Chromium Safe Storage”. After updating, you'll need to sign in to your sites in browserpen once more.
 - **Full screen uses the whole top row.** The sidebar button no longer leaves room for the hidden traffic lights, and when the menu bar slides down the window slides down with it instead of being covered.
 - **`bateri split` no longer leaves an empty shell behind.** When a program finished right away, as `ls` does, an empty shell took its pane. Now the pane closes with the program. Add `--keep-open` to keep its output on screen.

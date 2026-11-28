@@ -265,30 +265,65 @@ struct PaneMeasure {
     line: FieldLine,
 }
 
-/// How tall one line of the shell's own text field is, for each font the shell has measured: what a
-/// text field is drawn with is the shell's (AppKit's cell, in the font the page says), and a page
-/// that gives a field `rows` is laid out with that many of the shell's lines, so that the last is not
-/// cut by a measure of the renderer's that differs by a little ([`Measure::field_line`]). The line of
+/// How one line of the shell's own text field stands, for each font the shell has measured: how
+/// tall it is and where its words' baseline is in it. What a text field is drawn with is the shell's
+/// (AppKit's cell, in the font the page says), and a page that gives a field `rows` is laid out with
+/// that many of the shell's lines, so that the last is not cut by a measure of the renderer's that
+/// differs by a little ([`Measure::field_line`]); a row that stands its children on a baseline puts
+/// the field's words on its label's by where the shell says they stand in the line
+/// ([`Measure::field_baseline`]), and not by where the renderer would put the same words. The line of
 /// a font is not in proportion to its size (Monaco's 12.5 points has 16, its 25 has 31), so each font
-/// is measured, not scaled from another.
+/// is measured, not scaled from another, and the baseline is the line's own.
 ///
 /// The shell says a font's line where it makes its fields ([`PageHandle::field_line`]), in the
-/// **host's points** as [`pencere_drive::Field::font`] says the font: its size and the line. The
-/// page's measure is asked in the layout's pixels (the font of [`pencere_view::Field::font`]), and
-/// turns them with the display's scale, which is the one place the two meet. Both are on the main
-/// thread (the measure holds the renderer, which is not `Send`), so the table is no more than a
-/// cell. A font the shell has not said is answered `None`, the kit measures its line itself; when
-/// the shell says one, the page is laid out again with it.
+/// **host's points** as [`pencere_drive::Field::font`] says the font: its size, the line and the
+/// baseline. The page's measure is asked in the layout's pixels (the font of
+/// [`pencere_view::Field::font`]), and turns them with the display's scale, which is the one place
+/// the two meet. Both are on the main thread (the measure holds the renderer, which is not `Send`),
+/// so the table is no more than a cell. A font the shell has not said is answered `None`, the kit
+/// measures its line itself; when the shell says one, the page is laid out again with it.
 #[derive(Clone, Default)]
 pub struct FieldLine(Rc<RefCell<Lines>>);
+
+/// A font's line as the shell says it, in the host's points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Said {
+    /// How tall the line is.
+    line: f32,
+    /// How far below the top of the line the baseline of its words is; `None` where the shell said
+    /// no number that can be one (it is in the line), and the kit works the baseline out itself.
+    baseline: Option<f32>,
+}
+
+impl Said {
+    /// What the shell said as a line, or nothing where `line` is not a height. A `baseline` that is
+    /// not in the line is no baseline, and does not take the line with it.
+    fn of(line: f32, baseline: f32) -> Option<Self> {
+        (line.is_finite() && line > 0.0).then(|| Self {
+            line,
+            baseline: (baseline.is_finite() && baseline > 0.0 && baseline < line)
+                .then_some(baseline),
+        })
+    }
+
+    /// Whether `other` is the same, to a fraction of a point.
+    fn same(&self, other: &Self) -> bool {
+        (self.line - other.line).abs() < SAME_SIZE
+            && match (self.baseline, other.baseline) {
+                (Some(a), Some(b)) => (a - b).abs() < SAME_SIZE,
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
 
 #[derive(Default)]
 struct Lines {
     /// The display's pixels to a host point, as the last frame laid the page out; nothing before the
     /// first.
     scale: f32,
-    /// A font, its size in host points, and the height of its line in host points.
-    lines: Vec<(Font, f32)>,
+    /// A font, its size in host points, and what the shell says of its line, in host points.
+    lines: Vec<(Font, Said)>,
     /// A line was said that the layout may not have had when it was made.
     changed: bool,
 }
@@ -319,24 +354,28 @@ impl FieldLine {
         self.0.borrow().at(font).is_some()
     }
 
-    /// One line of the shell's field set in `font` (its size in the host's points) is `points` tall,
-    /// in the host's points. Nothing that is not a height is taken.
-    pub fn set(&self, font: &Font, points: f32) {
-        if !(points.is_finite() && points > 0.0) || !(font.size.is_finite() && font.size > 0.0) {
+    /// One line of the shell's field set in `font` (its size in the host's points) is `line` tall,
+    /// with the baseline of its words `baseline` below its top, in the host's points. Nothing that is
+    /// not a height is taken; a baseline that is not in the line is taken as none said.
+    pub fn set(&self, font: &Font, line: f32, baseline: f32) {
+        let Some(said) = Said::of(line, baseline) else {
+            return;
+        };
+        if !(font.size.is_finite() && font.size > 0.0) {
             return;
         }
         let mut table = self.0.borrow_mut();
         match table.at(font) {
-            Some(at) if (table.lines[at].1 - points).abs() < SAME_SIZE => {}
+            Some(at) if table.lines[at].1.same(&said) => {}
             Some(at) => {
-                table.lines[at].1 = points;
+                table.lines[at].1 = said;
                 table.changed = true;
             }
             None => {
                 if table.lines.len() >= MOST_FONTS {
                     table.lines.remove(1);
                 }
-                table.lines.push((*font, points));
+                table.lines.push((*font, said));
                 table.changed = true;
             }
         }
@@ -346,11 +385,14 @@ impl FieldLine {
     /// when the zoom changed (the size of every font changed with it, and the page is laid out at the
     /// new zoom by itself): the page is not laid out again for this. The others are measured as the
     /// shell makes the fields that are set in them.
-    pub fn restart(&self, font: &Font, points: f32) {
+    pub fn restart(&self, font: &Font, line: f32, baseline: f32) {
         let mut table = self.0.borrow_mut();
         table.lines.clear();
-        if points.is_finite() && points > 0.0 && font.size.is_finite() && font.size > 0.0 {
-            table.lines.push((*font, points));
+        if font.size.is_finite()
+            && font.size > 0.0
+            && let Some(said) = Said::of(line, baseline)
+        {
+            table.lines.push((*font, said));
         }
     }
 
@@ -371,9 +413,9 @@ impl FieldLine {
         std::mem::take(&mut self.0.borrow_mut().changed)
     }
 
-    /// The line in the unit of the page's measure, for the field's `font` (the kit's, in the
-    /// layout's pixels), or `None` where the shell has not said that font's.
-    fn in_pixels(&self, font: &Font) -> Option<f32> {
+    /// What the shell said of the field's `font` (the kit's, in the layout's pixels), in the unit of
+    /// the page's measure, or `None` where the shell has not said that font's.
+    fn said_in_pixels(&self, font: &Font) -> Option<Said> {
         let table = self.0.borrow();
         if table.scale <= 0.0 {
             return None;
@@ -382,7 +424,26 @@ impl FieldLine {
             size: font.size / table.scale,
             ..*font
         };
-        table.at(&host).map(|at| table.lines[at].1 * table.scale)
+        table.at(&host).map(|at| {
+            let said = table.lines[at].1;
+            Said {
+                line: said.line * table.scale,
+                baseline: said.baseline.map(|baseline| baseline * table.scale),
+            }
+        })
+    }
+
+    /// The line in the unit of the page's measure, for the field's `font` (the kit's, in the
+    /// layout's pixels), or `None` where the shell has not said that font's.
+    fn in_pixels(&self, font: &Font) -> Option<f32> {
+        self.said_in_pixels(font).map(|said| said.line)
+    }
+
+    /// The baseline of the field's words in its line, in the unit of the page's measure, for the
+    /// field's `font` (the kit's, in the layout's pixels), or `None` where the shell has not said
+    /// that font's or said no baseline for it.
+    fn baseline_in_pixels(&self, font: &Font) -> Option<f32> {
+        self.said_in_pixels(font).and_then(|said| said.baseline)
     }
 }
 
@@ -408,6 +469,10 @@ impl Measure for PaneMeasure {
 
     fn field_line(&mut self, font: &Font) -> Option<f32> {
         self.line.in_pixels(font)
+    }
+
+    fn field_baseline(&mut self, font: &Font) -> Option<f32> {
+        self.line.baseline_in_pixels(font)
     }
 }
 
@@ -1601,8 +1666,8 @@ pub(super) mod tests {
         );
         line.begin(2.0);
         assert_eq!(line.in_pixels(&asked(small, 2.0)), None, "not said yet");
-        line.set(&small, 16.0);
-        line.set(&large, 31.0);
+        line.set(&small, 16.0, 13.0);
+        line.set(&large, 31.0, 25.0);
         assert!(line.knows(&small) && line.knows(&large) && !line.knows(&terminal(13.5)));
         // Two pixels to a point: the line of 16 points is 32 pixels, and the larger font's is not
         // twice that.
@@ -1627,33 +1692,100 @@ pub(super) mod tests {
         };
         for other in [bold, slanted, system] {
             assert_eq!(line.in_pixels(&asked(other, 3.0)), None, "{other:?}");
-            line.set(&other, 17.0);
+            line.set(&other, 17.0, 14.0);
             assert_eq!(line.in_pixels(&asked(other, 3.0)), Some(51.0), "{other:?}");
         }
         assert_eq!(line.in_pixels(&asked(small, 3.0)), Some(48.0));
         // A box that zooms by the pinch is another size each frame: the table keeps the newest.
         let many = FieldLine::default();
-        many.restart(&terminal(12.5), 16.0);
+        many.restart(&terminal(12.5), 16.0, 13.0);
         for at in 0..100 {
-            many.set(&terminal(30.0 + at as f32), 12.0);
+            many.set(&terminal(30.0 + at as f32), 12.0, 9.0);
         }
         assert!(many.knows(&terminal(129.0)) && !many.knows(&terminal(30.0)));
         assert!(many.knows(&terminal(12.5)), "the page's own stays");
         assert!(many.0.borrow().lines.len() <= MOST_FONTS);
         // What is no height is the same as nothing said.
         for not in [0.0, -3.0, f32::NAN, f32::INFINITY] {
-            line.set(&terminal(30.0), not);
+            line.set(&terminal(30.0), not, 9.0);
             assert!(!line.knows(&terminal(30.0)), "{not}");
         }
         // A handle's table is the one the measure reads: what the shell says to one the other hears.
         let said = FieldLine::default();
         let heard = said.clone();
         said.begin(1.0);
-        said.set(&small, 20.0);
+        said.set(&small, 20.0, 16.0);
         assert_eq!(heard.in_pixels(&small), Some(20.0));
         // Taken back, a font is measured again.
-        said.restart(&large, 31.0);
+        said.restart(&large, 31.0, 25.0);
         assert_eq!(heard.in_pixels(&small), None);
+    }
+
+    /// Where the words' baseline is in a font's line is kept with the line and answered as it is, in
+    /// the layout's pixels (scale 2 and 3), for each font: the number the page's measure gives
+    /// `Measure::field_baseline`, which a row on a baseline puts the field by. A baseline the shell
+    /// says that cannot be one (not in the line, not a number) is none said, and the line it came
+    /// with is still the line; a baseline that changes is news for the layout, as a line is.
+    #[test]
+    fn a_fields_baseline_is_kept_with_its_line_and_answered_in_the_layouts_pixels() {
+        let line = FieldLine::default();
+        let (small, large) = (terminal(12.5), terminal(25.0));
+        assert_eq!(
+            line.baseline_in_pixels(&asked(small, 2.0)),
+            None,
+            "no frame yet: no scale"
+        );
+        line.begin(2.0);
+        assert_eq!(
+            line.baseline_in_pixels(&asked(small, 2.0)),
+            None,
+            "not said"
+        );
+        line.set(&small, 16.0, 12.75);
+        line.set(&large, 31.0, 24.5);
+        assert_eq!(line.baseline_in_pixels(&asked(small, 2.0)), Some(25.5));
+        assert_eq!(line.baseline_in_pixels(&asked(large, 2.0)), Some(49.0));
+        assert_eq!(line.in_pixels(&asked(small, 2.0)), Some(32.0));
+        line.begin(3.0);
+        assert_eq!(line.baseline_in_pixels(&asked(small, 3.0)), Some(38.25));
+        // The baseline is the line's own: the same size in another face has another.
+        let system = Font {
+            family: pencere_view::Family::System,
+            ..small
+        };
+        line.set(&system, 17.0, 13.5);
+        assert_eq!(line.baseline_in_pixels(&asked(system, 3.0)), Some(40.5));
+        assert_eq!(line.baseline_in_pixels(&asked(small, 3.0)), Some(38.25));
+        // What cannot be a baseline in this line is none, and the line stays.
+        for not in [0.0, -1.0, 20.0, f32::NAN, f32::INFINITY] {
+            line.set(&terminal(30.0), 18.0, not);
+            assert!(line.knows(&terminal(30.0)), "{not}");
+            assert_eq!(line.in_pixels(&asked(terminal(30.0), 3.0)), Some(54.0));
+            assert_eq!(
+                line.baseline_in_pixels(&asked(terminal(30.0), 3.0)),
+                None,
+                "{not}"
+            );
+        }
+        // The page's own font, begun again, with a baseline the same way.
+        line.restart(&large, 31.0, 0.0);
+        assert!(line.knows(&large));
+        assert_eq!(line.baseline_in_pixels(&asked(large, 3.0)), None);
+        // The page is laid out again for a baseline that moved, as for a line that did, and for no
+        // other thing.
+        line.restart(&small, 16.0, 13.0);
+        line.set(&terminal(13.5), 18.0, 15.0);
+        assert!(line.take_changed());
+        line.set(&terminal(13.5), 18.0, 15.0);
+        assert!(!line.take_changed(), "said as it was");
+        line.set(&terminal(13.5), 18.0, 14.0);
+        assert!(
+            line.take_changed(),
+            "the line the same and the baseline moved"
+        );
+        line.set(&terminal(13.5), 18.0, f32::NAN);
+        assert!(line.take_changed(), "a baseline taken back");
+        assert_eq!(line.baseline_in_pixels(&asked(terminal(13.5), 3.0)), None);
     }
 
     /// The layout asks a font in pixels the shell measured in points: at a zoom that is not a whole
@@ -1670,7 +1802,7 @@ pub(super) mod tests {
                     // The shell: the page's points times its zoom. The kit: the page's points times
                     // the layout's scale (the display's times the zoom), however it got there.
                     let measured = terminal(size * zoom);
-                    line.set(&measured, 17.0);
+                    line.set(&measured, 17.0, 14.0);
                     let layout = display * zoom;
                     let wanted = terminal(size * layout);
                     let got = line
@@ -1692,25 +1824,25 @@ pub(super) mod tests {
     fn a_line_said_for_a_font_is_taken_once_and_the_pages_own_is_not_news() {
         let line = FieldLine::default();
         let font = terminal(12.5);
-        line.restart(&font, 16.0);
+        line.restart(&font, 16.0, 13.0);
         line.begin(2.0);
         assert!(!line.take_changed(), "what the page began with");
         assert!(line.knows(&font));
         // The shell measures another font as it makes a field.
-        line.set(&terminal(13.5), 18.0);
+        line.set(&terminal(13.5), 18.0, 15.0);
         assert!(line.take_changed());
         assert!(!line.take_changed(), "once");
-        line.set(&terminal(13.5), 18.0);
-        line.set(&terminal(13.5), 18.001);
+        line.set(&terminal(13.5), 18.0, 15.0);
+        line.set(&terminal(13.5), 18.001, 15.001);
         assert!(!line.take_changed(), "said as it was is nothing new");
-        line.set(&terminal(13.5), 19.0);
+        line.set(&terminal(13.5), 19.0, 16.0);
         assert!(line.take_changed(), "a line that changed is");
         // Zoom: every size changed, one is given again, and the others are measured as they come.
-        line.restart(&terminal(25.0), 31.0);
+        line.restart(&terminal(25.0), 31.0, 25.0);
         assert!(!line.take_changed());
         assert!(!line.knows(&font) && !line.knows(&terminal(13.5)) && line.knows(&terminal(25.0)));
         // What is no height is no line.
-        line.restart(&terminal(25.0), 0.0);
+        line.restart(&terminal(25.0), 0.0, 20.0);
         assert!(!line.knows(&terminal(25.0)));
     }
 
@@ -2062,7 +2194,9 @@ return {
                 opening(&renderer, None),
                 wake,
             );
-            handle.field_line().restart(&terminal(ZOOM_TEXT), line);
+            handle
+                .field_line()
+                .restart(&terminal(ZOOM_TEXT), line, line * 0.8);
             build(&mut page, &renderer, &theme, 0.0);
             assert!(wait(&woken), "the script handed out no page");
             handle.page().drain();
@@ -2108,13 +2242,13 @@ return {
             wake,
         );
         let line = handle.field_line();
-        line.restart(&terminal(ZOOM_TEXT), 16.0);
+        line.restart(&terminal(ZOOM_TEXT), 16.0, 13.0);
         {
             let line = line.clone();
             handle.watch_outline(Box::new(move |outline| {
                 for field in &outline.fields {
                     if !line.knows(&field.font) {
-                        line.set(&field.font, 19.0);
+                        line.set(&field.font, 19.0, 15.0);
                     }
                 }
             }));
@@ -2142,40 +2276,42 @@ return {
     }
 
     /// A field in a row that stands its children on one baseline (`items_baseline`) is put where the
-    /// kit puts the field's own baseline: from the line the shell says for the field's font, not from
-    /// a line of the page's own font scaled to it. A field of lines starts its text at the top of its
-    /// box: a taller line of the field's font puts its baseline lower in the field by half the
-    /// difference, and the field higher by as much beside a label that stays where it is. (A field of
-    /// one line has its line in the middle of its box, where the line cancels out of the baseline.
-    /// The kit has no way to take the baseline AppKit draws at, only the line; where in its line the
-    /// host draws is its to keep to.)
+    /// shell says its words stand: the line and the baseline the shell says for the field's font, not
+    /// the renderer's own for it. A field of lines starts its text at the top of its box, so where the
+    /// baseline is in the line moves the field by as much (higher beside a label that stays where it
+    /// is), and how tall the line is moves nothing. A field of one line has its line in the middle of
+    /// its box, so a taller line puts the baseline higher in the box by half, and the field lower.
     #[test]
-    fn a_fields_baseline_in_a_row_is_placed_from_the_line_the_shell_says_for_its_font() {
+    fn a_fields_baseline_in_a_row_is_the_one_the_shell_says_for_its_font() {
         let Ok(renderer) = Renderer::system_default() else {
             eprintln!("skipped: no GPU device");
             return;
         };
         let renderer = Rc::new(renderer);
         let theme = Theme::BATERI;
-        let field_top = |line: f32| -> f32 {
+        let field_top = |kind: &str, line: f32, baseline: f32| -> f32 {
             let (wake, woken) = woken();
+            let source = format!(
+                r#"return {{ render = function()
+                    return pencere.div():row():items_baseline():child(
+                        pencere.text("Name"):text_size(40)):child(
+                        pencere.div():text_field("name", "{kind}"):text_size(10):h(60):w(100))
+                end }}"#
+            );
             let (mut page, handle) = script_page(
                 Script {
                     path: "page.lua".to_owned(),
-                    source: br#"return { render = function()
-                    return pencere.div():row():items_baseline():child(
-                        pencere.text("Name"):text_size(40)):child(
-                        pencere.div():text_field("name", "lines"):text_size(10):h(60):w(100))
-                end }"#
-                        .to_vec(),
+                    source: source.into_bytes(),
                     bundle: None,
                 },
                 ModuleLimits::default(),
                 opening(&renderer, None),
                 wake,
             );
-            handle.field_line().restart(&terminal(ZOOM_TEXT), 16.0);
-            handle.field_line().set(&terminal(10.0), line);
+            handle
+                .field_line()
+                .restart(&terminal(ZOOM_TEXT), 16.0, 13.0);
+            handle.field_line().set(&terminal(10.0), line, baseline);
             build(&mut page, &renderer, &theme, 0.0);
             assert!(wait(&woken), "the script handed out no page");
             handle.page().drain();
@@ -2183,13 +2319,40 @@ return {
             let field = handle.page().fields().first().cloned().expect("its field");
             field.rect.y
         };
-        let (short, tall) = (field_top(12.0), field_top(20.0));
-        // Eight points more in the line is four more above the baseline, so the field stands four
-        // higher beside a label that does not move (the page's half points: a half either way).
-        assert!(
-            (short - tall - 4.0).abs() <= 0.5,
-            "a line of 12 puts the field at {short}, one of 20 at {tall}: four higher, not {}",
-            short - tall
+        // The page's half points: a half either way.
+        let near = |got: f32, wanted: f32, what: &str| {
+            assert!((got - wanted).abs() <= 0.5, "{what}: {got}, not {wanted}");
+        };
+        let lines = |line, baseline| field_top("lines", line, baseline);
+        let (here, deeper) = (lines(16.0, 9.0), lines(16.0, 13.0));
+        near(
+            here - deeper,
+            4.0,
+            "a baseline 4 lower in the line puts a field of lines 4 higher",
+        );
+        near(
+            lines(24.0, 9.0),
+            here,
+            "a taller line with the baseline where it was moves a field of lines nothing",
+        );
+        let one = |line, baseline| field_top("line", line, baseline);
+        let here = one(16.0, 9.0);
+        near(
+            here - one(16.0, 13.0),
+            4.0,
+            "a baseline 4 lower in the line puts a field of one line 4 higher",
+        );
+        near(
+            one(24.0, 9.0) - here,
+            4.0,
+            "a line 8 taller, in the middle of the box, has its baseline 4 higher in it: the field stands 4 lower",
+        );
+        // A baseline that is not in the line is none said: the kit works its own out, and the line
+        // the shell said is the line.
+        near(
+            lines(16.0, 30.0),
+            lines(16.0, f32::NAN),
+            "a baseline outside its line is no baseline",
         );
     }
 
@@ -2228,7 +2391,7 @@ return {
             handle.page().set_zoom(zoom);
             let line = handle.field_line();
             // What the shell does when the page is made: the page's own font.
-            line.restart(&terminal(ZOOM_TEXT * zoom), 16.0);
+            line.restart(&terminal(ZOOM_TEXT * zoom), 16.0, 13.0);
             let (told, measured) = (
                 Rc::new(Cell::new(0)),
                 Rc::new(RefCell::new(Vec::<f32>::new())),
@@ -2245,7 +2408,7 @@ return {
                     for field in &outline.fields {
                         if !line.knows(&field.font) {
                             measured.borrow_mut().push(field.font.size);
-                            line.set(&field.font, 19.0);
+                            line.set(&field.font, 19.0, 15.0);
                         }
                     }
                 }));
