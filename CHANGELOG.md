@@ -34,6 +34,7 @@ of every installed copy. A version without a section is not released.
 
 ### Fixed
 
+- **Server panes show what runs there after your Mac restarts.** A pane that came back to a terminal on a server lost the timer of the command running there, the tab's running ring and the server's open ports. Now they show as before.
 - **Programs open their screen again after you remove bateri from a server.** If you connected to that server again in the same pane, textpen and other programs drew themselves as pictures. Now they open as usual.
 - **A program's text fields stay in their boxes after a floating pane comes back from its capsule.** If the pane had changed size while minimized, a field such as a browser's address bar stood a row above its box until you resized the pane.
 - **A program's rounded boxes cut what they hold at their corners.** A picture, a list or a canvas inside a card with rounded corners no longer pokes out of them; a web page in a card still has square corners.

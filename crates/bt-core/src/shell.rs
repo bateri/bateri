@@ -2673,15 +2673,14 @@ pub(crate) struct ShellLog {
     /// history after ssh ends, like local ones. It is
     /// cleared when the remote shell changes ([`Self::remote_shell`]) — an old
     /// session's rows are then not drawn, rather than drawn with the new
-    /// session's codes. Its clock is read only while the parent is the open
-    /// local command ([`Self::running_blocks`]): a dropped connection leaves no
-    /// remote `D`, and a running remote block must not tick an idle window.
+    /// session's codes. It says where the server's shell is only while it is the
+    /// open local command's ([`Self::remote_is_current`]): a dropped connection
+    /// leaves no remote `D`, and a running remote block must not tick an idle window.
     pub(crate) remote: BlockTrack,
     /// Whose the remote trail is; `None` before the first remote mark.
     pub(crate) remote_shell: Option<RemoteShell>,
-    /// The local command generation ([`Self::command`]) our remote shell last spoke in: the
-    /// trail says where the server's shell is only while that command runs
-    /// ([`Self::remote_state_now`]). `None` before the first remote mark.
+    /// The local command generation ([`Self::command`]) our remote shell last spoke in
+    /// ([`Self::remote_is_current`]). `None` before the first remote mark.
     pub(crate) remote_heard: Option<u64>,
     /// ZLE's display mirror. Under the same lock, because it is fed from the same
     /// stream and read by the same frame: a separate lock could catch the frame at a
@@ -3672,24 +3671,34 @@ impl ShellLog {
         self.local.state.is_some() && self.running_command().is_none()
     }
 
-    /// Where our remote shell is, as its trail says, while it is the shell of the local command
-    /// that runs now: it spoke in this command's generation ([`Self::remote_heard`]). The trail
-    /// outlives its session — a server's shell that goes with no `D` of its own (its terminal
-    /// ended at the prompt, or the connection dropped) leaves its last phase there — and a plain
-    /// `ssh` started after it in the same pane prints no marks to move it. Read then, the old
-    /// prompt would be taken for that `ssh`'s: every program's `hello` ignored, the keys sent in
-    /// the prompt's form. `None` before our remote shell's first mark and once a new local
-    /// command started without a word from it.
+    /// Whether our remote shell's trail is the shell of the local command that runs now: a local
+    /// command runs and the shell spoke in its generation ([`Self::remote_heard`]). **The one
+    /// rule** for everything that reads the trail as the present — the prompt
+    /// ([`Self::remote_state_now`]), the running block and its counter ([`Self::running_blocks`])
+    /// and the root of the server's ports ([`Self::remote_shell_pid`]).
     ///
-    /// **By the generation, not by the shell's parent block** ([`Self::running_blocks`]): a
-    /// server's terminal outlives the pane process that made it, and a pane that shows it again
+    /// The trail outlives its session. A server's shell that goes with no `D` of its own (its
+    /// terminal ended at the prompt, the connection dropped) leaves its last phase there: once
+    /// the local command ends, or another one starts — a plain `ssh` that prints no marks — it
+    /// is a record and not where the server is. Read as the present, its old prompt refused every
+    /// program's `hello` under the next `ssh`, and its running block ticked an idle window.
+    ///
+    /// **By the generation, not by the shell's parent block** (`P` of `bt_remote=`): a server's
+    /// terminal outlives the pane process that made it, and a pane that shows it again
     /// (`ssh-hold --first`, block 0) runs under another block than the `P` its shell was born
-    /// with. Read by the parent, that shell's prompt would be no prompt, and a `hello` echoed at
-    /// it would be answered. A wrong `None` here opens the gate; the generation moves only with a
-    /// local command that starts, which a server's shell in front never has.
+    /// with. Read by the parent, that pane had no running block, no counter and no ports, and
+    /// its shell's prompt would be no prompt, a `hello` echoed at it answered. The generation
+    /// moves only with a local command that starts, which a server's shell in front never has.
+    fn remote_is_current(&self) -> bool {
+        self.remote_shell.is_some()
+            && self.remote_heard.is_some()
+            && self.remote_heard == self.running_command()
+    }
+
+    /// Where our remote shell is, as its trail says, while it is the present
+    /// ([`Self::remote_is_current`]); `None` otherwise.
     fn remote_state_now(&self) -> Option<ShellState> {
-        self.remote_shell?;
-        (self.remote_heard == Some(self.command))
+        self.remote_is_current()
             .then_some(self.remote.state)
             .flatten()
     }
@@ -4059,54 +4068,40 @@ impl ShellLog {
     /// The running block of each trail — the frame's single reading for
     /// [`Self::stripe`] and [`Self::duration`].
     ///
-    /// **The remote one only while its parent is the open local command**:
-    /// the `ssh` block `P` is the local ledger's last, still open record and
-    /// the command runs ([`Self::running_command`], so a foreign `A` from the
-    /// server before the probe does not cut it). A connection that drops
+    /// **The remote one only while the trail is the open local command's**
+    /// ([`Self::remote_is_current`]; the command runs by [`Self::running_command`], so a
+    /// foreign `A` from the server before the probe does not cut it). A connection that drops
     /// leaves no remote `D` and the remote trail would say "running" forever —
     /// the stripe accent and the counter ticking an idle window. Our local `D`
-    /// closing `P` ends it with no second path; the block stays `Pending`, i.e.
+    /// ends it with no second path; the block stays `Pending`, i.e.
     /// not drawn (the local `exit` command's fate).
     pub(crate) fn running_blocks(&self) -> RunningBlocks {
-        let remote = self.remote_shell.and_then(|shell| {
-            let open = self.running_command().is_some()
-                && matches!(
-                    self.local.blocks.last(),
-                    Some((id, Outcome::Pending { .. })) if id == shell.parent
-                );
-            if !open {
-                return None;
-            }
-            self.remote.running().map(|id| (shell, id))
-        });
+        let remote = self
+            .remote_shell
+            .filter(|_| self.remote_is_current())
+            .and_then(|shell| self.remote.running().map(|id| (shell, id)));
         RunningBlocks {
             local: self.local.running(),
             remote,
         }
     }
 
-    /// Our remote shell's pid while it runs under the open `ssh` block — the
-    /// server-side root of the pane's listening ports. `None` locally, before
-    /// our remote shell's first mark, and once its `ssh` block is no longer
-    /// the open local command (the dropped connection's rule,
-    /// [`Self::running_blocks`]).
+    /// Our remote shell's pid while it is the open `ssh`'s — the server-side root of the
+    /// pane's listening ports. `None` locally, before our remote shell's first mark, and once
+    /// its trail is no longer the present (the dropped connection's rule,
+    /// [`Self::remote_is_current`]).
     pub(crate) fn remote_shell_pid(&self) -> Option<u32> {
-        let shell = self.remote_shell?;
-        let open = self.context.remote.is_some()
-            && self.running_command().is_some()
-            && matches!(
-                self.local.blocks.last(),
-                Some((id, Outcome::Pending { .. })) if id == shell.parent
-            );
-        open.then_some(shell.pid)
+        self.remote_shell
+            .filter(|_| self.context.remote.is_some() && self.remote_is_current())
+            .map(|shell| shell.pid)
     }
 
     /// How long the command a tab calls "running" has run; `None` when none
     /// runs — the tab bar's ring and its clock ([`crate::Session::activity`]).
     ///
     /// **In a remote session** (the probe set a target) it is our remote
-    /// shell's command, and only while its `ssh` block is the open local
-    /// command ([`Self::running_blocks`], the one copy of the dropped
+    /// shell's command, and only while its trail is the open `ssh`'s
+    /// ([`Self::running_blocks`] → [`Self::remote_is_current`], the one copy of the dropped
     /// connection's rule): the local command there is `ssh` itself, running
     /// throughout, and a plain ssh with no remote shell of ours is a session,
     /// not a running job. **Locally** it is the phase — any `C` the shell
@@ -12856,12 +12851,14 @@ mod tests {
         assert!(log.prompt_editing() && log.at_prompt());
     }
 
-    /// The other side of the rule above: a server's shell that is in front is at its prompt
-    /// whatever block its pane runs under. A pane that shows a server's terminal again runs it as
-    /// its first program (block 0), and the shell there was born under the `ssh` of another pane
-    /// (`P` 5); nothing of the pane's own (a program noted in front) moves it off its prompt.
+    /// The other side of the rule above: a server's shell that is in front is the pane's present
+    /// whatever block its pane runs under. A pane that shows a server's terminal again (bateri
+    /// started after the Mac's, its own terminals gone) runs it as its first program (block 0),
+    /// and the shell there was born under the `ssh` of another pane (`P` 5). Its prompt is a
+    /// prompt, nothing of the pane's own (a program noted in front) moves it off it, and the
+    /// command it runs is the running block, with its counter.
     #[test]
-    fn a_server_shell_shown_again_by_a_new_pane_is_at_its_prompt() {
+    fn a_server_shell_shown_again_by_a_new_pane_is_the_panes_present() {
         let mut log = ShellLog::new(BLOCK_LOG_FLOOR);
         feed(&mut log, &first_command_begun());
         assert!(log.set_remote(Some(&RemoteTarget::ssh("prod"))));
@@ -12875,6 +12872,12 @@ mod tests {
         assert!(
             log.prompt_editing() && log.at_prompt(),
             "the server's prompt still stands"
+        );
+        feed(&mut log, b"\x1b]133;C;bt_remote=5.9.4\x07");
+        assert!(!log.prompt_editing());
+        assert!(
+            log.running_blocks().remote.is_some(),
+            "the server's command runs, and counts"
         );
     }
 
@@ -13037,22 +13040,36 @@ mod tests {
         assert_eq!(log.last_block(), Some(BlockKey::Local(1)), "ssh ended");
     }
 
-    /// The server's ports are scanned under our remote shell only while
-    /// its `ssh` block is the open local command.
+    /// The server's ports are scanned under our remote shell only while it is the open `ssh`'s:
+    /// not before it speaks, not once the `ssh` ended and not under the next one. Whatever block
+    /// it was born under: a pane that shows a server's terminal again runs it as block 0.
     #[test]
     fn the_remote_shell_pid_is_known_only_under_its_open_ssh() {
         let mut log = ssh_log();
         assert_eq!(log.remote_shell_pid(), None, "no remote mark yet");
         feed(&mut log, b"\x1b]133;A;bt_remote=1.9.4\x07");
         assert_eq!(log.remote_shell_pid(), Some(9));
-        let mut foreign = ssh_log();
-        feed(&mut foreign, b"\x1b]133;A;bt_remote=7.9.4\x07");
-        assert_eq!(foreign.remote_shell_pid(), None, "another block's shell");
+        let mut shown_again = ShellLog::new(BLOCK_LOG_FLOOR);
+        feed(&mut shown_again, &first_command_begun());
+        assert!(shown_again.set_remote(Some(&RemoteTarget::ssh("prod"))));
+        feed(&mut shown_again, b"\x1b]133;A;bt_remote=7.9.4\x07");
+        assert_eq!(
+            shown_again.remote_shell_pid(),
+            Some(9),
+            "a shell born under another pane's block"
+        );
         log.apply(Mark::CommandEnd {
             exit: Some(0),
             id: Some(1),
         });
         assert_eq!(log.remote_shell_pid(), None, "ssh ended");
+        // The next `ssh` is a plain one: the shell heard under the last is not its.
+        feed(
+            &mut log,
+            b"\x1b]133;A;bt_block=2\x07\x1b]133;B\x07\x1b]133;C\x07",
+        );
+        assert!(log.set_remote(Some(&RemoteTarget::ssh("prod"))));
+        assert_eq!(log.remote_shell_pid(), None, "the next ssh");
     }
 
     #[test]
@@ -13218,22 +13235,34 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_trail_runs_only_under_its_open_parent() {
-        // A remote mark whose parent is not the open local command (a stale or
-        // foreign `P`) never runs: no accent, no clock.
+    fn a_remote_trail_runs_only_under_its_open_ssh() {
+        // A remote block that ran when its `ssh` ended (the connection dropped, the terminal
+        // went) never runs again: not at the local prompt, and not under the next `ssh`, a plain
+        // one whose shell prints no marks to move the trail. No accent, no clock.
         let mut log = ssh_log();
         feed(
             &mut log,
-            b"\x1b]133;A;bt_remote=9.9.1\x07\x1b]133;C;bt_remote=9.9.1\x07",
+            b"\x1b]133;A;bt_remote=1.9.1\x07\x1b]133;C;bt_remote=1.9.1\x07",
         );
-        let running = log.running_blocks();
-        assert_eq!(running.remote, None);
+        assert!(log.running_blocks().remote.is_some());
         let key = BlockKey::Remote {
-            shell: shell(9),
+            shell: shell(1),
             id: 1,
         };
-        assert_eq!(log.stripe(key, running), None);
-        assert_eq!(log.duration(key, running), None);
+        let stale = |log: &ShellLog, when: &str| {
+            let running = log.running_blocks();
+            assert_eq!(running.remote, None, "{when}");
+            assert_eq!(log.stripe(key, running), None, "{when}");
+            assert_eq!(log.duration(key, running), None, "{when}");
+        };
+        feed(&mut log, b"\x1b]133;D;255;bt_block=1\x07");
+        stale(&log, "the ssh ended");
+        feed(
+            &mut log,
+            b"\x1b]133;A;bt_block=2\x07\x1b]133;B\x07\x1b]133;C\x07",
+        );
+        assert!(log.set_remote(Some(&RemoteTarget::ssh("prod"))));
+        stale(&log, "the next ssh");
     }
 
     #[test]
