@@ -30,6 +30,7 @@ of every installed copy. A version without a section is not released.
 - **A program's text field is set in the text its box says.** Its size, face, weight and italic are the box's, as on a web page (a field in a 13.5-point box is drawn in 13.5), and a box of rows is as tall as that many lines of the field's own font.
 - **A text field's words start at the edge of its box**, where the program's own text does, not a couple of points in from it.
 - **A program's text field stands on the same baseline as the words beside it**, so a label and its field read as one line.
+- **A program's tab strip has no scroll bar.** The edge that goes on fades out, and the mouse wheel scrolls the strip sideways.
 
 ### Fixed
 
