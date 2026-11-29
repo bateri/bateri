@@ -2679,6 +2679,10 @@ pub(crate) struct ShellLog {
     pub(crate) remote: BlockTrack,
     /// Whose the remote trail is; `None` before the first remote mark.
     pub(crate) remote_shell: Option<RemoteShell>,
+    /// The local command generation ([`Self::command`]) our remote shell last spoke in: the
+    /// trail says where the server's shell is only while that command runs
+    /// ([`Self::remote_state_now`]). `None` before the first remote mark.
+    pub(crate) remote_heard: Option<u64>,
     /// ZLE's display mirror. Under the same lock, because it is fed from the same
     /// stream and read by the same frame: a separate lock could catch the frame at a
     /// moment when the phase and the mirror contradict each other — like suppressing
@@ -3159,6 +3163,7 @@ impl ShellLog {
             local: BlockTrack::new(scrollback),
             remote: BlockTrack::new(scrollback),
             remote_shell: None,
+            remote_heard: None,
             dock: DockState::default(),
             context: DockContext::default(),
             host_rules: Vec::new(),
@@ -3401,6 +3406,7 @@ impl ShellLog {
         if self.remote_dock && self.end_since.take().is_some() {
             self.end_line();
         }
+        self.remote_heard = Some(self.command);
         if self.remote_shell != Some(remote.shell) {
             self.remote.clear();
             self.remote_shell = Some(remote.shell);
@@ -3647,12 +3653,9 @@ impl ShellLog {
     /// Whether the keyboard reaches a shell's own line editor — its prompt —
     /// rather than a program it started: the shell's marks have been seen and
     /// no command is running. In a remote session ssh is the local command,
-    /// so the remote shell's own trail answers ([`Self::remote`]), and only
-    /// once our remote shell has spoken; a remote shell without our
-    /// integration is never at a prompt here. The trail outlives its session
-    /// (a dropped connection leaves no remote `D`), so a later session to a
-    /// server without our integration may read an old prompt: the error is
-    /// toward the prompt's form, the side that types nothing into a line.
+    /// so the remote shell's own trail answers ([`Self::remote_state_now`]), and
+    /// only once our remote shell has spoken under the `ssh` that runs now; a
+    /// remote shell without our integration is never at a prompt here.
     ///
     /// Read by the function keys' encoding ([`crate::input::function_key`]):
     /// at a prompt a key goes in the form the shell binds, unless the shell
@@ -3664,9 +3667,31 @@ impl ShellLog {
             state.is_some_and(|state| state.phase != ShellPhase::Running)
         };
         if self.context.remote.is_some() {
-            return self.remote_shell.is_some() && idle(self.remote.state);
+            return idle(self.remote_state_now());
         }
         self.local.state.is_some() && self.running_command().is_none()
+    }
+
+    /// Where our remote shell is, as its trail says, while it is the shell of the local command
+    /// that runs now: it spoke in this command's generation ([`Self::remote_heard`]). The trail
+    /// outlives its session — a server's shell that goes with no `D` of its own (its terminal
+    /// ended at the prompt, or the connection dropped) leaves its last phase there — and a plain
+    /// `ssh` started after it in the same pane prints no marks to move it. Read then, the old
+    /// prompt would be taken for that `ssh`'s: every program's `hello` ignored, the keys sent in
+    /// the prompt's form. `None` before our remote shell's first mark and once a new local
+    /// command started without a word from it.
+    ///
+    /// **By the generation, not by the shell's parent block** ([`Self::running_blocks`]): a
+    /// server's terminal outlives the pane process that made it, and a pane that shows it again
+    /// (`ssh-hold --first`, block 0) runs under another block than the `P` its shell was born
+    /// with. Read by the parent, that shell's prompt would be no prompt, and a `hello` echoed at
+    /// it would be answered. A wrong `None` here opens the gate; the generation moves only with a
+    /// local command that starts, which a server's shell in front never has.
+    fn remote_state_now(&self) -> Option<ShellState> {
+        self.remote_shell?;
+        (self.remote_heard == Some(self.command))
+            .then_some(self.remote.state)
+            .flatten()
     }
 
     /// Whether a prompt is being edited: the shell has printed the end of its
@@ -3690,7 +3715,7 @@ impl ShellLog {
         let editing =
             |state: Option<ShellState>| state.is_some_and(|state| state.phase == ShellPhase::Input);
         if self.context.remote.is_some() {
-            return self.remote_shell.is_some() && editing(self.remote.state);
+            return editing(self.remote_state_now());
         }
         editing(self.local.state) && self.running_command().is_none()
     }
@@ -12801,6 +12826,56 @@ mod tests {
         feed(&mut log, b"\x1b]133;C;bt_remote=1.9.1\x07");
         assert!(!log.prompt_editing());
         assert!(!ShellLog::new(BLOCK_LOG_FLOOR).in_remote_session());
+    }
+
+    /// Our shell on the server went at its prompt with no word (its terminal was ended, bateri
+    /// taken off the server), its `ssh` ended, and the next `ssh` in the pane is a plain one to
+    /// the same server, whose shell prints no marks. The old prompt is not where that `ssh` is:
+    /// read as the prompt, it ignored the `hello` of every program started there, and they
+    /// opened with no view.
+    #[test]
+    fn a_server_shell_that_went_at_its_prompt_is_not_the_prompt_of_the_next_ssh() {
+        let mut log = ssh_log();
+        feed(&mut log, b"\x1b]133;A;bt_remote=1.9.1\x07");
+        feed(&mut log, b"\x1b]133;B;bt_remote=1.9.1\x07");
+        assert!(log.prompt_editing() && log.at_prompt());
+        // The `ssh` ends, and the next one starts.
+        feed(&mut log, b"\x1b]133;D;1;bt_block=1\x07");
+        feed(
+            &mut log,
+            b"\x1b]133;A;bt_block=2\x07\x1b]133;B\x07\x1b]133;C\x07",
+        );
+        assert!(log.set_remote(Some(&RemoteTarget::ssh("prod"))));
+        assert!(
+            !log.prompt_editing(),
+            "the shell that went is not this ssh's"
+        );
+        assert!(!log.at_prompt(), "nor are its keys the prompt's");
+        // Our shell on the server speaks under this `ssh`: its prompt counts.
+        feed(&mut log, b"\x1b]133;B;bt_remote=2.7.1\x07");
+        assert!(log.prompt_editing() && log.at_prompt());
+    }
+
+    /// The other side of the rule above: a server's shell that is in front is at its prompt
+    /// whatever block its pane runs under. A pane that shows a server's terminal again runs it as
+    /// its first program (block 0), and the shell there was born under the `ssh` of another pane
+    /// (`P` 5); nothing of the pane's own (a program noted in front) moves it off its prompt.
+    #[test]
+    fn a_server_shell_shown_again_by_a_new_pane_is_at_its_prompt() {
+        let mut log = ShellLog::new(BLOCK_LOG_FLOOR);
+        feed(&mut log, &first_command_begun());
+        assert!(log.set_remote(Some(&RemoteTarget::ssh("prod"))));
+        feed(&mut log, b"\x1b]133;A;bt_remote=5.9.4\x07");
+        feed(&mut log, b"\x1b]133;B;bt_remote=5.9.4\x07");
+        assert!(log.prompt_editing() && log.at_prompt());
+        assert!(
+            !log.program_in_front(None),
+            "a remote session is no program here"
+        );
+        assert!(
+            log.prompt_editing() && log.at_prompt(),
+            "the server's prompt still stands"
+        );
     }
 
     /// A program hands the pane to a shell of its own for a while (an editor's
