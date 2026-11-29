@@ -33,6 +33,7 @@ of every installed copy. A version without a section is not released.
 - **A text field's words start at the edge of its box**, where the program's own text does, not a couple of points in from it.
 - **A program's text field stands on the same baseline as the words beside it**, so a label and its field read as one line.
 - **A program's tab strip has no scroll bar.** The edge that goes on fades out, and the mouse wheel scrolls the strip sideways.
+- **A program's list or tree hands the page a key that would move its cursor nowhere**, such as ↑ on its first row; a program with arrow keys of its own may act on it until it updates.
 
 ### Fixed
 

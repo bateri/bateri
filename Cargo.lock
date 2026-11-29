@@ -1695,7 +1695,7 @@ dependencies = [
 [[package]]
 name = "pencere"
 version = "0.4.1"
-source = "git+https://github.com/bateri/pencere?rev=49e428a460de4e1f2219f01047ab97f639622f28#49e428a460de4e1f2219f01047ab97f639622f28"
+source = "git+https://github.com/bateri/pencere?rev=29f175f2560043a67ea5b508a8bd7b50fa493054#29f175f2560043a67ea5b508a8bd7b50fa493054"
 dependencies = [
  "libc",
  "pencere-wire",
@@ -1706,7 +1706,7 @@ dependencies = [
 [[package]]
 name = "pencere-drive"
 version = "0.4.1"
-source = "git+https://github.com/bateri/pencere?rev=49e428a460de4e1f2219f01047ab97f639622f28#49e428a460de4e1f2219f01047ab97f639622f28"
+source = "git+https://github.com/bateri/pencere?rev=29f175f2560043a67ea5b508a8bd7b50fa493054#29f175f2560043a67ea5b508a8bd7b50fa493054"
 dependencies = [
  "miniz_oxide 0.8.9",
  "pencere-editor",
@@ -1719,7 +1719,7 @@ dependencies = [
 [[package]]
 name = "pencere-editor"
 version = "0.4.1"
-source = "git+https://github.com/bateri/pencere?rev=49e428a460de4e1f2219f01047ab97f639622f28#49e428a460de4e1f2219f01047ab97f639622f28"
+source = "git+https://github.com/bateri/pencere?rev=29f175f2560043a67ea5b508a8bd7b50fa493054#29f175f2560043a67ea5b508a8bd7b50fa493054"
 dependencies = [
  "pencere-view",
  "regex",
@@ -1730,7 +1730,7 @@ dependencies = [
 [[package]]
 name = "pencere-host"
 version = "0.4.1"
-source = "git+https://github.com/bateri/pencere?rev=49e428a460de4e1f2219f01047ab97f639622f28#49e428a460de4e1f2219f01047ab97f639622f28"
+source = "git+https://github.com/bateri/pencere?rev=29f175f2560043a67ea5b508a8bd7b50fa493054#29f175f2560043a67ea5b508a8bd7b50fa493054"
 dependencies = [
  "ed25519-dalek",
  "pencere-wire",
@@ -1741,7 +1741,7 @@ dependencies = [
 [[package]]
 name = "pencere-sandbox"
 version = "0.4.1"
-source = "git+https://github.com/bateri/pencere?rev=49e428a460de4e1f2219f01047ab97f639622f28#49e428a460de4e1f2219f01047ab97f639622f28"
+source = "git+https://github.com/bateri/pencere?rev=29f175f2560043a67ea5b508a8bd7b50fa493054#29f175f2560043a67ea5b508a8bd7b50fa493054"
 dependencies = [
  "hayro",
  "hound",
@@ -1759,7 +1759,7 @@ dependencies = [
 [[package]]
 name = "pencere-view"
 version = "0.4.1"
-source = "git+https://github.com/bateri/pencere?rev=49e428a460de4e1f2219f01047ab97f639622f28#49e428a460de4e1f2219f01047ab97f639622f28"
+source = "git+https://github.com/bateri/pencere?rev=29f175f2560043a67ea5b508a8bd7b50fa493054#29f175f2560043a67ea5b508a8bd7b50fa493054"
 dependencies = [
  "taffy",
 ]
@@ -1767,7 +1767,7 @@ dependencies = [
 [[package]]
 name = "pencere-wire"
 version = "0.4.1"
-source = "git+https://github.com/bateri/pencere?rev=49e428a460de4e1f2219f01047ab97f639622f28#49e428a460de4e1f2219f01047ab97f639622f28"
+source = "git+https://github.com/bateri/pencere?rev=29f175f2560043a67ea5b508a8bd7b50fa493054#29f175f2560043a67ea5b508a8bd7b50fa493054"
 dependencies = [
  "serde",
  "serde_json",
