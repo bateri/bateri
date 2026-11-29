@@ -21,6 +21,8 @@ of every installed copy. A version without a section is not released.
 - **A line too long for a program's text box fades out at the edge** instead of being cut, and so does a text the program asks to fade rather than end in “…”.
 - **A program's screen can put a ring around a box without giving it room**, and the library's focused buttons, inputs and tabs now wear one: their text no longer moves when they take the focus.
 - **Words of different sizes in a row can stand on one baseline**, as `align-items: baseline` does on a web page.
+- **A program's lists, dialogs, status bar and find bar take the kit library's new options;** a page can add a spinner and a progress bar.
+- **A screen reader reads the description of a program's text field**, not only its name.
 
 ### Changed
 

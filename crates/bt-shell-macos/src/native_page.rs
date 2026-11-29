@@ -2253,6 +2253,23 @@ fn array_of(made: &[Option<Made>], places: &[usize]) -> Retained<NSArray> {
     NSArray::from_retained_slice(&objects)
 }
 
+/// What the page says a field is for (its description, else its tip's words where they say more
+/// than its name), put where a screen reader reads it: on what AppKit reads of the field (`object`,
+/// from [`FieldView::read`]: its cell, or the text view of lines). Nothing where the page took it
+/// back.
+fn put_help(object: &AnyObject, help: Option<&str>) {
+    let help = help.map(NSString::from_str);
+    // SAFETY: `setAccessibilityHelp:` is the setter of NSAccessibility's property of that name,
+    // which an NSCell and an NSTextView answer; what is asked first is whether this object does,
+    // and the argument is a string or nil.
+    unsafe {
+        let answers: bool = msg_send![object, respondsToSelector: sel!(setAccessibilityHelp:)];
+        if answers {
+            let _: () = msg_send![object, setAccessibilityHelp: help.as_deref()];
+        }
+    }
+}
+
 /// The tree the plan says, put on the elements: who holds whom (with each place in its holder's
 /// space), and what a table, an outline, a row, a header, a cell and a list say of themselves; the
 /// kind the page gave, the help, the commands that can be done on it.
@@ -2286,6 +2303,7 @@ fn relate(pane: &TerminalPane, items: &[Accessible], nodes: &[AxNode], made: &[O
                     }
                 }
             }
+            put_help(object, node.help.as_deref());
             continue;
         }
         let Some(Made::Page(element)) = made.get(at).and_then(Option::as_ref) else {
@@ -3576,7 +3594,36 @@ pub(crate) fn field_problems(mtm: MainThreadMarker) -> Vec<String> {
     lines_drop_problems(mtm, &mut problems);
     lines_bar_problems(mtm, &mut problems);
     lines_problems(mtm, &mut problems);
+    help_problems(mtm, &mut problems);
     problems
+}
+
+/// What a page says a field is for is what a screen reader reads of the field after its name, of a
+/// field of one line, of a secret and of lines (what AppKit reads of each is not the same object),
+/// and it is gone again where the page took it back.
+fn help_problems(mtm: MainThreadMarker, problems: &mut Vec<String>) {
+    let read = |object: &AnyObject| -> Option<String> {
+        // SAFETY: NSAccessibility's `accessibilityHelp`, which takes nothing and gives a string or nil.
+        let help: Option<Retained<NSString>> = unsafe { msg_send![object, accessibilityHelp] };
+        help.map(|help| help.to_string())
+    };
+    for kind in [FieldKind::Line, FieldKind::Secret, FieldKind::Lines] {
+        let field = field_of(mtm, kind, Weak::new(), Some("Monaco"), &terminal(12.5));
+        let object = field.read();
+        put_help(&object, Some("What the others call you"));
+        if read(&object).as_deref() != Some("What the others call you") {
+            problems.push(format!(
+                "a {kind:?} field is not read with the description the page gave it: {:?}",
+                read(&object)
+            ));
+        }
+        put_help(&object, None);
+        if let Some(left) = read(&object) {
+            problems.push(format!(
+                "a {kind:?} field is still read with {left:?} after the page took its description back"
+            ));
+        }
+    }
 }
 
 /// Where the first glyph of a field's text is drawn from the left of the text box the page gave it,

@@ -79,7 +79,10 @@ pub fn plan(items: &[Accessible]) -> Vec<AxNode> {
             item.detail.description.as_deref(),
             item.detail.keys.as_deref(),
         ) {
-            (Some(what), Some(keys)) => Some(format!("{what}. Keys: {keys}")),
+            // A page's words for what it is for usually end in a full stop: one stop, not two.
+            (Some(what), Some(keys)) => {
+                Some(format!("{}. Keys: {keys}", what.trim_end_matches('.')))
+            }
             (Some(what), None) => Some(what.to_owned()),
             (None, Some(keys)) => Some(format!("Keys: {keys}")),
             (None, None) => None,
@@ -425,6 +428,33 @@ mod tests {
         assert_eq!(nodes[2].role_description.as_deref(), Some("process"));
         assert_eq!(nodes[2].help.as_deref(), Some("Ends the process. Keys: ⌘K"));
         assert_eq!(nodes[2].actions, [("Kill".to_owned(), Id::named("kill"))]);
+    }
+
+    /// What a page says an element is for, written as a sentence, is read with its keys after it
+    /// without a second full stop; alone it is read as written.
+    #[test]
+    fn a_description_that_ends_in_a_full_stop_is_followed_by_the_keys_with_one() {
+        let said = |description: &str, keys: Option<&str>| {
+            let mut button = item(AccessibleRole::Button, "Save", None);
+            button.detail = Detail {
+                description: Some(description.to_owned()),
+                keys: keys.map(str::to_owned),
+                ..Detail::default()
+            };
+            plan(&[button])[0].help.clone()
+        };
+        assert_eq!(
+            said("Writes the file to disk.", Some("⌘S")).as_deref(),
+            Some("Writes the file to disk. Keys: ⌘S")
+        );
+        assert_eq!(
+            said("Writes the file to disk", Some("⌘S")).as_deref(),
+            Some("Writes the file to disk. Keys: ⌘S")
+        );
+        assert_eq!(
+            said("Writes the file to disk.", None).as_deref(),
+            Some("Writes the file to disk.")
+        );
     }
 
     #[test]

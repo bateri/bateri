@@ -3774,7 +3774,7 @@ const GROUPS_PAGE: &str = r#"return {
             :child(pencere.div():press("outside"):role("button"):label("Outside"):w(120):h(24))
             :child(pencere.div():role("dialog"):label("Settings"):col():gap(12):p(10):w(320):h(140)
                 :child(pencere.div():press("ok"):role("button"):label("OK"):w(80):h(24))
-                :child(pencere.div():text_field("name"):w(240):h(20):child(pencere.text("NAME"))))
+                :child(pencere.div():text_field("name"):description("What the others call you"):w(240):h(20):child(pencere.text("NAME"))))
     end,
 }"#;
 
@@ -3815,8 +3815,9 @@ fn middle(object: &AnyObject) -> NSPoint {
 /// stands on the page, a dialog for what is in it. (A pane left out of the tree, as a view is,
 /// was named as the parent of elements the window listed as its own, and VoiceOver, inside a
 /// dialog or a table, could not move from the first thing in it.) A field is read by its cell, a
-/// text field; a hit test finds the element at a point, asked of the pane or of the terminal's view
-/// under it; and with the page down the pane is no element again.
+/// text field, and with the description the page gave it; a hit test finds the element at a point,
+/// asked of the pane or of the terminal's view under it; and with the page down the pane is no
+/// element again.
 fn a_screen_reader_reads_a_page_as_the_panes_group(
     mtm: MainThreadMarker,
     window: &NSWindow,
@@ -3897,6 +3898,12 @@ fn a_screen_reader_reads_a_page_as_the_panes_group(
     assert!(
         field.downcast_ref::<objc2_app_kit::NSCell>().is_some(),
         "a field is read by its cell"
+    );
+    // What the page says the field is for is read after its name, and shows no tooltip.
+    assert_eq!(
+        ax_words(field, sel!(accessibilityHelp)).as_deref(),
+        Some("What the others call you"),
+        "a field is read with the description the page gave it"
     );
     // The element at the button's middle, asked of the pane and of the terminal's view.
     let point = middle(ok);
