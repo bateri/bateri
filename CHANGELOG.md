@@ -38,6 +38,7 @@ of every installed copy. A version without a section is not released.
 
 ### Fixed
 
+- **A program's page comes to rest when a panel closes while it scrolls**, instead of keeping the terminal drawing.
 - **bateri asks again before it returns to a server it was removed from.** If it was taken off from another computer, or through another port of the same account, the next `ssh` asks instead of setting the server up silently.
 - **Removing bateri from a server, or answering Plain ssh for it, leaves the other ports and users of its address alone.** If an earlier removal or answer turned them off, delete that host's `integration = false` line in settings.toml.
 - **Server panes show what runs there after your Mac restarts.** A pane that came back to a terminal on a server lost the timer of the command running there, the tab's running ring and the server's open ports. Now they show as before.
