@@ -2766,7 +2766,7 @@ the server's rc files.
   “{host}” takes the answer back. There is no "always": for the other servers the
   answer is this setting. A server bateri has put its files on from this Mac is
   not asked about again, and neither is one whose entry says `integration =
-  true`. A production mark colors the dock and decides nothing else: a
+  true` or one you chose Shell ▸ Set Up bateri on “{host}” for. A production mark colors the dock and decides nothing else: a
   production host is asked about like the rest. A pane that has no row is not
   asked and no login is made for it: it is a plain `ssh`. Where there is no dock
   (`[shell] integration` is `"blocks"` or `"off"`, or the shell has no integration,
@@ -2848,7 +2848,14 @@ the server's rc files.
   connect to host, with ssh host or a new tab, bateri puts its folder there and
   that terminal keeps running if the connection drops. The terminal open now stays
   as it is.* (a plain `ssh`'s shell cannot be moved onto kablo while it runs).
-  **Set Up** writes `integration = true` as that host's **own** decision: if
+  **Set Up** is a yes for that server — the `user@host:port` the tab's `ssh`
+  reaches — and is kept in bateri's own file, not in `settings.toml`: another
+  port or another user of the same address is still asked on its own. The
+  settings are written only where they say no for the host (`integration =
+  "off"`, or the host's entry says `false`), because that no is the host's and
+  only the host's entry turns it; every server reached through that name is
+  then set up without asking. There **Set Up** writes `integration = true` as
+  that host's **own** decision: if
   there is an entry for exactly that host, its `integration` line is added or
   changed in place (its mark is not touched); otherwise, or if a pattern
   carrying `integration` comes before it, `{ host = "…", integration = true }`
@@ -2862,8 +2869,8 @@ the server's rc files.
   for. The item can be used where the next connection would not set the server
   up: its `integration` is `off` or it is one of those four records, or `ask` has not been answered for
   it (whether or not bateri's files are on it). It is grayed out in a local tab and where the next `ssh` sets the
-  server up anyway (`auto`, an entry that says yes, or files bateri put there
-  with `ask`). Remove, below, does not depend on it: both can be usable at once.
+  server up anyway (`auto`, an entry that says yes, files bateri put there
+  with `ask`, or a Set Up already chosen for it). Remove, below, does not depend on it: both can be usable at once.
   The next `ssh` sets the server up without asking and shows it in the row; an
   open connection stays as it is.
 - **Taking bateri off a server**: while the pane has an `ssh` running, **Shell ▸

@@ -3297,29 +3297,45 @@ impl AppDelegate {
             .unwrap_or_default()
     }
 
-    /// The yes of the question Shell ▸ Set Up bateri on “{host}” asks: writes the host's own
-    /// `[remote] hosts` entry (`SettingsEdit::RemoteHostIntegration`, a yes that asks nothing) —
-    /// the Mark … as ▸ path: the menu only writes, nothing is written to an unparseable file, and
-    /// the next `ssh` reads the file — and forgets the server's `plain` and `nokablo` rows, the one
-    /// way back for a server branded by mistake (`ssh_wrap::forget_stamps`: `ssh -G` and the
-    /// state file, on a thread of its own; not in a timed run). `argv` is the `ssh` of the pane that
-    /// was asked, as it was then: the key tab may be another by now. The terminal open now is not
-    /// touched.
+    /// The yes of the question Shell ▸ Set Up bateri on “{host}” asks. It is a yes for **the
+    /// server the pane's `ssh` reaches** — this user at this address and port — and is kept under
+    /// that server's key (`ssh_wrap::choose`: `ssh -G` and the state file, on a thread of its
+    /// own; not in a timed run), with what kept its `ssh` a plain one forgotten: the one way back
+    /// for a server branded by mistake, removed from or answered *Plain ssh* for. The settings
+    /// name a host without its port, so an entry there would set up every server reached through
+    /// that name without asking; it is written only where the settings themselves say no for the
+    /// host (`off`, or its own entry), since that no is the host's and nothing else turns it —
+    /// the Mark … as ▸ path (`SettingsEdit::RemoteHostIntegration`: the menu only writes, nothing
+    /// is written to an unparseable file, and the next `ssh` reads the file). `argv` is the `ssh`
+    /// of the pane that was asked, as it was then: the key tab may be another by now. The
+    /// terminal open now is not touched.
     pub(crate) fn set_up_host(&self, host: String, argv: Vec<String>) {
-        self.save_edit(&SettingsEdit::RemoteHostIntegration { host, on: true });
+        let refused = !self.file_settings().integration_for(&host).is_on();
+        if refused {
+            self.save_edit(&SettingsEdit::RemoteHostIntegration { host, on: true });
+        }
         if self.ivars().run.is_some() {
             return;
         }
         let _ = std::thread::Builder::new()
             .name("remote plain".into())
             .spawn(move || {
-                if let Some(home) = crate::child::home() {
-                    let _ = bt_shell_common::ssh_wrap::forget_stamps(
-                        &crate::ssh_route::SystemSsh,
+                let Some(home) = crate::child::home() else {
+                    return;
+                };
+                let (runner, path) = (crate::ssh_route::SystemSsh, crate::remote_hosts_path(&home));
+                // Where the host's entry now says yes, it is what sets the server up; elsewhere
+                // the server's own row is.
+                let _ = if refused {
+                    bt_shell_common::ssh_wrap::forget_stamps(&runner, &argv, &path)
+                } else {
+                    bt_shell_common::ssh_wrap::choose(
+                        &runner,
                         &argv,
-                        &crate::remote_hosts_path(&home),
-                    );
-                }
+                        &path,
+                        bt_shell_common::ssh_wrap::unix_now(),
+                    )
+                };
             });
     }
 

@@ -26,6 +26,7 @@ of every installed copy. A version without a section is not released.
 
 ### Changed
 
+- **Shell ▸ Set Up bateri on “host” is a yes for that server alone.** Another port or another user of the same address is still asked before bateri puts anything there.
 - **A border takes room inside its box in a program's screen**, as it does on a web page. A program's cards and fields can sit a pixel or two differently until the program updates.
 - **A program's text editor and web page stay inside the border and padding of their box**, as they do on a web page; the border and padding are no longer drawn under the text or the page.
 - **The scroll bars of a box with a border stand inside the border** in a program's screen, as on a web page.

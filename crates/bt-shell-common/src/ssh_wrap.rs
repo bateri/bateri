@@ -378,6 +378,13 @@ pub enum Fact {
     /// Set Up bateri on “{host}” takes the row back. Under the server's key for the reason
     /// [`Fact::Removed`] is: the answer was for this user at this address and port.
     Declined,
+    /// The person chose Shell ▸ Set Up bateri on “{host}” for the server: its next connection
+    /// sets it up without asking ([`choose`]). It is the "yes" where the setting asks, kept
+    /// under the server's key for the reason [`Fact::Removed`] is — the host's entry in the
+    /// settings would say yes for every server reached through that name, and bateri writes to
+    /// none it was not told to. The row goes when the set-up starts ([`Fact::Touched`] says the
+    /// rest), so a set-up the person stops, or files taken off later, are asked about again.
+    Chosen,
 }
 
 impl Fact {
@@ -389,6 +396,7 @@ impl Fact {
             Self::NoKablo => "nokablo",
             Self::Removed => "removed",
             Self::Declined => "declined",
+            Self::Chosen => "chosen",
         }
     }
 
@@ -400,6 +408,7 @@ impl Fact {
             "nokablo" => Some(Self::NoKablo),
             "removed" => Some(Self::Removed),
             "declined" => Some(Self::Declined),
+            "chosen" => Some(Self::Chosen),
             _ => None,
         }
     }
@@ -1742,13 +1751,34 @@ const STAMPS: [Fact; 4] = [Fact::Plain, Fact::NoKablo, Fact::Removed, Fact::Decl
 /// Whether the next connection **sets the server `key` up** — puts bateri on it
 /// without asking: the integration is on for the host (`integration`, [`Settings::integration_for`]),
 /// no stamp ([`STAMPS`]) keeps its `ssh` a plain one, and the person either said so (`auto`, the
-/// host's own entry) or bateri is on the server already ([`Fact::Touched`]). When it does not, the
-/// connection is a plain `ssh` or asks first, and Shell ▸ Set Up bateri on “{host}” is the way to
-/// the other.
+/// host's own entry, Shell ▸ Set Up for this server: [`Fact::Chosen`]) or bateri is on the server
+/// already ([`Fact::Touched`]). When it does not, the connection is a plain `ssh` or asks first,
+/// and Shell ▸ Set Up bateri on “{host}” is the way to the other.
 pub fn sets_up_next(integration: RemoteIntegration, state: &HostState, key: &str) -> bool {
     integration.is_on()
         && !STAMPS.iter().any(|stamp| state.knows(*stamp, key))
-        && (integration == RemoteIntegration::Auto || state.knows(Fact::Touched, key))
+        && (integration == RemoteIntegration::Auto
+            || state.knows(Fact::Touched, key)
+            || state.knows(Fact::Chosen, key))
+}
+
+/// Shell ▸ Set Up bateri on “{host}”, where the setting leaves the server to be asked about or
+/// set up: the server behind `ssh` (an argv like [`record_posix`]'s) is set up by its next
+/// connection without a question ([`Fact::Chosen`], at `at`), and what kept its `ssh` a plain one
+/// is forgotten ([`STAMPS`]). One write, under the lock, and for this server alone: another port
+/// or another user of the address is asked on its own. `Ok(false)` when `ssh -G` cannot say which
+/// server it is.
+pub fn choose(runner: &dyn SshRunner, ssh: &[String], path: &Path, at: u64) -> io::Result<bool> {
+    let Some(key) = key_of(runner, ssh) else {
+        return Ok(false);
+    };
+    rewrite(path, LOCK_PATIENCE, |state| {
+        for stamp in STAMPS {
+            state.forget(stamp, &key);
+        }
+        state.note(Fact::Chosen, &key, at);
+    })
+    .map(|()| true)
 }
 
 /// Forgets what makes the server behind `ssh` (an argv like [`record_posix`]'s) a plain one — that
@@ -2404,17 +2434,19 @@ mod tests {
         state.note(Fact::Posix, "u@h:22", 8);
         state.note(Fact::Removed, "v@h:22", 9);
         state.note(Fact::Declined, "w@h:22", 10);
+        state.note(Fact::Chosen, "x@h:22", 11);
         let text = state.render();
         assert_eq!(
             text,
-            "nokablo\tu@h:22\t7\nposix\tu@h:22\t8\nremoved\tv@h:22\t9\ndeclined\tw@h:22\t10\n"
+            "nokablo\tu@h:22\t7\nposix\tu@h:22\t8\nremoved\tv@h:22\t9\ndeclined\tw@h:22\t10\n\
+             chosen\tx@h:22\t11\n"
         );
         assert_eq!(HostState::parse(&text), state);
         // What an older build reads of the same file: the rows it knows.
         let older = text
             .lines()
             .filter(|line| {
-                !["nokablo", "removed", "declined"]
+                !["nokablo", "removed", "declined", "chosen"]
                     .iter()
                     .any(|name| line.starts_with(name))
             })
@@ -3001,6 +3033,47 @@ mod tests {
         }
         // Another server's rows say nothing of this one.
         assert!(!sets_up_next(Ask, &state, "v@h:22"));
+        // Shell ▸ Set Up, chosen for a server nobody answered for: `ask` asks no more, `off`
+        // still writes nothing, and a stamp is still a stamp.
+        let mut chosen = HostState::default();
+        chosen.note(Fact::Chosen, "v@h:22", 1);
+        assert!(sets_up_next(Ask, &chosen, "v@h:22"));
+        assert!(!sets_up_next(Off, &chosen, "v@h:22"));
+        assert!(!sets_up_next(Ask, &chosen, "v@h:2222"), "another port");
+        chosen.note(Fact::Removed, "v@h:22", 2);
+        assert!(!sets_up_next(Ask, &chosen, "v@h:22"));
+    }
+
+    /// Shell ▸ Set Up is a yes for the server it was chosen in: the other ports and users of the
+    /// address are asked about as they were, and what kept that server's `ssh` plain is forgotten.
+    #[test]
+    fn choosing_a_server_sets_it_up_next_and_says_nothing_of_the_other_ports_of_its_address() {
+        use RemoteIntegration::Ask;
+        let dir = scratch("choose");
+        let path = dir.join("remote-hosts");
+        take_off(&path, "a@h:22", 1).expect("taken off");
+        record(&path, Fact::Declined, "a@h:22", 1, LOCK_PATIENCE).expect("a row");
+        record(&path, Fact::Declined, "a@h:2222", 1, LOCK_PATIENCE).expect("a row");
+        let ssh = words(&["ssh", "-p", "22", "a@h"]);
+        assert!(choose(&Doors, &ssh, &path, 9).expect("chosen"));
+        let state = load(&path);
+        assert!(state.knows(Fact::Chosen, "a@h:22"));
+        assert!(!state.knows(Fact::Removed, "a@h:22"));
+        assert!(!state.knows(Fact::Declined, "a@h:22"));
+        assert!(sets_up_next(Ask, &state, "a@h:22"));
+        assert_eq!(
+            kablo_path(&ssh[1..], &Settings::default(), &Doors, &state).map(|server| server.key),
+            Some("a@h:22".to_owned())
+        );
+        // The address's other port keeps its own answer, and its other user has none.
+        assert!(state.knows(Fact::Declined, "a@h:2222"));
+        for other in ["a@h:2222", "b@h:22"] {
+            assert!(!state.knows(Fact::Chosen, other), "{other}");
+            assert!(!sets_up_next(Ask, &state, other), "{other}");
+        }
+        // A server `ssh -G` cannot name is not chosen.
+        assert!(!choose(&Gconfig::new("garbage"), &ssh, &path, 9).expect("no key"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The seen nonces: a file per nonce beside the state file,

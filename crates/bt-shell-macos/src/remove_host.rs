@@ -404,8 +404,8 @@ impl TerminalPane {
         seat.begin(&alert, &answered);
     }
 
-    /// Shell ▸ Set Up bateri on “{host}”: asks, as a sheet of the pane, and on *Set Up* writes the
-    /// host's entry `integration = true` and forgets the stamps that kept the server's `ssh`
+    /// Shell ▸ Set Up bateri on “{host}”: asks, as a sheet of the pane, and on *Set Up* keeps the
+    /// yes for the pane's server and forgets the stamps that kept its `ssh`
     /// plain ([`crate::app::AppDelegate::set_up_host`]): the next connection to it sets bateri up
     /// without asking, and shows it in the dock. The terminal open is not touched. A beep when the
     /// pane has no `ssh`, the next connection sets the server up already (or that is not known

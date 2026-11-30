@@ -576,13 +576,24 @@ fn cancelling_the_set_up_takes_back_what_was_written_and_the_record() {
     let argv = backend.master(&host).expect("plan").expect("step");
     assert_eq!(run_argv(&argv), 0);
 
+    // The set-up came of Shell ▸ Set Up for this server: that yes was for this set-up.
+    ssh_wrap::record(
+        &world.state,
+        Fact::Chosen,
+        "u@h:22",
+        1,
+        ssh_wrap::LOCK_PATIENCE,
+    )
+    .expect("chosen");
     let stop = stopper(&world);
     assert!(backend.install_watched(&host, &[], &stop).is_err());
     // Something of bateri's was on the server when the person stopped it ...
     assert!(stop.written.load(std::sync::atomic::Ordering::SeqCst));
-    // ... and none of it is now, nor is the record: the next connection asks again.
+    // ... and none of it is now, nor is the record, nor the yes: the next connection asks again.
     assert!(!world.home.join(".local/share/bateri").exists());
-    assert!(!ssh_wrap::load(&world.state).knows(Fact::Touched, "u@h:22"));
+    let state = ssh_wrap::load(&world.state);
+    assert!(!state.knows(Fact::Touched, "u@h:22"));
+    assert!(!state.knows(Fact::Chosen, "u@h:22"));
     assert_eq!(backend.consent(&host), Consent::Ask);
     assert!(
         world.calls().iter().any(|call| call.contains("rm -rf")),
@@ -1059,6 +1070,22 @@ fn a_server_bateri_has_been_to_the_setting_and_the_entry_settle_without_asking()
     with_setting(&mut backend, Off, vec![]);
     assert_eq!(backend.consent(&server), Consent::Refused);
     with_setting(&mut backend, Ask, vec![entry("rasp", false)]);
+    assert_eq!(backend.consent(&server), Consent::Refused);
+    std::fs::remove_file(&world.state).expect("state gone");
+
+    // Shell ▸ Set Up, chosen for this server, is its yes where the setting asks — and its
+    // alone: the same host through another port is asked about as it was.
+    let mut state = ssh_wrap::HostState::default();
+    state.note(Fact::Chosen, "u@h:22", 1);
+    std::fs::write(&world.state, state.render()).expect("state");
+    with_setting(&mut backend, Ask, vec![]);
+    assert_eq!(backend.consent(&server), Consent::Granted);
+    let other = KabloHost {
+        key: "u@h:2222".into(),
+        ..rasp("deploy@rasp")
+    };
+    assert_eq!(backend.consent(&other), Consent::Ask);
+    with_setting(&mut backend, Off, vec![]);
     assert_eq!(backend.consent(&server), Consent::Refused);
     std::fs::remove_file(&world.state).expect("state gone");
 

@@ -523,7 +523,10 @@ impl Backend for SshBackend {
             RemoteIntegration::Off => Consent::Refused,
             RemoteIntegration::Auto => Consent::Granted,
             RemoteIntegration::Ask => {
-                if ssh_wrap::load(&self.state_path).knows(Fact::Touched, &server.key) {
+                // bateri has been to this server, or the person chose Shell ▸ Set Up for it.
+                let state = ssh_wrap::load(&self.state_path);
+                if state.knows(Fact::Touched, &server.key) || state.knows(Fact::Chosen, &server.key)
+                {
                     return Consent::Granted;
                 }
                 Consent::Ask
@@ -607,6 +610,9 @@ impl Backend for SshBackend {
         // on it, and what removes them finds it by this record.
         let was_touched = ssh_wrap::load(&self.state_path).knows(Fact::Touched, &server.key);
         self.remember(Fact::Touched, server);
+        // The yes of Shell ▸ Set Up was for this set-up: from here the record above speaks, so
+        // that one the person stops, or files taken off later, are asked about again.
+        let _ = ssh_wrap::unrecord(&self.state_path, Fact::Chosen, &server.key);
         match install::ensure_watched(&channel, bundle, self.wants(server), watch) {
             Ok(installed) => {
                 // Terminals this user has on the server may run an earlier release, whether or
