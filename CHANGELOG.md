@@ -14,14 +14,14 @@ of every installed copy. A version without a section is not released.
 
 ### Added
 
-- **A hotkey window.** One shortcut slides a bateri window in from the edge of the screen over whatever you are doing, and the same shortcut sends it away; what runs in it keeps running. Settings ▸ Hotkey Window sets the shortcut, the edge and the size. A modifier tapped twice works too, with no permission to grant.
-- **Move a tab or a split to the hotkey window.** From the Window menu, a tab's right-click menu or the command palette. Drag its tab out and it becomes a window of its own.
+- **A hotkey window.** One shortcut slides a bateri window in from the edge of the screen and sends it away again, and what runs in it keeps running. Set it up in Settings ▸ Hotkey Window.
+- **Move a tab or a split into the hotkey window** from the Window menu, a tab's right-click menu or the command palette. Drag its tab out to make it a window again.
 - **`bateri hotkey`** shows, hides, toggles and pins the hotkey window from a terminal, Raycast or Shortcuts.
-- **A program's text box can say how many lines tall it is.** A box of lines is as tall as that many lines of your terminal's font, its text stays inside the box's padding, a click anywhere in the box starts typing in it, and when you type more lines than fit it scrolls, through the box's padding, and keeps the cursor in view.
+- **A program's text box can be several lines tall.** It scrolls when you type more than fits and keeps the cursor in view.
 - **A line too long for a program's text box fades out at the edge** instead of being cut, and so does a text the program asks to fade rather than end in “…”.
-- **A program's screen can put a ring around a box without giving it room**, and the library's focused buttons, inputs and tabs now wear one: their text no longer moves when they take the focus.
+- **Focused buttons, fields and tabs in a program's screen get a ring around them**, and their text no longer moves when they take the focus.
 - **Words of different sizes in a row can stand on one baseline**, as `align-items: baseline` does on a web page.
-- **A program's lists, dialogs, status bar and find bar take the kit library's new options;** a page can add a spinner and a progress bar.
+- **Programs can show a spinner and a progress bar**, and their lists, dialogs, status bar and find bar have new options.
 - **A screen reader, and an agent reading the page with `bateri view`, read the description of a program's text field**, not only its name.
 
 ### Changed
@@ -30,26 +30,26 @@ of every installed copy. A version without a section is not released.
 - **A border takes room inside its box in a program's screen**, as it does on a web page. A program's cards and fields can sit a pixel or two differently until the program updates.
 - **A program's text editor and web page stay inside the border and padding of their box**, as they do on a web page; the border and padding are no longer drawn under the text or the page.
 - **The scroll bars of a box with a border stand inside the border** in a program's screen, as on a web page.
-- **A program's text field is set in the text its box says.** Its size, face, weight and italic are the box's, as on a web page (a field in a 13.5-point box is drawn in 13.5), and a box of rows is as tall as that many lines of the field's own font.
+- **A program's text field uses the font of its box**, its size, face and weight, as on a web page.
 - **A text field's words start at the edge of its box**, where the program's own text does, not a couple of points in from it.
 - **A program's text field stands on the same baseline as the words beside it**, so a label and its field read as one line.
 - **A program's tab strip has no scroll bar.** The edge that goes on fades out, and the mouse wheel scrolls the strip sideways.
-- **A program's list or tree hands the page a key that would move its cursor nowhere**, such as ↑ on its first row; a program with arrow keys of its own may act on it until it updates.
+- **An arrow key a program's list or tree cannot use now reaches the program**, such as ↑ on the first row.
 
 ### Fixed
 
 - **A program's page comes to rest when a panel closes while it scrolls**, instead of keeping the terminal drawing.
 - **bateri asks again before it returns to a server it was removed from.** If it was taken off from another computer, or through another port of the same account, the next `ssh` asks instead of setting the server up silently.
 - **Removing bateri from a server, or answering Plain ssh for it, leaves the other ports and users of its address alone.** If an earlier removal or answer turned them off, delete that host's `integration = false` line in settings.toml.
-- **Server panes show what runs there after your Mac restarts.** A pane that came back to a terminal on a server lost the timer of the command running there, the tab's running ring and the server's open ports. Now they show as before.
-- **Programs open their screen again after you remove bateri from a server.** If you connected to that server again in the same pane, textpen and other programs drew themselves as pictures. Now they open as usual.
-- **A program's text fields stay in their boxes after a floating pane comes back from its capsule.** If the pane had changed size while minimized, a field such as a browser's address bar stood a row above its box until you resized the pane.
-- **A program's rounded boxes cut what they hold at their corners.** A picture, a list or a canvas inside a card with rounded corners no longer pokes out of them; a web page in a card still has square corners.
-- **A program's rounded text editor is cut at its corners**, gutter and highlighted line included, and a hint at the end of a long line fades out with the text instead of ending in “…”.
+- **Server panes show what runs there after your computer restarts**: the command's timer, the tab's running ring and the server's open ports.
+- **Programs open their screen again after you remove bateri from a server** and connect to it again in the same pane, instead of drawing themselves as pictures.
+- **A program's text fields stay in their boxes after a floating pane comes back from its capsule.** A browser's address bar could stand a row above its box.
+- **A program's rounded boxes cut what they hold at their corners**, so a picture or a list inside no longer pokes out.
+- **A program's rounded text editor is cut at its corners**, and a hint at the end of a long line fades out with the text.
 - **Words in different faces in one text stand on one baseline** in a program's screen, as they do on a web page.
-- **browserpen no longer asks for your keychain password.** Opening a page could bring up a macOS dialog about “Chromium Safe Storage”. After updating, you'll need to sign in to your sites in browserpen once more.
-- **Full screen uses the whole top row.** The sidebar button no longer leaves room for the hidden traffic lights, and when the menu bar slides down the window slides down with it instead of being covered.
-- **`bateri split` no longer leaves an empty shell behind.** When a program finished right away, as `ls` does, an empty shell took its pane. Now the pane closes with the program. Add `--keep-open` to keep its output on screen.
+- **browserpen no longer asks for your keychain password** for “Chromium Safe Storage”. After updating, sign in to your sites in browserpen once more.
+- **Full screen uses the whole top row**, and the window slides down with the menu bar instead of being covered by it.
+- **`bateri split` no longer leaves an empty shell behind** when its program ends at once, as `ls` does. Add `--keep-open` to keep the output on screen.
 
 ## [0.34.0] - 2026-11-25
 
