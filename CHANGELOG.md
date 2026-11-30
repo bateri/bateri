@@ -22,7 +22,7 @@ of every installed copy. A version without a section is not released.
 - **A program's screen can put a ring around a box without giving it room**, and the library's focused buttons, inputs and tabs now wear one: their text no longer moves when they take the focus.
 - **Words of different sizes in a row can stand on one baseline**, as `align-items: baseline` does on a web page.
 - **A program's lists, dialogs, status bar and find bar take the kit library's new options;** a page can add a spinner and a progress bar.
-- **A screen reader reads the description of a program's text field**, not only its name.
+- **A screen reader, and an agent reading the page with `bateri view`, read the description of a program's text field**, not only its name.
 
 ### Changed
 

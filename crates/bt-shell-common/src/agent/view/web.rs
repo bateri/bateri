@@ -155,6 +155,9 @@ pub fn parse(record: &str) -> Result<Reading, String> {
                     kind,
                     label: text(label),
                     hint: text(hint),
+                    // The script sends no description for a field (it has no item line either), so a web
+                    // field has none.
+                    description: None,
                     // A password's value is in no record, and so in no reading.
                     value: optional(value).filter(|_| kind != FieldKind::Secret),
                     covered: *covered == "1",
