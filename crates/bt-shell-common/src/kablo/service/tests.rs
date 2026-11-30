@@ -107,6 +107,9 @@ struct Fake {
     /// What the permission step says ([`Backend::consent`]); the log has it, and the answer, only
     /// when it is not a plain yes, so that the order of every other test's steps is as it was.
     consent: Mutex<Consent>,
+    /// What the look after the login says of a server this Mac believes bateri is on
+    /// ([`Backend::confirmed`]).
+    confirmed: AtomicBool,
     /// The bytes the install tells its watch of, as `(sent, total)`, before it goes on
     /// ([`Backend::install_watched`]).
     puts: Mutex<Vec<(u64, u64)>>,
@@ -190,6 +193,7 @@ impl Fake {
             kablo: AtomicBool::new(true),
             master: Mutex::new(None),
             consent: Mutex::new(Consent::Granted),
+            confirmed: AtomicBool::new(true),
             puts: Mutex::new(Vec::new()),
             install_holds: AtomicBool::new(false),
             fresh: AtomicBool::new(false),
@@ -391,6 +395,11 @@ impl Backend for Fake {
             self.note("consent");
         }
         consent
+    }
+
+    fn confirmed(&self, _: &KabloHost) -> bool {
+        self.note("confirmed");
+        self.confirmed.load(Ordering::SeqCst)
     }
 
     fn answered(&self, _: &KabloHost, answer: Answer) {
@@ -1668,6 +1677,77 @@ fn a_set_up_that_asked_nothing_shows_in_the_row_and_can_be_cancelled() {
     assert_eq!(rig.world.count("carry"), 0);
 }
 
+/// A server this Mac believes bateri is on is looked at once the login is made, before anything
+/// is written on the strength of the belief. One that still has bateri is set up with no
+/// question, as it always was.
+#[test]
+#[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+fn a_server_bateri_is_still_on_is_looked_at_after_the_login_and_set_up_with_no_question() {
+    let rig = Rig::new("known-there");
+    asking_pane(&rig);
+    *rig.world.consent.lock().expect("lock") = Consent::Known;
+    *rig.world.master.lock().expect("lock") =
+        Some(vec!["/bin/sh".into(), "-c".into(), "exit 0".into()]);
+    let _holder = Holder::new(&rig.socket(), "b-1");
+    rig.terminals(1);
+    until("the bridge", || rig.world.count("carry") == 1);
+    let log = rig.world.log();
+    assert_eq!(
+        log[..6],
+        [
+            "pane",
+            "route",
+            "consent",
+            "master",
+            "master_made:0",
+            "confirmed"
+        ],
+        "{log:?}"
+    );
+    assert_eq!(rig.world.count("setup:asking"), 0, "{log:?}");
+    assert_eq!(rig.world.count("install"), 1, "{log:?}");
+}
+
+/// One bateri was taken off since — from another computer, or through another port of the same
+/// account — has nothing of bateri's left: it is a new server, asked about before anything is
+/// written, and a *Plain ssh* writes nothing to it.
+#[test]
+#[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+fn a_server_bateri_was_taken_off_since_is_asked_about_again_before_anything_is_written() {
+    let rig = Rig::new("known-gone");
+    let pane = asking_pane(&rig);
+    *rig.world.consent.lock().expect("lock") = Consent::Known;
+    rig.world.confirmed.store(false, Ordering::SeqCst);
+    *rig.world.master.lock().expect("lock") =
+        Some(vec!["/bin/sh".into(), "-c".into(), "exit 0".into()]);
+    let mut holder = Holder::new(&rig.socket(), "b-1");
+    until("the question", || rig.world.count("setup:asking") == 1);
+    assert_eq!(
+        rig.world.log(),
+        [
+            "pane",
+            "route",
+            "consent",
+            "master",
+            "master_made:0",
+            "confirmed",
+            "setup:asking"
+        ]
+    );
+    rig.service.answer_setup(&pane, Answer::Plain);
+    assert_eq!(holder.outcome(), Outcome::FallBack);
+    assert_eq!(rig.world.count("answered:plain"), 1);
+    assert_eq!(rig.world.count("install"), 0);
+
+    // A pane that has no row to be asked in gets the plain `ssh`, and nothing is written.
+    rig.world.info.lock().expect("lock").rows = false;
+    let mut holder = Holder::new(&rig.socket(), "b-2");
+    assert_eq!(holder.outcome(), Outcome::FallBack);
+    assert_eq!(rig.world.count("setup:asking"), 1);
+    assert_eq!(rig.world.count("install"), 0);
+    assert_eq!(rig.world.count("carry"), 0);
+}
+
 /// A server the permission refuses is the plain `ssh`, with no question, no connection and no step.
 #[test]
 fn a_server_the_setting_refuses_is_the_plain_ssh_with_no_question_and_no_connection() {
@@ -1992,6 +2072,76 @@ fn a_bridge_that_ends_for_a_missing_kablo_has_it_written_again_before_the_next_d
     rig.service.retry_account("u@rasp:22");
     thread::sleep(Duration::from_millis(1500));
     assert_eq!(rig.world.count("refresh"), 1, "not written over and over");
+}
+
+/// A kablo that is gone from a server this Mac keeps no terminal on is not written again where
+/// the person is asked before bateri is put on a server: bateri was taken off it elsewhere (from
+/// another computer, or through another port of the same account), and mending it would put it
+/// back with nobody asked. The account is let go of; the next `ssh` is a first connection.
+#[test]
+#[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+fn a_kablo_gone_from_a_server_with_no_terminal_of_ours_is_not_written_again() {
+    let rig = Rig::new("left-behind");
+    let pane = asking_pane(&rig);
+    *rig.world.consent.lock().expect("lock") = Consent::Granted;
+    let mut holder = Holder::new(&rig.socket(), "b-1");
+    let terminal = rig.terminals(1).remove(0);
+    rig.world.bridge().write(&terminal, b"one");
+    until("one shown", || holder.shown.bytes() == b"one");
+    rig.world.bridge().exit(&terminal, Exit::Code(0));
+    assert_eq!(holder.outcome(), Outcome::Exit(0));
+
+    // The setting asks, and this Mac believes bateri is there: the bridge's kablo is gone.
+    *rig.world.consent.lock().expect("lock") = Consent::Known;
+    rig.world.confirmed.store(false, Ordering::SeqCst);
+    *rig.world.eof_cause.lock().expect("lock") = Cause::Missing;
+    let carried = rig.world.count("carry");
+    rig.world.break_connection();
+    rig.service.retry_account("u@rasp:22");
+    until("the dial that would have mended it", || {
+        rig.world.count("consent") == 1
+    });
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(rig.world.count("refresh"), 0, "nothing is written");
+    assert_eq!(rig.world.count("carry"), carried, "and no bridge is made");
+
+    // The account is gone: the next `ssh` is a first connection, looked at and asked about.
+    let mut next = Holder::new(&rig.socket(), "b-2");
+    until("the question", || rig.world.count("setup:asking") == 1);
+    assert_eq!(rig.world.count("confirmed"), 1);
+    assert_eq!(
+        rig.world.count("install"),
+        1,
+        "the first one's, and no other"
+    );
+    rig.service.answer_setup(&pane, Answer::Plain);
+    assert_eq!(next.outcome(), Outcome::FallBack);
+}
+
+/// A terminal of ours on that server is what a missing kablo is mended for, asked or not: its
+/// program runs on, and the bridge is how it is reached.
+#[test]
+#[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+fn a_kablo_gone_from_a_server_that_keeps_a_terminal_of_ours_is_written_again_where_the_person_is_asked()
+ {
+    let rig = Rig::new("mended-known");
+    let pane = pane_named(&rig.world);
+    let holder = Holder::new(&rig.socket(), "b-1");
+    let terminal = rig.terminals(1).remove(0);
+    rig.world.bridge().write(&terminal, b"one");
+    until("one shown", || holder.shown.bytes() == b"one");
+
+    *rig.world.consent.lock().expect("lock") = Consent::Known;
+    *rig.world.eof_cause.lock().expect("lock") = Cause::Missing;
+    rig.world.break_connection();
+    until("the loss told", || {
+        rig.world.links().last() == Some(&(pane.clone(), PaneLink::Reconnecting))
+    });
+    rig.service.retry_account("u@rasp:22");
+    until("kablo written again", || rig.world.count("refresh") == 1);
+    until("the pane back", || {
+        rig.world.links().last() == Some(&(pane.clone(), PaneLink::Live))
+    });
 }
 
 /// The terminals a removal ends cut the account's bridge and the removal deletes the kablo the

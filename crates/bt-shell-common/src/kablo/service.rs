@@ -397,9 +397,14 @@ impl Refusal {
 /// Whether bateri may put its files on a server, and how that is found out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Consent {
-    /// It may: the setting says to go ahead (`auto`, or the host's own entry), or bateri has been
-    /// there before, or the machine is this Mac.
+    /// It may: the setting says to go ahead (`auto`, or the host's own entry), or the person
+    /// chose to set this server up, or the machine is this Mac.
     Granted,
+    /// It may because bateri has been there before, which is this Mac's belief and no more: once
+    /// the login is made the server is looked at ([`Backend::confirmed`]), and one that has
+    /// nothing of bateri's left — it was taken off from another computer, or through another
+    /// port of the same account — is asked about as a new one is ([`Consent::Ask`]).
+    Known,
     /// The person is asked, in the pane's dock ([`Setup::Asking`]), once the login is made — the
     /// login is ssh's own, in the pane, and the question follows it. Nothing has been written to
     /// the server, and nothing is until the answer is in ([`Answer`]).
@@ -481,6 +486,15 @@ pub trait Backend: Send + Sync + 'static {
     /// a backend with nothing to ask.
     fn consent(&self, _server: &KabloHost) -> Consent {
         Consent::Granted
+    }
+
+    /// Whether the server this Mac believes bateri is on ([`Consent::Known`]) still has
+    /// something of bateri's, asked over the login that was just made. A server that has nothing
+    /// left is forgotten (the belief goes) and `false`: it is asked about again. A look that
+    /// says nothing whole is a `true`: nothing is concluded from it. The default is a backend
+    /// with nothing to look at.
+    fn confirmed(&self, _server: &KabloHost) -> bool {
+        true
     }
 
     /// Told what the person answered to the question of [`Consent::Ask`], to keep it: a *Plain
@@ -4245,12 +4259,27 @@ impl Core {
             // A kablo that could not be run is written again at every dial, for as long as it
             // takes: the dial after the server has room again is the one that brings it back.
             let tidy = entry.stale || entry.tidy_due;
+            let missing = entry.stale;
             let shared = Arc::clone(&self.shared);
             let started = thread::Builder::new()
                 .name("ssh-hold dials".into())
                 .spawn({
                     let account = account.clone();
                     move || {
+                        // A kablo that is gone from a server this Mac keeps no terminal on has
+                        // nothing to be mended for: bateri was taken off it (from another
+                        // computer, or through another port of the same account), and writing it
+                        // again would put bateri back where nobody asked for it. The account is
+                        // let go of as a removed one is; the next `ssh` looks at the server and
+                        // asks ([`Consent::Known`]). A setting that goes ahead by itself (`auto`,
+                        // the host's own yes) and this Mac's own account are mended as before.
+                        if missing
+                            && shared.ledger.terminals_of(&account).is_empty()
+                            && shared.backend.consent(&server) == Consent::Known
+                        {
+                            let _ = shared.tx.send(Msg::Removed(account));
+                            return;
+                        }
                         // The terminals are renewed before any bridge exists:
                         // the renewal does not replace one that runs.
                         let refreshed = if tidy {
@@ -5759,11 +5788,7 @@ fn prepare(
     // is off is told, once, where bateri can be set up from (they closed the dock themselves:
     // nothing is asked and no band is put up for it). A pane opened for a program is told nothing.
     if consent == Consent::Ask && !pane.can_show_row() {
-        return Err(if pane.tab.is_some() && pane.program.is_none() {
-            Refusal::unasked(&server)
-        } else {
-            Refusal::plain()
-        });
+        return Err(unasked(&server, pane));
     }
     // The login first: ssh's own questions (the server's key, a password) are asked in the pane
     // as they always were, and what is asked of the person after it needs no second password.
@@ -5784,6 +5809,16 @@ fn prepare(
     outcome
 }
 
+/// What a pane that cannot be asked in is refused with: the person's own `ssh` is told where
+/// bateri can be set up from, a pane opened for a program is told nothing.
+fn unasked(server: &KabloHost, pane: &PaneInfo) -> Refusal {
+    if pane.tab.is_some() && pane.program.is_none() {
+        Refusal::unasked(server)
+    } else {
+        Refusal::plain()
+    }
+}
+
 /// The steps of [`prepare`] after the login.
 fn set_up(
     shared: &Shared,
@@ -5795,6 +5830,18 @@ fn set_up(
     row: &Row<'_>,
 ) -> Result<Ready, Refusal> {
     let backend = &shared.backend;
+    // What this Mac believes of the server is looked at before anything is written on the
+    // strength of it: a server bateri was taken off elsewhere is a new one, and is asked about.
+    let consent = match consent {
+        Consent::Known if !backend.confirmed(&server) => {
+            if !pane.can_show_row() {
+                return Err(unasked(&server, pane));
+            }
+            Consent::Ask
+        }
+        Consent::Known => Consent::Granted,
+        other => other,
+    };
     if consent == Consent::Ask {
         match row.ask(shared, hold)? {
             Answer::SetUp => row.put(0, 0),

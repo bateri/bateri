@@ -2766,7 +2766,12 @@ the server's rc files.
   “{host}” takes the answer back. There is no "always": for the other servers the
   answer is this setting. A server bateri has put its files on from this Mac is
   not asked about again, and neither is one whose entry says `integration =
-  true` or one you chose Shell ▸ Set Up bateri on “{host}” for. A production mark colors the dock and decides nothing else: a
+  true` or one you chose Shell ▸ Set Up bateri on “{host}” for. That holds while
+  bateri's folder is still there: once you are logged in bateri looks, and a
+  server it was taken off since — from another computer, or through another
+  port that leads to the same account — is asked about like a new one, before
+  anything is written. The `bateri` command of a program does not put it back
+  either. A production mark colors the dock and decides nothing else: a
   production host is asked about like the rest. A pane that has no row is not
   asked and no login is made for it: it is a plain `ssh`. Where there is no dock
   (`[shell] integration` is `"blocks"` or `"off"`, or the shell has no integration,
@@ -2890,8 +2895,8 @@ the server's rc files.
   same address and another user of it keep bateri, and `settings.toml` is not
   written. (Two ports that lead to the same account of one machine share one
   folder there: the terminals started through either end with it, as the
-  question counts, and the next `ssh` through the other port puts bateri
-  back.) For this command bateri opens a
+  question counts, and the next `ssh` through the other port asks before it
+  sets the server up again.) For this command bateri opens a
   connection of its own to the server — the one time it does in a plain `ssh`
   pane, and also in a pane that shows one of the server's terminals, since the
   kept connection is made of the terminals the command ends — and asks for the

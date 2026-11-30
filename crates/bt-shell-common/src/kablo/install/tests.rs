@@ -2064,6 +2064,44 @@ fn only_what_is_not_bateris_is_left(home: &Home) {
     }
 }
 
+/// Whether bateri was taken off a machine is asked of its folders, the ones a removal deletes: a
+/// machine says it has nothing only when none of them is there, and an answer that is not the
+/// script's is no answer.
+#[test]
+#[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+fn a_machine_says_bateri_is_gone_only_when_none_of_its_folders_is_left() {
+    let script = remove::left_script();
+    assert!(!script.contains('\n') && !script.contains('\''), "{script}");
+    assert!(script.contains(kablo_bateri::paths::DIR), "{script}");
+    assert!(script.contains(install::FORMER_ROOT), "{script}");
+
+    let (_root, mut home) = removal_home("kablo-left", "[]\n");
+    assert_eq!(remove::gone(&home), Some(false));
+    // A folder with no kablo in it is still bateri's: an update half way, another computer's.
+    std::fs::remove_file(home.dir.join(current("0.2.0")).join("kablo")).expect("no binary");
+    std::fs::remove_file(home.dir.join(former("0.1.0")).join("kablo")).expect("no binary");
+    assert_eq!(remove::gone(&home), Some(false));
+    // The folder kablo had before, alone, and the one under `XDG_DATA_HOME`, alone.
+    std::fs::remove_dir_all(home.dir.join(".local/share/bateri")).expect("gone");
+    assert_eq!(remove::gone(&home), Some(false));
+    std::fs::remove_dir_all(home.dir.join(".local/share/kablo")).expect("gone");
+    assert_eq!(remove::gone(&home), Some(true));
+    std::fs::create_dir_all(home.dir.join("xdg/bateri")).expect("folder");
+    assert_eq!(remove::gone(&home), Some(true), "not where bateri looks");
+    home.prefix = "XDG_DATA_HOME=$HOME/xdg; export XDG_DATA_HOME; ";
+    assert_eq!(remove::gone(&home), Some(false));
+    std::fs::remove_dir_all(home.dir.join("xdg/bateri")).expect("gone");
+    // What a login file prints before the answer is not the answer, and no answer is none.
+    home.prefix = "echo welcome; ";
+    assert_eq!(remove::gone(&home), Some(true));
+    home.prefix = "exit 0; ";
+    assert_eq!(remove::gone(&home), None);
+    home.prefix = "exit 3; ";
+    assert_eq!(remove::gone(&home), None);
+    // Nothing was written by asking.
+    only_what_is_not_bateris_is_left(&home);
+}
+
 #[test]
 fn the_removal_is_one_line_of_plain_sh_that_names_the_folders_from_the_two_constants() {
     let script = remove::script("0.2.0", &ids(&["p1", "p2"]));

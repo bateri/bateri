@@ -231,14 +231,18 @@ impl SshBackend {
     /// ([`install::tidy`]; `live` is the ledger's terminals of the server). Once a run, since `send` and `capture`
     /// reach too; one that failed is tried by the next, and says nothing: the program's own line
     /// says what is wrong on that server.
+    ///
+    /// `false` when the server turned out to have nothing of bateri's left and this Mac only
+    /// believed it had ([`Self::still_there`]): nothing is written, and the reach is refused as
+    /// one to a server bateri has not been to is.
     fn install_for_reach(
         &self,
         server: &KabloHost,
         argv: &[String],
         live: &dyn Fn(&str) -> Vec<SessionId>,
-    ) {
+    ) -> bool {
         let Some(bundle) = &self.bundle else {
-            return;
+            return true;
         };
         // Whether the command and the hooks are wanted is part of what was done: a server whose
         // level went to `off` (the file taken away) and back, or whose agent's setting turned, is
@@ -246,19 +250,47 @@ impl SshBackend {
         let wants = self.wants(server);
         let done = format!("{}#{wants:?}", server.key);
         if self.filed.lock().is_ok_and(|filed| filed.contains(&done)) {
-            return;
+            return true;
+        }
+        // A program is not the person: where they are asked, a server bateri was taken off since
+        // (from another computer, through another port of the same account) is not written to
+        // because this Mac remembers having been there.
+        if self.consent(server) == Consent::Known && !self.still_there(server, argv) {
+            return false;
         }
         let channel = SshChannel {
             argv: argv.to_vec(),
             limit: install::STEP_LIMIT,
         };
         let Ok(installed) = install::ensure_for(&channel, bundle, wants) else {
-            return;
+            return true;
         };
         renew(argv, &installed, &live(&server.key));
         if let Ok(mut filed) = self.filed.lock() {
             filed.insert(done);
         }
+        true
+    }
+
+    /// Whether the server, looked at over the connection `argv` rides, has something of bateri's
+    /// left: any of the folders a removal deletes ([`install::remove::gone`]). One that has none
+    /// was taken off since — from another computer, or through another port of the same account —
+    /// and is forgotten: the record that bateri put its files there goes, and `false`. A folder
+    /// without a kablo in it (an update, a version of another computer's) is something, and a
+    /// look that does not answer says nothing: `true`.
+    fn still_there(&self, server: &KabloHost, argv: &[String]) -> bool {
+        if self.bundle.is_none() {
+            return true;
+        }
+        let channel = SshChannel {
+            argv: argv.to_vec(),
+            limit: TAKE_BACK_LIMIT,
+        };
+        if install::remove::gone(&channel) != Some(true) {
+            return true;
+        }
+        let _ = ssh_wrap::unrecord(&self.state_path, Fact::Touched, &server.key);
+        false
     }
 
     /// Whether the `bateri` command goes to this server: not when its level is `off`
@@ -515,7 +547,8 @@ impl Backend for SshBackend {
 
     fn consent(&self, server: &KabloHost) -> Consent {
         // Nothing is put on this Mac, and a server the person's own entry or `auto` goes ahead
-        // for, or bateri has been to, is not asked about.
+        // for is not asked about; one bateri has been to is not either, once a look has found
+        // it still there.
         if local::is_account(&server.key) {
             return Consent::Granted;
         }
@@ -523,15 +556,23 @@ impl Backend for SshBackend {
             RemoteIntegration::Off => Consent::Refused,
             RemoteIntegration::Auto => Consent::Granted,
             RemoteIntegration::Ask => {
-                // bateri has been to this server, or the person chose Shell ▸ Set Up for it.
+                // The person chose Shell ▸ Set Up for this server, or bateri has been to it — which
+                // is looked at after the login, since bateri may have been taken off it since.
                 let state = ssh_wrap::load(&self.state_path);
-                if state.knows(Fact::Touched, &server.key) || state.knows(Fact::Chosen, &server.key)
-                {
-                    return Consent::Granted;
+                if state.knows(Fact::Chosen, &server.key) {
+                    Consent::Granted
+                } else if state.knows(Fact::Touched, &server.key) {
+                    Consent::Known
+                } else {
+                    Consent::Ask
                 }
-                Consent::Ask
             }
         }
+    }
+
+    fn confirmed(&self, server: &KabloHost) -> bool {
+        let target = self.target(server);
+        self.still_there(server, &ssh_argv_for(&target, &self.route_of(&target)))
     }
 
     fn answered(&self, server: &KabloHost, answer: Answer) {
@@ -897,7 +938,10 @@ impl Backend for SshBackend {
             streams.dial(&server.key);
         }
         let argv = ssh_argv_for(&target, &route);
-        self.install_for_reach(&server, &argv, live);
+        if !self.install_for_reach(&server, &argv, live) {
+            // Forgotten by the look: the line is the one of a server bateri has not been to.
+            self.touched(&server, name)?;
+        }
         Ok(Reached { server, level })
     }
 

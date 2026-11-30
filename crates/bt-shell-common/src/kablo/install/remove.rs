@@ -26,6 +26,46 @@ use kablo_proto::install;
 
 use super::{Census, Channel, census};
 
+/// What a machine with none of bateri's folders says to [`left_script`], and one that has any.
+const NOTHING: &str = "bateri:nothing";
+const SOMETHING: &str = "bateri:something";
+
+/// The script that says whether anything of bateri's is left on the machine: any of the folders
+/// [`script`] deletes — bateri's own, the one under `XDG_DATA_HOME`, the one kablo had before.
+/// One line of `sh`, like the others, and it writes nothing.
+pub fn left_script() -> String {
+    let (dir, former) = (paths::DIR, install::FORMER_ROOT);
+    format!(
+        "[ -n \"$HOME\" ] && cd \"$HOME\" || exit 2; \
+         x=; case \"$XDG_DATA_HOME\" in /*) x=$XDG_DATA_HOME/bateri;; esac; \
+         if [ -e {dir} ] || [ -e {former} ] || {{ [ -n \"$x\" ] && [ -e \"$x\" ]; }}; \
+         then echo {SOMETHING}; else echo {NOTHING}; fi"
+    )
+}
+
+/// Whether bateri has been taken off the machine since this computer put it there: none of its
+/// folders is left ([`left_script`]). `Some(true)` only when the machine says so itself — a
+/// folder with no kablo in it (an update half way, a version of another computer's) is
+/// something, and an answer that is not one of the two words is no answer: `None`, and nothing
+/// is concluded from it.
+pub fn gone(channel: &dyn Channel) -> Option<bool> {
+    let reply = channel.run(&left_script(), &[]).ok()?;
+    if reply.status != Some(0) {
+        return None;
+    }
+    // What a login file prints comes before the script's own line.
+    match reply
+        .out
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())?
+    {
+        NOTHING => Some(true),
+        SOMETHING => Some(false),
+        _ => None,
+    }
+}
+
 /// How long the removal may take: every terminal is asked to end at once, and one that does not
 /// is made to after kablo's own wait of a few seconds.
 pub const LIMIT: Duration = Duration::from_secs(60);

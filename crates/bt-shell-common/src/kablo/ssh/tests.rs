@@ -564,6 +564,38 @@ fn stopper(world: &World) -> StopAtOnce {
     }
 }
 
+/// What this Mac remembers of a server is looked at after the login: one that still has
+/// bateri's folder is set up as before, and one bateri was taken off since is forgotten and
+/// asked about as a new server is.
+#[test]
+#[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+fn a_server_bateri_was_taken_off_since_is_forgotten_by_the_look_after_the_login() {
+    let world = stand_in("confirmed", 0);
+    let backend = world.backend(Some(world.package()));
+    let host = backend.route(&["rasp".into()]).expect("kablo");
+    let argv = backend.master(&host).expect("plan").expect("step");
+    assert_eq!(run_argv(&argv), 0);
+    backend.install(&host, &[]).expect("installed");
+    assert_eq!(backend.consent(&host), Consent::Known);
+    assert!(backend.confirmed(&host));
+    assert!(ssh_wrap::load(&world.state).knows(Fact::Touched, "u@h:22"));
+
+    // A folder that lost its kablo is still bateri's: nothing is concluded from it.
+    std::fs::remove_dir_all(world.home.join(".local/share/bateri/kablo")).expect("no kablo");
+    assert!(backend.confirmed(&host));
+    assert_eq!(backend.consent(&host), Consent::Known);
+
+    // Taken off: the folder is gone.
+    std::fs::remove_dir_all(world.home.join(".local/share/bateri")).expect("taken off");
+    assert!(!backend.confirmed(&host));
+    assert!(!ssh_wrap::load(&world.state).knows(Fact::Touched, "u@h:22"));
+    assert_eq!(backend.consent(&host), Consent::Ask);
+    assert!(
+        !world.home.join(".local/share/bateri").exists(),
+        "the look writes nothing"
+    );
+}
+
 /// *Cancel* while bateri goes up takes back what the install had written (the shells' files
 /// ride its look) with the script of *Remove bateri from*, and the record that bateri was there:
 /// the next connection asks again, and the server has nothing of bateri's.
@@ -1061,11 +1093,12 @@ fn a_server_bateri_has_been_to_the_setting_and_the_entry_settle_without_asking()
     let mut backend = world.backend(None);
     let server = rasp("deploy@rasp");
 
-    // A server bateri has put its files on is not asked about again, however it got there.
+    // A server bateri has put its files on is not asked about again, however it got there —
+    // as long as a look after the login finds them there.
     let mut state = ssh_wrap::HostState::default();
     state.note(Fact::Touched, "u@h:22", 1);
     std::fs::write(&world.state, state.render()).expect("state");
-    assert_eq!(backend.consent(&server), Consent::Granted);
+    assert_eq!(backend.consent(&server), Consent::Known);
     // …but a setting of `off` and an entry that says `false` still win: nothing is written.
     with_setting(&mut backend, Off, vec![]);
     assert_eq!(backend.consent(&server), Consent::Refused);
@@ -1655,11 +1688,28 @@ fn a_program_reaches_a_server_through_the_gate_of_its_own_pane_and_only_where_ba
     let mut state = ssh_wrap::HostState::default();
     state.note(Fact::Touched, "u@h:22", 1);
     std::fs::write(&world.state, state.render()).expect("state");
+    std::fs::create_dir_all(world.home.join(".local/share/bateri/shell")).expect("its folder");
     let reached = backend
         .reach(&args, Ask::Never, &|_| Vec::new())
         .expect("reached");
     assert_eq!(reached.server.key, "u@h:22");
     assert_eq!(reached.level, CommandLevel::Own);
+
+    // bateri was taken off the server since, from another computer or through another port of
+    // the same account: a program's reach puts nothing back on the strength of what this Mac
+    // remembers, and the memory goes, so that the next `ssh` asks as it does of a new server.
+    std::fs::remove_dir_all(world.home.join(".local")).expect("taken off");
+    let later = world.backend(Some(world.package()));
+    let error = later
+        .reach(&args, Ask::Never, &|_| Vec::new())
+        .expect_err("taken off");
+    assert!(error.contains("has not set up rasp"), "{error}");
+    assert!(
+        !world.home.join(".local").exists(),
+        "nothing was put back on the server"
+    );
+    assert!(!ssh_wrap::load(&world.state).knows(Fact::Touched, "u@h:22"));
+    assert_eq!(later.consent(&reached.server), Consent::Ask);
 
     // The gate of the server's own pane: a server kablo cannot be kept on, a call that is not a
     // plain interactive one, a package that is not there.
