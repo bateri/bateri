@@ -1762,6 +1762,48 @@ pub fn sets_up_next(integration: RemoteIntegration, state: &HostState, key: &str
             || state.knows(Fact::Chosen, key))
 }
 
+/// Where the yes of Shell ▸ Set Up bateri on “{host}” is kept ([`set_up_kept`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetUpKept {
+    /// Under the server's key, in the state file ([`choose`]): the yes is for this user at this
+    /// address and port, and the other servers reached through the host's name are asked about
+    /// on their own.
+    Server,
+    /// In the host's own entry of the settings (`integration = true`): the settings say no for
+    /// the host, and only the host's entry turns that. Every server reached through that name is
+    /// set up without asking from then on.
+    Host,
+}
+
+/// Where Shell ▸ Set Up keeps its yes, by what the settings say of the host now
+/// (`integration`, [`Settings::integration_for`]): under the server's own key wherever they let
+/// the server be asked about or set up, and in the host's entry only where they refuse the host
+/// (`off`, or its own entry saying `false`) — that no is the host's, and nothing kept for one
+/// server may overrule what the person wrote for the host.
+pub fn set_up_kept(integration: RemoteIntegration) -> SetUpKept {
+    if integration.is_on() {
+        SetUpKept::Server
+    } else {
+        SetUpKept::Host
+    }
+}
+
+/// The state file's half of Shell ▸ Set Up for the server behind `ssh`, at `at`: the server is
+/// chosen ([`choose`]), or — where the host's entry is what says yes ([`SetUpKept::Host`]) — what
+/// kept its `ssh` a plain one is forgotten ([`forget_stamps`]). `Ok(true)` if a row changed.
+pub fn set_up(
+    kept: SetUpKept,
+    runner: &dyn SshRunner,
+    ssh: &[String],
+    path: &Path,
+    at: u64,
+) -> io::Result<bool> {
+    match kept {
+        SetUpKept::Server => choose(runner, ssh, path, at),
+        SetUpKept::Host => forget_stamps(runner, ssh, path),
+    }
+}
+
 /// Shell ▸ Set Up bateri on “{host}”, where the setting leaves the server to be asked about or
 /// set up: the server behind `ssh` (an argv like [`record_posix`]'s) is set up by its next
 /// connection without a question ([`Fact::Chosen`], at `at`), and what kept its `ssh` a plain one
@@ -3042,6 +3084,90 @@ mod tests {
         assert!(!sets_up_next(Ask, &chosen, "v@h:2222"), "another port");
         chosen.note(Fact::Removed, "v@h:22", 2);
         assert!(!sets_up_next(Ask, &chosen, "v@h:22"));
+    }
+
+    /// Shell ▸ Set Up, as the application does it: the settings' edit where the host is refused,
+    /// then the state file's half. Whatever the settings said, the server it was chosen in is set
+    /// up by its next `ssh`; and the address's other port is still asked about wherever the
+    /// settings did not refuse the host.
+    #[test]
+    fn set_up_is_kept_for_the_server_unless_the_settings_refuse_its_host() {
+        use bt_core::SettingsEdit;
+        let no_entry = "hosts = [{ host = \"h\", integration = false }]\n";
+        let yes_entry = "hosts = [{ host = \"h\", integration = true }]\n";
+        for (name, text, kept) in [
+            (
+                "ask",
+                "[remote]\nintegration = \"ask\"\n".to_owned(),
+                SetUpKept::Server,
+            ),
+            (
+                "auto",
+                "[remote]\nintegration = \"auto\"\n".to_owned(),
+                SetUpKept::Server,
+            ),
+            (
+                "the host's own yes",
+                format!("[remote]\nintegration = \"ask\"\n{yes_entry}"),
+                SetUpKept::Server,
+            ),
+            (
+                "off",
+                "[remote]\nintegration = \"off\"\n".to_owned(),
+                SetUpKept::Host,
+            ),
+            (
+                "the host's own no",
+                format!("[remote]\nintegration = \"ask\"\n{no_entry}"),
+                SetUpKept::Host,
+            ),
+        ] {
+            let dir = scratch("set-up-kept");
+            let path = dir.join("remote-hosts");
+            // The server was removed from, and its other port has never been asked about.
+            take_off(&path, "a@h:22", 1).expect("taken off");
+            let before = Settings::parse(&text).expect("parses").settings;
+            assert_eq!(set_up_kept(before.integration_for("a@h")), kept, "{name}");
+            let text = match kept {
+                SetUpKept::Server => text,
+                SetUpKept::Host => Settings::with_edit(
+                    &text,
+                    &SettingsEdit::RemoteHostIntegration {
+                        host: "a@h".to_owned(),
+                        on: true,
+                    },
+                )
+                .expect("written"),
+            };
+            let ssh = words(&["ssh", "-p", "22", "a@h"]);
+            assert!(
+                set_up(kept, &Doors, &ssh, &path, 9).expect("kept"),
+                "{name}"
+            );
+            let (after, state) = (
+                Settings::parse(&text).expect("parses").settings,
+                load(&path),
+            );
+            assert!(
+                sets_up_next(after.integration_for("a@h"), &state, "a@h:22"),
+                "{name}: the server it was chosen in"
+            );
+            assert_eq!(
+                kablo_path(&ssh[1..], &after, &Doors, &state).map(|server| server.key),
+                Some("a@h:22".to_owned()),
+                "{name}"
+            );
+            // The other port: as the settings had it, where the yes is the server's.
+            let other = sets_up_next(after.integration_for("a@h"), &state, "a@h:2222");
+            match (kept, before.integration_for("a@h")) {
+                (SetUpKept::Server, RemoteIntegration::Ask) => {
+                    assert!(!other, "{name}: still asked about");
+                }
+                // `auto` and the host's entries set every server of the name up, by the settings.
+                _ => assert!(other, "{name}"),
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// Shell ▸ Set Up is a yes for the server it was chosen in: the other ports and users of the

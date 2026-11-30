@@ -2771,7 +2771,10 @@ the server's rc files.
   server it was taken off since — from another computer, or through another
   port that leads to the same account — is asked about like a new one, before
   anything is written. The `bateri` command of a program does not put it back
-  either. A production mark colors the dock and decides nothing else: a
+  either. The exception is a server this Mac still keeps terminals on: bateri
+  returns to those by itself, when it starts or when a lost connection comes
+  back, and writes its files again if they are missing, because a program may
+  still be running there. A production mark colors the dock and decides nothing else: a
   production host is asked about like the rest. A pane that has no row is not
   asked and no login is made for it: it is a plain `ssh`. Where there is no dock
   (`[shell] integration` is `"blocks"` or `"off"`, or the shell has no integration,

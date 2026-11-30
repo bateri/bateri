@@ -3310,8 +3310,9 @@ impl AppDelegate {
     /// of the pane that was asked, as it was then: the key tab may be another by now. The
     /// terminal open now is not touched.
     pub(crate) fn set_up_host(&self, host: String, argv: Vec<String>) {
-        let refused = !self.file_settings().integration_for(&host).is_on();
-        if refused {
+        use bt_shell_common::ssh_wrap::{self, SetUpKept};
+        let kept = ssh_wrap::set_up_kept(self.file_settings().integration_for(&host));
+        if kept == SetUpKept::Host {
             self.save_edit(&SettingsEdit::RemoteHostIntegration { host, on: true });
         }
         if self.ivars().run.is_some() {
@@ -3323,19 +3324,13 @@ impl AppDelegate {
                 let Some(home) = crate::child::home() else {
                     return;
                 };
-                let (runner, path) = (crate::ssh_route::SystemSsh, crate::remote_hosts_path(&home));
-                // Where the host's entry now says yes, it is what sets the server up; elsewhere
-                // the server's own row is.
-                let _ = if refused {
-                    bt_shell_common::ssh_wrap::forget_stamps(&runner, &argv, &path)
-                } else {
-                    bt_shell_common::ssh_wrap::choose(
-                        &runner,
-                        &argv,
-                        &path,
-                        bt_shell_common::ssh_wrap::unix_now(),
-                    )
-                };
+                let _ = ssh_wrap::set_up(
+                    kept,
+                    &crate::ssh_route::SystemSsh,
+                    &argv,
+                    &crate::remote_hosts_path(&home),
+                    ssh_wrap::unix_now(),
+                );
             });
     }
 
