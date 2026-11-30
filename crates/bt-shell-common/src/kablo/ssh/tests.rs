@@ -58,8 +58,6 @@ struct World {
     log: PathBuf,
     state: PathBuf,
     ssh: PathBuf,
-    /// What the backend asked the application to write to the settings.
-    saved: Arc<Mutex<Vec<SettingsEdit>>>,
 }
 
 /// A stand-in server. `master_exit` is the status the master step ends with.
@@ -110,7 +108,6 @@ esac
         home,
         log,
         ssh,
-        saved: Arc::default(),
     }
 }
 
@@ -124,10 +121,6 @@ impl World {
             home: None,
             settings: Box::new(Settings::default),
             setup: Box::new(|_, _, _| ()),
-            save: {
-                let saved = Arc::clone(&self.saved);
-                Box::new(move |edit| saved.lock().expect("saved").push(edit))
-            },
             panes: Box::new(|_| Some(PaneInfo::default())),
             runner: Box::new(Through(self.ssh.clone())),
             name: Some("MacBook".into()),
@@ -1045,8 +1038,7 @@ fn a_server_bateri_has_not_been_to_is_asked_about_before_anything_is_done() {
     // The default asks: in the pane's dock, once the login is made.
     let asked = backend.consent(&rasp("deploy@rasp"));
     assert_eq!(asked, Consent::Ask);
-    // Nothing is written to the settings, to the server's record or to the server.
-    assert!(world.saved.lock().expect("saved").is_empty());
+    // Nothing is written to the server's record or to the server.
     assert!(!world.state.exists());
     assert!(!std::fs::read_to_string(&world.log).is_ok_and(|log| log.contains("rasp")));
 }
@@ -1104,26 +1096,58 @@ fn this_mac_is_never_asked_about() {
     assert_eq!(backend.consent(&here), Consent::Granted);
 }
 
+/// A server is a user at an address and a port, and a "no" is for the one that asked: the
+/// settings name a host without its port, so an entry there would turn off the servers behind
+/// the address's other ports and its other users, one that is set up among them.
 #[test]
-fn the_answers_are_written_where_the_menu_writes_them() {
+fn a_plain_ssh_answer_is_kept_for_the_server_that_asked_and_no_other_of_its_address() {
     let world = stand_in("answers", 0);
     let backend = world.backend(None);
-    let server = rasp("deploy@rasp");
+    let door = |user: &str, port: u16| KabloHost {
+        host: format!("{user}@rasp"),
+        port: Some(port),
+        argv: vec![
+            "ssh".into(),
+            "-p".into(),
+            port.to_string(),
+            format!("{user}@rasp"),
+        ],
+        config: String::new(),
+        key: format!("{user}@h:{port}"),
+    };
+    let asked = door("deploy", 22);
     // Set Up is kept by the install that follows (it records the server first), not here; a
     // Cancel and a row nobody could be asked in keep nothing.
     for answer in [Answer::SetUp, Answer::Cancel, Answer::Unshown] {
-        backend.answered(&server, answer);
+        backend.answered(&asked, answer);
     }
-    assert!(world.saved.lock().expect("saved").is_empty());
-    // Plain ssh is this host's own entry, the line Shell ▸ Set Up bateri on “{host}” writes (the other way).
-    backend.answered(&server, Answer::Plain);
-    assert_eq!(
-        *world.saved.lock().expect("saved"),
-        [SettingsEdit::RemoteHostIntegration {
-            host: "deploy@rasp".into(),
-            on: false,
-        }]
-    );
+    assert!(!world.state.exists());
+    backend.answered(&asked, Answer::Plain);
+    let state = ssh_wrap::load(&world.state);
+    assert!(state.knows(Fact::Declined, "deploy@h:22"));
+    // The address's other port and its other user are asked about as they were, and one bateri
+    // is on already is still set up by its next `ssh`.
+    for other in [door("deploy", 2222), door("root", 22)] {
+        assert!(!state.knows(Fact::Declined, &other.key), "{}", other.key);
+        assert_eq!(backend.consent(&other), Consent::Ask, "{}", other.key);
+        assert!(!ssh_wrap::sets_up_next(
+            RemoteIntegration::Ask,
+            &state,
+            &other.key
+        ));
+    }
+    let mut there = state.clone();
+    there.note(Fact::Touched, "deploy@h:2222", 1);
+    assert!(ssh_wrap::sets_up_next(
+        RemoteIntegration::Ask,
+        &there,
+        "deploy@h:2222"
+    ));
+    // The one that asked is not asked again and nothing sets it up, whatever the settings say;
+    // Shell ▸ Set Up bateri on “rasp” is the way back.
+    for mode in [RemoteIntegration::Ask, RemoteIntegration::Auto] {
+        assert!(!ssh_wrap::sets_up_next(mode, &state, "deploy@h:22"));
+    }
 }
 
 #[test]

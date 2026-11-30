@@ -484,7 +484,7 @@ pub trait Backend: Send + Sync + 'static {
     }
 
     /// Told what the person answered to the question of [`Consent::Ask`], to keep it: a *Plain
-    /// ssh* is a "no" for this host. A *Set Up* is kept by the install that follows, which
+    /// ssh* is a "no" for this server. A *Set Up* is kept by the install that follows, which
     /// records the server before it writes anything.
     fn answered(&self, _server: &KabloHost, _answer: Answer) {}
 

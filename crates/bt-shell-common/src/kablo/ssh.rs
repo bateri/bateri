@@ -35,9 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bt_core::{
-    CommandLevel, PaneUuid, RemoteIntegration, RemoteKind, RemoteTarget, Settings, SettingsEdit,
-};
+use bt_core::{CommandLevel, PaneUuid, RemoteIntegration, RemoteKind, RemoteTarget, Settings};
 
 use kablo_proto::SessionId;
 use kablo_proto::v1::stream::Command;
@@ -72,11 +70,6 @@ pub type ChangeNews = Box<dyn Fn(&PaneUuid) + Send + Sync>;
 
 /// Told the account whose terminals in the background are not what they were.
 pub type BackgroundNews = Box<dyn Fn(&str) + Send + Sync>;
-
-/// What the application does with a setting the person's answer to the question in a pane
-/// ([`Backend::consent`]) writes to the settings file: it hops to its own thread and saves the
-/// edit through the one path every edit takes.
-pub type Save = Box<dyn Fn(SettingsEdit) + Send + Sync>;
 
 /// What the application does with what a program on a server said to it
 /// ([`Backend::mail`]): it hops to its own thread and answers the letter there.
@@ -142,9 +135,6 @@ pub struct SshBackend {
     /// The first connection's row of a pane is as [`Setup`] says
     /// ([`Backend::setup_changed`]).
     pub setup: SetupNews,
-    /// Keeps what the question's answer is for the settings: a "no" for the host
-    /// ([`Backend::answered`]).
-    pub save: Save,
     /// The servers a program's reach has set up in this run ([`SshBackend::install_for_reach`]).
     pub filed: Mutex<std::collections::HashSet<String>>,
     /// What asks the service for programs and connections on a server ([`Backend::serving`]).
@@ -546,10 +536,10 @@ impl Backend for SshBackend {
             // *Set Up* is kept by the install: it records the server before it writes to it. A
             // *Cancel* and a row nobody could be asked in keep nothing.
             Answer::SetUp | Answer::Cancel | Answer::Unshown => {}
-            Answer::Plain => (self.save)(SettingsEdit::RemoteHostIntegration {
-                host: server.host.clone(),
-                on: false,
-            }),
+            // A "no" is for the server that asked — this user, this address, this port — and is
+            // kept under its key: the settings name a host without its port, and an entry there
+            // would turn off the servers behind the other ports of the address, set up or not.
+            Answer::Plain => self.remember(Fact::Declined, server),
         }
     }
 

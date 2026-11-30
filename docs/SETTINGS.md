@@ -2758,9 +2758,12 @@ the server's rc files.
   asks again; the connection goes on as plain `ssh`. Where nothing is asked
   (`auto`, a host whose entry says yes) the row shows the progress all the same
   and Cancel stops it for that connection; the next one sets the server up again. When it is done the row says so for a moment and the server's dock
-  arrives. *Plain ssh* writes `integration = false` in that host's entry of
-  `hosts` and goes on with the plain `ssh` over the connection bateri made, so
-  the password is not asked twice. There is no "always": for the other servers the
+  arrives. *Plain ssh* is remembered for that server — the `user@host:port` it
+  is reached at, in bateri's own file and not in `settings.toml`, so another
+  port or another user of the same address is asked on its own — and goes on
+  with the plain `ssh` over the connection bateri made, so the password is not
+  asked twice. That server is not asked about again; Shell ▸ Set Up bateri on
+  “{host}” takes the answer back. There is no "always": for the other servers the
   answer is this setting. A server bateri has put its files on from this Mac is
   not asked about again, and neither is one whose entry says `integration =
   true`. A production mark colors the dock and decides nothing else: a
@@ -2802,7 +2805,7 @@ the server's rc files.
   `~/.ssh/config` resolves. A server remembered by mistake as "shell-less", or as
   one kablo cannot be kept on, is forgotten with Shell ▸ Set Up bateri on
   “{host}” (answering *Set Up* deletes both records, and the record that you
-  removed bateri from the server).
+  removed bateri from the server or answered *Plain ssh* for it).
 - **When bateri is updated**: the kablo on a server is the one in bateri's package,
   put beside the one that is there (a version never overwrites another). Every
   connection to a server — the first `ssh` of a run, and the first connection
@@ -2855,9 +2858,9 @@ the server's rc files.
   host without its `user@`; comments and the array's formatting are not touched,
   and if the file cannot be parsed or the list is broken, nothing is written. It
   also forgets the records of a server taken for "shell-less" or for one kablo
-  cannot be kept on, and of one you removed bateri from. The item can be used
-  where the next connection would not set the server up: its `integration` is
-  `off` or it is one of those three records, or `ask` has not been answered for
+  cannot be kept on, and of one you removed bateri from or answered *Plain ssh*
+  for. The item can be used where the next connection would not set the server
+  up: its `integration` is `off` or it is one of those four records, or `ask` has not been answered for
   it (whether or not bateri's files are on it). It is grayed out in a local tab and where the next `ssh` sets the
   server up anyway (`auto`, an entry that says yes, or files bateri put there
   with `ask`). Remove, below, does not depend on it: both can be usable at once.
