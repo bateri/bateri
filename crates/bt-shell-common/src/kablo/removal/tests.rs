@@ -310,34 +310,48 @@ fn a_yes_ends_the_terminals_takes_the_folders_off_and_forgets_the_server_and_onl
 }
 
 #[test]
-fn a_removal_this_mac_could_not_write_down_is_said_and_the_server_is_clean_all_the_same() {
+#[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+fn a_removal_that_could_not_be_written_down_is_said_and_is_written_by_removing_again() {
     let root = TempRoot::new("removal-record");
     let path = state(&root.0);
+    let home = home(&root.0);
     // The state file cannot be written again: a folder is where its next version would be put.
-    std::fs::create_dir(path.with_file_name(format!("remote-hosts.tmp.{}", std::process::id())))
-        .expect("in the way");
-    let channel = Canned(RefCell::new(vec![
-        reply(0, ".local/share/bateri/kablo/0.2.0\n---\n[]\n", ""),
-        reply(0, "", ""),
-    ]));
-    let world = Server::new(Ok(Box::new(channel)), true);
+    let in_the_way = path.with_file_name(format!("remote-hosts.tmp.{}", std::process::id()));
+    std::fs::create_dir(&in_the_way).expect("in the way");
+    let world = Server::new(Ok(Box::new(At(home.clone()))), true);
     let Outcome::Removed {
-        terminals: 0,
+        terminals: 1,
         record_error: Some(why),
     } = run("rasp", &path, &world)
     else {
         panic!("the server was clean");
     };
     assert!(!why.is_empty());
-    // Nothing was written, and the service let go of the account all the same.
+    // The server is clean and the service let go of the account; nothing was written here, so
+    // this Mac still believes its files are there and the command can be chosen again.
+    assert!(!home.join(".local/share/bateri").exists());
     assert!(!ssh_wrap::load(&path).knows(Fact::Removed, KEY));
+    assert!(ssh_wrap::load(&path).knows(Fact::Touched, KEY));
     assert_eq!(
         world.log(),
         [
             "channel",
-            "confirm 0",
+            "confirm 1",
             "removing ada@rasp:22",
             "gone ada@rasp:22"
         ]
     );
+    // Chosen again, with the file writable: nothing is left to remove, and it is written down.
+    std::fs::remove_dir(&in_the_way).expect("out of the way");
+    let again = Server::new(Ok(Box::new(At(home))), true);
+    assert_eq!(
+        run("rasp", &path, &again),
+        Outcome::Removed {
+            terminals: 0,
+            record_error: None
+        }
+    );
+    let state = ssh_wrap::load(&path);
+    assert!(state.knows(Fact::Removed, KEY));
+    assert!(!state.knows(Fact::Touched, KEY));
 }

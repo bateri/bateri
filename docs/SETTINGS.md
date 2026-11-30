@@ -2887,7 +2887,7 @@ the server's rc files.
   kept connection is made of the terminals the command ends — and asks for the
   login in a sheet if it needs one. If this Mac cannot write down that bateri
   was removed, the sheet at the end says so, since the next `ssh` could set the
-  server up again. Nothing is removed
+  server up again; choosing the command again writes it. Nothing is removed
   from a server whose terminals could not be listed, and a removal that fails
   half way forgets nothing here, so it can be made again.
 

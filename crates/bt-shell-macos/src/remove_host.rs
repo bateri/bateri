@@ -140,8 +140,8 @@ pub(crate) fn removed_text(terminals: usize, record_error: Option<&str>) -> Stri
     };
     if let Some(why) = record_error {
         text.push_str(&format!(
-            " The settings could not be written ({why}), so bateri may set the server up \
-             again: turn its integration off for this server in settings.toml."
+            " bateri could not write that down on this computer ({why}), so the next ssh may \
+             set the server up again: choose Shell \u{25b8} Remove bateri from it again."
         ));
     }
     text
@@ -505,9 +505,13 @@ mod tests {
     fn the_sheet_after_a_removal_says_what_ended_and_when_it_could_not_be_written_down() {
         assert_eq!(removed_text(0, None), "Its folder there is deleted.");
         assert!(removed_text(3, None).contains("the 3 terminals that ran there ended"));
-        let text = removed_text(1, Some("Permission denied (os error 13)"));
-        assert!(text.contains("Permission denied (os error 13)"), "{text}");
-        assert!(text.contains("set the server up again"), "{text}");
+        assert_eq!(
+            removed_text(1, Some("Permission denied (os error 13)")),
+            "Its folder there is deleted and the terminal that ran there ended. bateri could \
+             not write that down on this computer (Permission denied (os error 13)), so the \
+             next ssh may set the server up again: choose Shell \u{25b8} Remove bateri from it \
+             again."
+        );
     }
 
     #[test]
