@@ -2801,7 +2801,8 @@ the server's rc files.
   `settings.toml`; a server is identified by the `user@host:port` that
   `~/.ssh/config` resolves. A server remembered by mistake as "shell-less", or as
   one kablo cannot be kept on, is forgotten with Shell ▸ Set Up bateri on
-  “{host}” (answering *Set Up* deletes both records).
+  “{host}” (answering *Set Up* deletes both records, and the record that you
+  removed bateri from the server).
 - **When bateri is updated**: the kablo on a server is the one in bateri's package,
   put beside the one that is there (a version never overwrites another). Every
   connection to a server — the first `ssh` of a run, and the first connection
@@ -2854,10 +2855,10 @@ the server's rc files.
   host without its `user@`; comments and the array's formatting are not touched,
   and if the file cannot be parsed or the list is broken, nothing is written. It
   also forgets the records of a server taken for "shell-less" or for one kablo
-  cannot be kept on. The item can be used where the next connection would not
-  set the server up: its `integration` is `off` or it is one of those two
-  records, or `ask` has not been answered for it (whether or not bateri's files
-  are on it). It is grayed out in a local tab and where the next `ssh` sets the
+  cannot be kept on, and of one you removed bateri from. The item can be used
+  where the next connection would not set the server up: its `integration` is
+  `off` or it is one of those three records, or `ask` has not been answered for
+  it (whether or not bateri's files are on it). It is grayed out in a local tab and where the next `ssh` sets the
   server up anyway (`auto`, an entry that says yes, or files bateri put there
   with `ask`). Remove, below, does not depend on it: both can be usable at once.
   The next `ssh` sets the server up without asking and shows it in the row; an
@@ -2871,15 +2872,22 @@ the server's rc files.
   started counts — and that bateri's folder there (`~/.local/share/bateri`, the
   one under `XDG_DATA_HOME` when that is set, and the folder kablo had before
   it moved in) goes, with the programs bateri installed in it. Nothing else on
-  the server is touched. Then the terminals end, the folders are deleted, this
-  Mac forgets the server, and the host's entry gets `integration = false`, so
-  that no later `ssh` (`"auto"` included) puts it back; Shell ▸ Set Up
-  bateri on “host” undoes that. For this command bateri opens a
+  the server is touched. Then the terminals end, the folders are deleted, and
+  this Mac forgets the server and remembers instead that you took bateri off
+  it, so that no later `ssh` to it (`"auto"` and an entry that says yes
+  included) puts it back; Shell ▸ Set Up bateri on “host” undoes that. The
+  server is the `user@host:port` above and nothing wider: another port of the
+  same address and another user of it keep bateri, and `settings.toml` is not
+  written. (Two ports that lead to the same account of one machine share one
+  folder there: the terminals started through either end with it, as the
+  question counts, and the next `ssh` through the other port puts bateri
+  back.) For this command bateri opens a
   connection of its own to the server — the one time it does in a plain `ssh`
   pane, and also in a pane that shows one of the server's terminals, since the
   kept connection is made of the terminals the command ends — and asks for the
-  login in a sheet if it needs one. If the settings file cannot be written, the
-  sheet at the end says so, since `"auto"` would set the server up again. Nothing is removed
+  login in a sheet if it needs one. If this Mac cannot write down that bateri
+  was removed, the sheet at the end says so, since the next `ssh` could set the
+  server up again. Nothing is removed
   from a server whose terminals could not be listed, and a removal that fails
   half way forgets nothing here, so it can be made again.
 

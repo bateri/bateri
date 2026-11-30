@@ -538,23 +538,6 @@ impl Removals for Gate {
     fn account_removed(&self, account: &str) {
         removed(account);
     }
-
-    fn entry_off(&self, host: &str) -> Result<(), String> {
-        let (answer, answered) = std::sync::mpsc::channel();
-        let edit = bt_shell_common::kablo::removal::entry_off_edit(host);
-        DispatchQueue::main().exec_async(move || {
-            // audit: a block running on the main queue is on the main thread by definition.
-            let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
-            let written = match delegate(mtm) {
-                Some(app) => app.save_edits(std::slice::from_ref(&edit)),
-                None => Err("the settings are not available".to_owned()),
-            };
-            let _ = answer.send(written);
-        });
-        answered
-            .recv()
-            .unwrap_or_else(|_| Err("the settings were not written".to_owned()))
-    }
 }
 
 /// The bridge of the terminal `pane` shows went or came back: the pane on the

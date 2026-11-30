@@ -9,7 +9,8 @@
 //! command, the setting allows the host as typed
 //! ([`Settings::integration_for`]), `ssh -G` does not say the session runs
 //! something else ([`Session`]) and the server is neither [`Fact::Plain`] (no
-//! shell to boot) nor [`Fact::NoKablo`] (kablo cannot be kept on it). What
+//! shell to boot) nor [`Fact::NoKablo`] (kablo cannot be kept on it) nor
+//! [`Fact::Removed`] (the person took bateri off it). What
 //! fails any of them is the plain `ssh`, with nothing of bateri's on the
 //! server and no connection of bateri's to it. [`kablo_argv`] is the
 //! bootstrap the terminal runs there; the files its shell is set up from are
@@ -351,7 +352,7 @@ pub enum Fact {
     /// the helper session's greeting).
     Posix,
     /// bateri's bootstrap ran there — the list of servers with bateri's files (Shell ▸ Remove
-    /// bateri from “{host}” takes them off and forgets the row: [`forget_server`]).
+    /// bateri from “{host}” takes them off and forgets the row: [`take_off`]).
     Touched,
     /// A wrapped connection ended without the bootstrap's `up` and not with
     /// ssh's own error ([`fell_back`]): the login shell does not run
@@ -364,6 +365,14 @@ pub enum Fact {
     /// name skips the row ([`HostState::parse`]), so an older bateri
     /// is unaffected by it.
     NoKablo,
+    /// The person took bateri off the server (Shell ▸ Remove bateri from “{host}”,
+    /// [`take_off`]): its `ssh` is a plain one from then on and nothing is put back, whatever the
+    /// settings say of the host, until Shell ▸ Set Up bateri on “{host}” takes the row back. The
+    /// row is under the server's key like every other, so it is this user at this address and
+    /// port that is off and no other: the settings name a host without its port, and an entry
+    /// there would turn off every server reached through that name. An older build skips the
+    /// row, as it does [`Fact::NoKablo`]'s.
+    Removed,
 }
 
 impl Fact {
@@ -373,6 +382,7 @@ impl Fact {
             Self::Touched => "touched",
             Self::Plain => "plain",
             Self::NoKablo => "nokablo",
+            Self::Removed => "removed",
         }
     }
 
@@ -382,6 +392,7 @@ impl Fact {
             "touched" => Some(Self::Touched),
             "plain" => Some(Self::Plain),
             "nokablo" => Some(Self::NoKablo),
+            "removed" => Some(Self::Removed),
             _ => None,
         }
     }
@@ -548,7 +559,7 @@ struct Eligible {
 /// runs no remote command, the setting allows the host as typed
 /// ([`Settings::integration_for`]), `ssh -G` does not say the session runs
 /// something else ([`Session::allows_wrap`]) and the server is none of the
-/// facts that make `ssh` a plain one ([`Fact::Plain`], [`Fact::NoKablo`]).
+/// facts that make `ssh` a plain one ([`Fact::Plain`], [`Fact::NoKablo`], [`Fact::Removed`]).
 fn eligible(
     args: &[String],
     settings: &Settings,
@@ -590,7 +601,8 @@ pub struct KabloHost {
 /// command, the setting allowing the host as typed, `ssh -G` saying the
 /// session is the ordinary one, and a server that is neither [`Fact::Plain`]
 /// (it has no shell to boot) nor [`Fact::NoKablo`] (kablo cannot be kept on
-/// it). A host the setting refuses (`off`, or its own entry saying `false`) is plain, and so is a `ssh`
+/// it) nor [`Fact::Removed`] (the person took bateri off it, at this user, address and port).
+/// A host the setting refuses (`off`, or its own entry saying `false`) is plain, and so is a `ssh`
 /// whose terminals are not both ends of a terminal — the caller's bit, which
 /// the shell function checks before it runs this at all. `None` → the plain
 /// `ssh`, and from then on **nothing of bateri's is on that connection**: it
@@ -1711,10 +1723,11 @@ pub fn ssh_fell_back_main(
     0
 }
 
-/// The facts that make the `ssh` to a server a plain one and are only ever learned: a connection
-/// that fell back ([`Fact::Plain`]) and a server kablo cannot be kept on ([`Fact::NoKablo`]).
-/// Shell ▸ Set Up bateri on “{host}” takes them back ([`forget_stamps`]).
-const STAMPS: [Fact; 2] = [Fact::Plain, Fact::NoKablo];
+/// The facts that make the `ssh` to a server a plain one: the two that are only ever learned — a
+/// connection that fell back ([`Fact::Plain`]) and a server kablo cannot be kept on
+/// ([`Fact::NoKablo`]) — and the one the person said, a server bateri was taken off
+/// ([`Fact::Removed`]). Shell ▸ Set Up bateri on “{host}” takes them back ([`forget_stamps`]).
+const STAMPS: [Fact; 3] = [Fact::Plain, Fact::NoKablo, Fact::Removed];
 
 /// Whether the next connection **sets the server `key` up** — puts bateri on it
 /// without asking: the integration is on for the host (`integration`, [`Settings::integration_for`]),
@@ -1729,9 +1742,10 @@ pub fn sets_up_next(integration: RemoteIntegration, state: &HostState, key: &str
 }
 
 /// Forgets what makes the server behind `ssh` (an argv like [`record_posix`]'s) a plain one — that
-/// it has no shell ([`Fact::Plain`]) and that kablo cannot be kept on it ([`Fact::NoKablo`]), the
-/// stamps a connection that went wrong left: Shell ▸ Set Up bateri on “{host}”, the one way back
-/// from a stamp learned wrongly. `Ok(true)` if a row was removed.
+/// it has no shell ([`Fact::Plain`]), that kablo cannot be kept on it ([`Fact::NoKablo`]), the
+/// stamps a connection that went wrong left, and that bateri was taken off it
+/// ([`Fact::Removed`]): Shell ▸ Set Up bateri on “{host}”, the one way back from a stamp learned
+/// wrongly and from a removal. `Ok(true)` if a row was removed.
 pub fn forget_stamps(runner: &dyn SshRunner, ssh: &[String], path: &Path) -> io::Result<bool> {
     let Some(key) = key_of(runner, ssh) else {
         return Ok(false);
@@ -1755,13 +1769,16 @@ pub fn server_key(runner: &dyn SshRunner, ssh: &[String]) -> Option<String> {
     key_of(runner, ssh)
 }
 
-/// Forgets **everything** the state file knows of the server `key` — that bateri has put its
-/// files there, that it runs a POSIX shell, that kablo cannot be kept on it: Shell ▸ Remove
-/// bateri from “{host}”, which takes the files off the server, so that none of it is left to be
-/// believed. The rows of other servers stay.
-pub fn forget_server(path: &Path, key: &str) -> io::Result<()> {
+/// Shell ▸ Remove bateri from “{host}” has taken the files off the server `key`: forgets
+/// **everything** the state file knew of it — that bateri has put its files there, that it runs a
+/// POSIX shell, that kablo cannot be kept on it —, so that none of it is left to be believed, and
+/// records at `at` that the person took bateri off it ([`Fact::Removed`]), so that no later `ssh`
+/// puts it back. One write, under the lock. The rows of other servers stay, those of the same
+/// address under another port or user among them: they are other servers.
+pub fn take_off(path: &Path, key: &str, at: u64) -> io::Result<()> {
     rewrite(path, LOCK_PATIENCE, |state| {
         state.rows.retain(|(_, row, _)| row != key);
+        state.note(Fact::Removed, key, at);
     })
 }
 
@@ -2084,26 +2101,119 @@ mod tests {
     }
 
     #[test]
-    fn forgetting_a_server_takes_every_row_of_it_and_no_row_of_another() {
-        let dir = scratch("forget-server");
+    fn taking_bateri_off_a_server_forgets_every_row_of_it_says_it_is_off_and_touches_no_other() {
+        let dir = scratch("take-off");
         let path = dir.join("remote-hosts");
         for (fact, key) in [
             (Fact::Posix, "a@h:22"),
             (Fact::Touched, "a@h:22"),
             (Fact::NoKablo, "a@h:22"),
             (Fact::Touched, "b@h:22"),
+            (Fact::Touched, "a@h:2222"),
         ] {
             record(&path, fact, key, 1, LOCK_PATIENCE).expect("a row");
         }
-        forget_server(&path, "a@h:22").expect("forgotten");
+        take_off(&path, "a@h:22", 5).expect("taken off");
         let state = load(&path);
         assert!(!state.knows(Fact::Posix, "a@h:22"));
         assert!(!state.knows(Fact::Touched, "a@h:22"));
         assert!(!state.knows(Fact::NoKablo, "a@h:22"));
-        assert!(state.knows(Fact::Touched, "b@h:22"));
-        // A server that is not there, and a file that is not, are no trouble.
-        forget_server(&path, "c@h:22").expect("nothing to forget");
-        forget_server(&dir.join("none"), "a@h:22").expect("no file");
+        assert!(state.knows(Fact::Removed, "a@h:22"));
+        // Another user of the address and another port of it are other servers.
+        for other in ["b@h:22", "a@h:2222"] {
+            assert!(state.knows(Fact::Touched, other), "{other}");
+            assert!(!state.knows(Fact::Removed, other), "{other}");
+        }
+        // A server that is not there, and a file that is not, are no trouble: the row is written.
+        take_off(&path, "c@h:22", 5).expect("nothing to forget");
+        take_off(&dir.join("none"), "a@h:22", 5).expect("no file");
+        assert!(load(&dir.join("none")).knows(Fact::Removed, "a@h:22"));
+    }
+
+    /// Answers `ssh -G` for `-p PORT USER@HOST` with that user, host and port.
+    struct Doors;
+
+    impl SshRunner for Doors {
+        fn run(&self, argv: &[String]) -> io::Result<(Option<i32>, String, String)> {
+            let port = &argv[argv.len() - 2];
+            let (user, host) = argv[argv.len() - 1].split_once('@').expect("user@host");
+            Ok((
+                Some(0),
+                format!(
+                    "user {user}\nhostname {host}\nport {port}\nrequesttty auto\n\
+                     sessiontype default\n"
+                ),
+                String::new(),
+            ))
+        }
+    }
+
+    /// What was reported: bateri was removed from one port of an address and the `ssh` to its
+    /// other ports lost bateri too. A server is a user at an address and a port; the settings
+    /// name a host without its port, so the removal is kept under the server's key.
+    #[test]
+    fn taking_bateri_off_one_port_of_an_address_leaves_its_other_ports_and_users_as_they_were() {
+        let host_says_yes = Settings {
+            remote_hosts: vec![HostRule {
+                pattern: "h".to_owned(),
+                mark: None,
+                integration: Some(true),
+                commands: None,
+                profiles: None,
+            }],
+            ..Settings::default()
+        };
+        let auto = Settings {
+            remote_integration: RemoteIntegration::Auto,
+            ..Settings::default()
+        };
+        for (name, settings) in [
+            ("ask", &Settings::default()),
+            ("auto", &auto),
+            ("the host's own entry", &host_says_yes),
+        ] {
+            let dir = scratch("doors");
+            let path = dir.join("remote-hosts");
+            let doors = [
+                (words(&["-p", "22", "a@h"]), "a@h:22"),
+                (words(&["-p", "2222", "a@h"]), "a@h:2222"),
+                (words(&["-p", "22", "b@h"]), "b@h:22"),
+            ];
+            for (_, key) in &doors {
+                record(&path, Fact::Touched, key, 1, LOCK_PATIENCE).expect("a row");
+            }
+            take_off(&path, "a@h:22", 5).expect("taken off");
+            let state = load(&path);
+            let kept = |args: &[String]| {
+                kablo_path(args, settings, &Doors, &state).map(|server| server.key)
+            };
+            assert_eq!(
+                kept(&doors[0].0),
+                None,
+                "{name}: the one bateri was taken off"
+            );
+            assert!(
+                !sets_up_next(settings.integration_for("a@h"), &state, "a@h:22"),
+                "{name}: and nothing puts it back"
+            );
+            for (args, key) in &doors[1..] {
+                assert_eq!(kept(args), Some((*key).to_owned()), "{name}");
+                assert!(
+                    sets_up_next(settings.integration_for("a@h"), &state, key),
+                    "{name}: {key} is set up as before"
+                );
+            }
+            // Shell ▸ Set Up bateri on “h”, asked in a pane of that server, is the way back.
+            let mut ssh = words(&["ssh"]);
+            ssh.extend(doors[0].0.iter().cloned());
+            assert!(forget_stamps(&Doors, &ssh, &path).expect("forgotten"));
+            assert_eq!(
+                kablo_path(&doors[0].0, settings, &Doors, &load(&path)).map(|server| server.key),
+                Some("a@h:22".to_owned()),
+                "{name}"
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -2267,23 +2377,29 @@ mod tests {
         };
         assert_eq!(with(Fact::Plain, "u@h:22"), None);
         assert_eq!(with(Fact::NoKablo, "u@h:22"), None);
+        assert_eq!(with(Fact::Removed, "u@h:22"), None);
         assert_eq!(with(Fact::NoKablo, "v@h:22"), Some("u@h:22".to_owned()));
+        assert_eq!(with(Fact::Removed, "u@h:2222"), Some("u@h:22".to_owned()));
         assert_eq!(with(Fact::Posix, "u@h:22"), Some("u@h:22".to_owned()));
         assert_eq!(with(Fact::Touched, "u@h:22"), Some("u@h:22".to_owned()));
     }
 
     #[test]
-    fn the_no_kablo_row_is_a_row_an_older_reader_skips() {
+    fn the_no_kablo_and_removed_rows_are_rows_an_older_reader_skips() {
         let mut state = HostState::default();
         state.note(Fact::NoKablo, "u@h:22", 7);
         state.note(Fact::Posix, "u@h:22", 8);
+        state.note(Fact::Removed, "v@h:22", 9);
         let text = state.render();
-        assert_eq!(text, "nokablo\tu@h:22\t7\nposix\tu@h:22\t8\n");
+        assert_eq!(
+            text,
+            "nokablo\tu@h:22\t7\nposix\tu@h:22\t8\nremoved\tv@h:22\t9\n"
+        );
         assert_eq!(HostState::parse(&text), state);
         // What an older build reads of the same file: the rows it knows.
         let older = text
             .lines()
-            .filter(|line| !line.starts_with("nokablo"))
+            .filter(|line| !line.starts_with("nokablo") && !line.starts_with("removed"))
             .collect::<Vec<_>>()
             .join("\n");
         let mut known = HostState::default();
@@ -2816,19 +2932,21 @@ mod tests {
         assert!(!record_posix(&Gconfig::new("garbage"), &ssh, &path).unwrap());
         assert!(!record_posix(&runner, &[], &path).unwrap());
 
-        // Forgetting: only the stamps (`plain`, `nokablo`) of that server go.
+        // Forgetting: only the stamps (`plain`, `nokablo`, `removed`) of that server go.
         assert!(
             !forget_stamps(&runner, &ssh, &path).unwrap(),
             "nothing to forget"
         );
         record(&path, Fact::Plain, "u@h:22", 2, LOCK_PATIENCE).unwrap();
         record(&path, Fact::NoKablo, "u@h:22", 2, LOCK_PATIENCE).unwrap();
+        record(&path, Fact::Removed, "u@h:22", 2, LOCK_PATIENCE).unwrap();
         record(&path, Fact::Touched, "u@h:22", 2, LOCK_PATIENCE).unwrap();
         record(&path, Fact::Plain, "v@h:22", 2, LOCK_PATIENCE).unwrap();
         assert!(forget_stamps(&runner, &ssh, &path).unwrap());
         let state = load(&path);
         assert!(!state.knows(Fact::Plain, "u@h:22"));
         assert!(!state.knows(Fact::NoKablo, "u@h:22"));
+        assert!(!state.knows(Fact::Removed, "u@h:22"));
         assert!(state.knows(Fact::Plain, "v@h:22"));
         assert!(state.knows(Fact::Posix, "u@h:22"));
         assert!(
@@ -2855,7 +2973,7 @@ mod tests {
         assert!(sets_up_next(Ask, &state, "u@h:22"));
         assert!(!sets_up_next(Off, &state, "u@h:22"));
         // A stamp keeps the `ssh` plain, whatever the setting says and whether bateri was there.
-        for stamp in [Fact::Plain, Fact::NoKablo] {
+        for stamp in [Fact::Plain, Fact::NoKablo, Fact::Removed] {
             let mut stamped = state.clone();
             stamped.note(stamp, "u@h:22", 1);
             assert!(!sets_up_next(Auto, &stamped, "u@h:22"), "{stamp:?}");

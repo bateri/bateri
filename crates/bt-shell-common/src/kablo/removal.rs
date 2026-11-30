@@ -2,13 +2,20 @@
 //!
 //! The command takes **everything bateri put on a server** off it, once the person has said so:
 //! the terminals this and other computers keep there end, the folders bateri keeps its things in
-//! are deleted ([`install::remove`]), what this Mac remembers of the server is forgotten, and the
-//! host's entry in the settings says `integration = false` — without that line a Mac that sets
-//! every server up (`"auto"`) would put it all back on the next `ssh`.
+//! are deleted ([`install::remove`]), what this Mac remembers of the server is forgotten, and it
+//! remembers instead that bateri was taken off it ([`ssh_wrap::take_off`]) — without that a Mac
+//! that sets every server up (`"auto"`) would put it all back on the next `ssh`.
+//!
+//! **The server is a user at an address and a port** ([`ssh_wrap::server_key`]), and everything
+//! this Mac does for the removal is under that key: the same address reached through another port
+//! is another machine as far as anyone here can tell, and another user of it has a home of their
+//! own. That is why what keeps the server off is a row of the state file and not the host's entry
+//! in the settings, which names a host without its port and would turn off every server reached
+//! through that name.
 //!
 //! What it goes through is [`World`], so that the order of the steps and what each refusal says
-//! are tested without a window or a server: the application's one asks the server's `ssh`, shows
-//! the question in the pane and writes the settings; a test's answers from a table. [`run`] is
+//! are tested without a window or a server: the application's one asks the server's `ssh` and
+//! shows the question in the pane; a test's answers from a table. [`run`] is
 //! called on a thread of its own: it waits for a login and for the answer to the question.
 //!
 //! The order is the rule: nothing is asked of a server bateri has not put its files on from this
@@ -19,13 +26,10 @@
 //! **What is done after the server is clean does not depend on the pane that asked.** Ending the
 //! terminals of the server may end the pane the person asked from (it showed one of them), and a
 //! tab can be closed while the removal waits for a login: the service's letting go of the account
-//! and the settings' entry go through the owner of the application ([`World::account_gone`],
-//! [`World::entry_off`]), never through a pane, and a removal that cannot say it in the end says
-//! so in [`Outcome::Removed`].
+//! goes through the owner of the application ([`World::account_gone`]), never through a pane,
+//! and what this Mac remembers is a file's.
 
 use std::path::Path;
-
-use bt_core::SettingsEdit;
 
 use super::install::{self, Channel, remove};
 use crate::ssh_wrap::{self, Fact};
@@ -68,31 +72,18 @@ pub trait World {
     /// The server has nothing of bateri's any more: the service lets go of its account
     /// ([`super::service::Service::removed`]).
     fn account_gone(&self, key: &str);
-
-    /// Writes `integration = false` in the host's entry of the settings ([`entry_off_edit`]).
-    /// `Err` is the line the settings could not be written for.
-    fn entry_off(&self) -> Result<(), String>;
-}
-
-/// The edit that turns bateri off for the server `host` (as the person typed it): the host's own
-/// entry says `integration = false`, which wins over `[remote] integration = "auto"`, so no later
-/// `ssh` sets the server up again.
-pub fn entry_off_edit(host: &str) -> SettingsEdit {
-    SettingsEdit::RemoteHostIntegration {
-        host: host.to_owned(),
-        on: false,
-    }
 }
 
 /// How a removal ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// Everything of bateri's is off the server; this many terminals ended with it.
-    /// `entry_error` is why the settings could not say `integration = false` for the host, if
-    /// they could not: the server is clean all the same, and `"auto"` would set it up again.
+    /// `record_error` is why this Mac could not write down that bateri was taken off it
+    /// ([`ssh_wrap::take_off`]), if it could not: the server is clean all the same, and the next
+    /// `ssh` may set it up again.
     Removed {
         terminals: usize,
-        entry_error: Option<String>,
+        record_error: Option<String>,
     },
     /// The person said no.
     Declined,
@@ -142,13 +133,15 @@ pub fn run(host: &str, state: &Path, world: &dyn World) -> Outcome {
             "bateri could not finish removing itself from {host}: {why}. Nothing was forgotten here, so the command can be run again."
         ));
     }
-    // The server is clean: what this Mac believed of it goes, and the entry says no more.
-    let _ = ssh_wrap::forget_server(state, &key);
+    // The server is clean: what this Mac believed of it goes, and what it keeps is that bateri
+    // was taken off this server — this user, this address, this port, and no other.
+    let record_error = ssh_wrap::take_off(state, &key, ssh_wrap::unix_now())
+        .err()
+        .map(|error| error.to_string());
     world.account_gone(&key);
-    let entry_error = world.entry_off().err();
     Outcome::Removed {
         terminals: ids.len(),
-        entry_error,
+        record_error,
     }
 }
 

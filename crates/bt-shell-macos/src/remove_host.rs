@@ -3,15 +3,15 @@
 //!
 //! The steps and their order are [`bt_shell_common::kablo::removal`]'s; this file is what shows
 //! them and reaches the server for them: the question as a sheet of the pane, the login as the
-//! pane's password sheet ([`Job::Remove`]), the connection as bateri's own master for the host
-//! ([`crate::ssh_route::Masters::ensure`]) and the settings as the host's entry.
+//! pane's password sheet ([`Job::Remove`]) and the connection as bateri's own master for the host
+//! ([`crate::ssh_route::Masters::ensure`]).
 //!
 //! **The connection is never a kept terminal's bridge**, even for a pane that shows one: the
 //! script ends the terminals of the machine, the bridge is made of them, and what the script
 //! does next (delete the folders, check that they are gone) would go over a connection that has
 //! just been cut. What happens after the server is clean — the service's letting go of the
-//! account, the settings' entry — is the application's ([`crate::pane::Removals`]), not the
-//! pane's, which the script may have ended.
+//! account — is the application's ([`crate::pane::Removals`]), not the pane's, which the script
+//! may have ended.
 //!
 //! **This is the one exception to `server_target`**: the command is offered in
 //! a pane that has an `ssh` running ([`Session::remote_target`]), plain or kept, and opens a
@@ -130,7 +130,7 @@ pub(crate) fn set_up_question(label: &str) -> (String, String) {
 
 /// What the sheet after a removal says: what ended, and — when the settings could not be written —
 /// that bateri may set the server up again.
-pub(crate) fn removed_text(terminals: usize, entry_error: Option<&str>) -> String {
+pub(crate) fn removed_text(terminals: usize, record_error: Option<&str>) -> String {
     let mut text = match terminals {
         0 => "Its folder there is deleted.".to_owned(),
         1 => "Its folder there is deleted and the terminal that ran there ended.".to_owned(),
@@ -138,7 +138,7 @@ pub(crate) fn removed_text(terminals: usize, entry_error: Option<&str>) -> Strin
             format!("Its folder there is deleted and the {many} terminals that ran there ended.")
         }
     };
-    if let Some(why) = entry_error {
+    if let Some(why) = record_error {
         text.push_str(&format!(
             " The settings could not be written ({why}), so bateri may set the server up \
              again: turn its integration off for this server in settings.toml."
@@ -151,7 +151,6 @@ pub(crate) fn removed_text(terminals: usize, entry_error: Option<&str>) -> Strin
 /// login and for the answer.
 struct PaneWorld {
     target: Target,
-    host: String,
     backend: Arc<dyn Backend>,
     masters: Option<Arc<Masters>>,
     /// The application's side of the steps after the server is clean.
@@ -211,13 +210,6 @@ impl World for PaneWorld {
     fn account_gone(&self, key: &str) {
         if let Some(removals) = &self.removals {
             removals.account_removed(key);
-        }
-    }
-
-    fn entry_off(&self) -> Result<(), String> {
-        match &self.removals {
-            Some(removals) => removals.entry_off(&self.host),
-            None => Err("this run writes no settings".to_owned()),
         }
     }
 }
@@ -351,7 +343,6 @@ impl TerminalPane {
         let host = target.host.clone();
         let label = target.label.clone();
         let world = PaneWorld {
-            host: target.host.clone(),
             target,
             backend,
             masters: self.masters(),
@@ -371,10 +362,10 @@ impl TerminalPane {
                 let (title, text) = match outcome {
                     Outcome::Removed {
                         terminals,
-                        entry_error,
+                        record_error,
                     } => (
                         format!("bateri was removed from \u{201c}{label}\u{201d}"),
-                        removed_text(terminals, entry_error.as_deref()),
+                        removed_text(terminals, record_error.as_deref()),
                     ),
                     Outcome::Refused(why) => (
                         format!("bateri was not removed from \u{201c}{label}\u{201d}"),
@@ -511,11 +502,11 @@ mod tests {
     }
 
     #[test]
-    fn the_sheet_after_a_removal_says_what_ended_and_when_the_settings_were_not_written() {
+    fn the_sheet_after_a_removal_says_what_ended_and_when_it_could_not_be_written_down() {
         assert_eq!(removed_text(0, None), "Its folder there is deleted.");
         assert!(removed_text(3, None).contains("the 3 terminals that ran there ended"));
-        let text = removed_text(1, Some("settings.toml is not available"));
-        assert!(text.contains("settings.toml is not available"), "{text}");
+        let text = removed_text(1, Some("Permission denied (os error 13)"));
+        assert!(text.contains("Permission denied (os error 13)"), "{text}");
         assert!(text.contains("set the server up again"), "{text}");
     }
 

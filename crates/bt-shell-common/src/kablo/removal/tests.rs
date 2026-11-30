@@ -67,8 +67,6 @@ struct Server {
     key: Option<String>,
     reach: RefCell<Option<Result<Box<dyn Channel>, Reach>>>,
     answer: bool,
-    /// What writing the settings says.
-    entry: Result<(), String>,
     log: RefCell<Vec<String>>,
 }
 
@@ -78,7 +76,6 @@ impl Server {
             key: Some(KEY.to_owned()),
             reach: RefCell::new(Some(channel)),
             answer,
-            entry: Ok(()),
             log: RefCell::new(Vec::new()),
         }
     }
@@ -117,11 +114,6 @@ impl World for Server {
 
     fn account_gone(&self, key: &str) {
         self.log.borrow_mut().push(format!("gone {key}"));
-    }
-
-    fn entry_off(&self) -> Result<(), String> {
-        self.log.borrow_mut().push("entry off".to_owned());
-        self.entry.clone()
     }
 }
 
@@ -277,13 +269,18 @@ fn a_no_leaves_the_server_exactly_as_it_was() {
 fn a_yes_ends_the_terminals_takes_the_folders_off_and_forgets_the_server_and_only_it() {
     let root = TempRoot::new("removal-done");
     let path = state(&root.0);
+    // The same address through another port, and another user of it: other servers.
+    let others = ["ada@rasp:2222", "bo@rasp:22", "ada@pi:22"];
+    for other in &others[..2] {
+        ssh_wrap::record(&path, Fact::Touched, other, 1, ssh_wrap::LOCK_PATIENCE).expect("a row");
+    }
     let home = home(&root.0);
     let world = Server::new(Ok(Box::new(At(home.clone()))), true);
     assert_eq!(
         run("rasp", &path, &world),
         Outcome::Removed {
             terminals: 1,
-            entry_error: None
+            record_error: None
         }
     );
     assert!(calls(&home).contains("end p1"), "{}", calls(&home));
@@ -291,70 +288,56 @@ fn a_yes_ends_the_terminals_takes_the_folders_off_and_forgets_the_server_and_onl
     assert!(!home.join(".local/share/bateri").exists());
     assert!(!home.join(".local/share/kablo").exists());
     assert!(home.join(".config/keep").exists());
-    // After: this Mac does not believe it has put anything there, the other server stays so, and
-    // the service and the settings are told last.
+    // After: this Mac does not believe it has put anything there and knows bateri was taken off
+    // it, the other servers stay as they were, and the service is told last.
     let state = ssh_wrap::load(&path);
     assert!(!state.knows(Fact::Touched, KEY));
     assert!(!state.knows(Fact::Posix, KEY));
-    assert!(state.knows(Fact::Touched, "ada@pi:22"));
+    assert!(state.knows(Fact::Removed, KEY));
+    for other in others {
+        assert!(state.knows(Fact::Touched, other), "{other}");
+        assert!(!state.knows(Fact::Removed, other), "{other}");
+    }
     assert_eq!(
         world.log(),
         [
             "channel",
             "confirm 1",
             "removing ada@rasp:22",
-            "gone ada@rasp:22",
-            "entry off"
+            "gone ada@rasp:22"
         ]
     );
 }
 
 #[test]
-fn a_settings_entry_that_could_not_be_written_is_said_and_the_server_is_clean_all_the_same() {
-    let root = TempRoot::new("removal-entry");
+fn a_removal_this_mac_could_not_write_down_is_said_and_the_server_is_clean_all_the_same() {
+    let root = TempRoot::new("removal-record");
     let path = state(&root.0);
+    // The state file cannot be written again: a folder is where its next version would be put.
+    std::fs::create_dir(path.with_file_name(format!("remote-hosts.tmp.{}", std::process::id())))
+        .expect("in the way");
     let channel = Canned(RefCell::new(vec![
         reply(0, ".local/share/bateri/kablo/0.2.0\n---\n[]\n", ""),
         reply(0, "", ""),
     ]));
-    let mut world = Server::new(Ok(Box::new(channel)), true);
-    world.entry = Err("settings.toml is not available".to_owned());
-    assert_eq!(
-        run("rasp", &path, &world),
-        Outcome::Removed {
-            terminals: 0,
-            entry_error: Some("settings.toml is not available".to_owned())
-        }
-    );
-    // What this Mac believed of the server went, and the service let go of the account.
-    assert!(!ssh_wrap::load(&path).knows(Fact::Touched, KEY));
+    let world = Server::new(Ok(Box::new(channel)), true);
+    let Outcome::Removed {
+        terminals: 0,
+        record_error: Some(why),
+    } = run("rasp", &path, &world)
+    else {
+        panic!("the server was clean");
+    };
+    assert!(!why.is_empty());
+    // Nothing was written, and the service let go of the account all the same.
+    assert!(!ssh_wrap::load(&path).knows(Fact::Removed, KEY));
     assert_eq!(
         world.log(),
         [
             "channel",
             "confirm 0",
             "removing ada@rasp:22",
-            "gone ada@rasp:22",
-            "entry off"
+            "gone ada@rasp:22"
         ]
     );
-}
-
-#[test]
-fn the_entry_turns_a_host_that_every_server_follows_off_for_that_host_alone() {
-    use bt_core::{RemoteIntegration, Settings};
-    let text = "[remote]\nintegration = \"auto\"\n";
-    let edited = Settings::with_edit(text, &entry_off_edit("deploy@rasp")).expect("written");
-    let settings = Settings::parse(&edited).expect("parses").settings;
-    assert_eq!(
-        settings.integration_for("deploy@rasp"),
-        RemoteIntegration::Off
-    );
-    assert_eq!(settings.integration_for("other"), RemoteIntegration::Auto);
-    // A host that was a "yes" in its own entry becomes a "no" there.
-    let text =
-        "[remote]\nintegration = \"ask\"\nhosts = [{ host = \"rasp\", integration = true }]\n";
-    let edited = Settings::with_edit(text, &entry_off_edit("rasp")).expect("written");
-    let settings = Settings::parse(&edited).expect("parses").settings;
-    assert_eq!(settings.integration_for("rasp"), RemoteIntegration::Off);
 }

@@ -37,6 +37,7 @@ of every installed copy. A version without a section is not released.
 
 ### Fixed
 
+- **Removing bateri from a server leaves the other ports of its address alone.** After Shell ▸ Remove bateri from “host”, `ssh` to another port or another user of the same address lost bateri too. Now only the server you removed it from is turned off.
 - **Server panes show what runs there after your Mac restarts.** A pane that came back to a terminal on a server lost the timer of the command running there, the tab's running ring and the server's open ports. Now they show as before.
 - **Programs open their screen again after you remove bateri from a server.** If you connected to that server again in the same pane, textpen and other programs drew themselves as pictures. Now they open as usual.
 - **A program's text fields stay in their boxes after a floating pane comes back from its capsule.** If the pane had changed size while minimized, a field such as a browser's address bar stood a row above its box until you resized the pane.

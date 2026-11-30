@@ -455,7 +455,7 @@ pub trait KeptLogin: Send + Sync {
 /// What the application does once bateri has been taken off a server (Shell ▸ Remove bateri from
 /// “{host}”): the removal's steps after the server is clean. It is the owner's, not a pane's —
 /// ending the terminals of the server ends the pane the person asked from, and a tab can be
-/// closed while the removal waits for a login; these two must still be done.
+/// closed while the removal waits for a login; this must still be done.
 /// Shared with the removal's thread, so `Send + Sync`.
 pub trait Removals: Send + Sync {
     /// The question was answered yes: the service writes nothing to the server's account until
@@ -466,10 +466,6 @@ pub trait Removals: Send + Sync {
     /// The service lets go of the server's account: the panes that showed its terminals end with
     /// a line, the ledger forgets it.
     fn account_removed(&self, account: &str);
-    /// The host's entry in the settings says `integration = false`
-    /// ([`bt_shell_common::kablo::removal::entry_off_edit`]), so that no later `ssh` puts bateri
-    /// back. Waits for the write; `Err` is the line it could not be written for.
-    fn entry_off(&self, host: &str) -> Result<(), String>;
 }
 
 /// A host with no terminals a server keeps: nothing waits for a login.
