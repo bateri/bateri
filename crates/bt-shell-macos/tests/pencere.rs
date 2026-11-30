@@ -2716,11 +2716,15 @@ fn agent_in_a_web_view(mtm: MainThreadMarker, window: &NSWindow, frame_rect: NSR
         "the page can see the agent's handler: {hello}"
     );
 
-    // The pasteboard and the window's keyboard are where they were.
-    let keyboard = window.firstResponder().map(|responder| {
-        let pointer: *const AnyObject = &*responder as *const _ as *const AnyObject;
-        pointer
-    });
+    // The pasteboard and the window's keyboard are where they were. The person has the keyboard in
+    // this pane: its view has it, handed over as the person's click into the pane hands it. The
+    // page takes the keyboard as it loads too, from WebKit's side and when WebKit gets to it
+    // (after the program said hello, on a machine that is busy), so a keyboard noted before that
+    // would be the window's and not the view's; handed over here, it is the view's whenever
+    // that comes, and what is compared below is what the agent did.
+    assert!(pane.focus(), "the keyboard is in the pane's view");
+    assert!(holds_keyboard(window, &pane), "the view has the keyboard");
+    let keyboard = keyboard_of(window, &pane);
 
     // **The reading.** A ref for each element that can be acted on, the field's text and no
     // password.
@@ -2891,6 +2895,11 @@ fn agent_in_a_web_view(mtm: MainThreadMarker, window: &NSWindow, frame_rect: NSR
         "an agent's click opened a file panel on the person's window"
     );
 
+    // None of it so far reached the window: the keyboard is where it was. (Not the stretch that
+    // follows: the second pane's view takes the keyboard as it loads, and when it is gone the
+    // keyboard is in that pane's terminal, which is nothing an agent did.)
+    keyboard_stayed(window, &pane, &keyboard);
+
     // **Two requests at once**, on two panes whose pages both copy: the pasteboard is kept once, and
     // what the first page wrote is not kept as the person's by the second.
     let files_two = [
@@ -2936,6 +2945,9 @@ fn agent_in_a_web_view(mtm: MainThreadMarker, window: &NSWindow, frame_rect: NSR
     until("the second view to go", || !covered(&pane_two));
     pane_two.close();
     drop(found);
+    // The person is in this pane again.
+    assert!(pane.focus(), "the keyboard is in the pane's view again");
+    let keyboard = keyboard_of(window, &pane);
 
     // **A page larger than a reading lists** (a table of a thousand inputs): the fields are told of
     // to a most, and the reading says it is cut.
@@ -3027,11 +3039,7 @@ fn agent_in_a_web_view(mtm: MainThreadMarker, window: &NSWindow, frame_rect: NSR
         picture.len()
     );
     // None of it reached the window: the keyboard is where it was.
-    let now = window.firstResponder().map(|responder| {
-        let pointer: *const AnyObject = &*responder as *const _ as *const AnyObject;
-        pointer
-    });
-    assert_eq!(keyboard, now, "an agent moved the window's keyboard");
+    keyboard_stayed(window, &pane, &keyboard);
 
     program.bye(&token);
     until("the view to go", || !covered(&pane));
@@ -3354,6 +3362,55 @@ const KEYS_PAGE: &str = r#"return {
         return { redraw = true, keyboard = "page" }
     end,
 }"#;
+
+/// Where a window's keyboard is: the responder, and in words what it is to `pane` (a failure that
+/// only says the keyboard moved cannot be told from where to where).
+struct Keyboard {
+    at: Option<*const AnyObject>,
+    what: String,
+}
+
+fn keyboard_of(window: &NSWindow, pane: &TerminalPane) -> Keyboard {
+    let Some(responder) = window.firstResponder() else {
+        return Keyboard {
+            at: None,
+            what: "nowhere (no first responder)".to_owned(),
+        };
+    };
+    let at: *const AnyObject = &*responder as *const _ as *const AnyObject;
+    let class = responder.class().name().to_string_lossy().into_owned();
+    let same_window = |view: &NSView| view.window().is_some_and(|own| std::ptr::eq(&*own, window));
+    let what = match responder.downcast::<NSView>() {
+        Err(_) if std::ptr::eq(at.cast::<NSWindow>(), window) => "the window itself".to_owned(),
+        Err(_) => format!("a responder that is no view ({class})"),
+        Ok(view) => {
+            let me: &NSView = pane;
+            let place = if web_view(pane).is_some_and(|web| view.isDescendantOf(&web)) {
+                "in the pane's web view".to_owned()
+            } else if terminal_view(pane).is_some_and(|terminal| std::ptr::eq(&*view, &*terminal)) {
+                "the pane's terminal".to_owned()
+            } else if view.isDescendantOf(me) {
+                "in the pane, neither its terminal nor its web view".to_owned()
+            } else if same_window(&view) {
+                "in the window, in a view that is not of this pane".to_owned()
+            } else {
+                "in a view that is out of the window".to_owned()
+            };
+            format!("{class} {place}")
+        }
+    };
+    Keyboard { at: Some(at), what }
+}
+
+/// The window's keyboard is where `was` says it was: an agent's work moved nothing of it.
+fn keyboard_stayed(window: &NSWindow, pane: &TerminalPane, was: &Keyboard) {
+    let now = keyboard_of(window, pane);
+    assert_eq!(
+        was.at, now.at,
+        "an agent moved the window's keyboard: it was {}, it is {}",
+        was.what, now.what
+    );
+}
 
 /// Whether the window's keyboard is in `pane`: its terminal, or a field of its page.
 fn keyboard_in(window: &NSWindow, pane: &TerminalPane) -> bool {
