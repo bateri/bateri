@@ -1,6 +1,5 @@
 use std::cell::RefCell;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -147,10 +146,12 @@ fn home(root: &Path) -> PathBuf {
     ] {
         let file = home.join(path);
         std::fs::create_dir_all(file.parent().expect("a folder")).expect("folder");
-        std::fs::write(&file, body).expect("file");
         if body == KABLO {
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
-                .expect("runnable");
+            // Not written from this process: a test beside this one that forks meanwhile would
+            // hold the file open and the server's script could not run it.
+            crate::child::tests::write_program(&file, body);
+        } else {
+            std::fs::write(&file, body).expect("file");
         }
     }
     home
@@ -319,12 +320,13 @@ fn a_removal_that_could_not_be_written_down_is_said_and_is_written_by_removing_a
     let in_the_way = path.with_file_name(format!("remote-hosts.tmp.{}", std::process::id()));
     std::fs::create_dir(&in_the_way).expect("in the way");
     let world = Server::new(Ok(Box::new(At(home.clone()))), true);
+    let outcome = run("rasp", &path, &world);
     let Outcome::Removed {
         terminals: 1,
         record_error: Some(why),
-    } = run("rasp", &path, &world)
+    } = &outcome
     else {
-        panic!("the server was clean");
+        panic!("the server was clean, and it could not be written down: {outcome:?}");
     };
     assert!(!why.is_empty());
     // The server is clean and the service let go of the account; nothing was written here, so
