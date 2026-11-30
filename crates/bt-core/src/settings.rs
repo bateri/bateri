@@ -2000,11 +2000,13 @@ pub enum SettingsEdit {
     /// edit that [`Parsed::legacy_remote_integration`] asks for ends once it
     /// is written.
     RemoteIntegrationUpdated,
-    /// Shell ▸ Set Up bateri on “{host}” (on) and the question of the first connection (*Plain
-    /// ssh*, off): the `[remote] hosts`
+    /// Shell ▸ Set Up bateri on “{host}” (on): the `[remote] hosts`
     /// edit after which `host`'s first matching entry that writes
     /// `integration` writes `on` — an explicit choice for this host, even
     /// when it equals what the mark and `[remote] integration` would give.
+    /// The application writes no `off` with it: an entry names a host without
+    /// its port, so a "no" for one server (a *Plain ssh*, a removal) is kept
+    /// under that server's own key and not here.
     /// The rule is in [`with_host_integration`]; `host` is as in
     /// [`Self::RemoteHostMark`].
     RemoteHostIntegration {

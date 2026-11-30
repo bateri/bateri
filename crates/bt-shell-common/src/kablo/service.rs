@@ -434,8 +434,8 @@ pub enum Setup {
 pub enum Answer {
     /// *Set Up*: put bateri on the server.
     SetUp,
-    /// *Plain ssh*, asked: not on this server, which is kept for the host (the setting is `off`
-    /// for it from now on), and the connection goes on as the plain `ssh` it stands in for.
+    /// *Plain ssh*, asked: not on this server, which is kept for the server (its `ssh` is a
+    /// plain one from now on), and the connection goes on as the plain `ssh` it stands in for.
     Plain,
     /// *Cancel*, while bateri goes up: stop, keep nothing; the connection goes on as the plain
     /// `ssh`. While the question is up it is the same as [`Answer::Plain`] without the record.
