@@ -14,41 +14,28 @@ of every installed copy. A version without a section is not released.
 
 ### Added
 
-- **A hotkey window.** One shortcut slides a bateri window in from the edge of the screen and sends it away again, and what runs in it keeps running. Set it up in Settings ▸ Hotkey Window.
+- **A hotkey window.** One shortcut slides a bateri window in from the edge of the screen and hides it again; what runs in it keeps running. Set it up in Settings ▸ Hotkey Window.
 - **Move a tab or a split into the hotkey window** from the Window menu, a tab's right-click menu or the command palette. Drag its tab out to make it a window again.
 - **`bateri hotkey`** shows, hides, toggles and pins the hotkey window from a terminal, Raycast or Shortcuts.
-- **A program's text box can be several lines tall.** It scrolls when you type more than fits and keeps the cursor in view.
-- **A line too long for a program's text box fades out at the edge** instead of being cut, and so does a text the program asks to fade rather than end in “…”.
-- **Focused buttons, fields and tabs in a program's screen get a ring around them**, and their text no longer moves when they take the focus.
-- **Words of different sizes in a row can stand on one baseline**, as `align-items: baseline` does on a web page.
-- **Programs can show a spinner and a progress bar**, and their lists, dialogs, status bar and find bar have new options.
-- **A screen reader, and an agent reading the page with `bateri view`, read the description of a program's text field**, not only its name.
+- **Programs can do more on their screens**: text boxes several lines tall, spinners, progress bars, and a focus ring on buttons and fields.
+- **Screen readers read a text field's description**, not only its name.
+- **bateri's log says when and why a program's screen closed**, in `~/Library/Logs/bateri`.
 
 ### Changed
 
-- **The log says when and why a program's view went away.** Every end of a view leaves a dated line in `~/Library/Logs/bateri`, and a page that was cut off says how long it ran and whether it was waiting for a busy computer.
-- **Shell ▸ Set Up bateri on “host” is a yes for that server alone.** Another port or another user of the same address is still asked before bateri puts anything there.
-- **A border takes room inside its box in a program's screen**, as it does on a web page. A program's cards and fields can sit a pixel or two differently until the program updates.
-- **A program's text editor and web page stay inside the border and padding of their box**, as they do on a web page; the border and padding are no longer drawn under the text or the page.
-- **The scroll bars of a box with a border stand inside the border** in a program's screen, as on a web page.
-- **A program's text field uses the font of its box**, its size, face and weight, as on a web page.
-- **A text field's words start at the edge of its box**, where the program's own text does, not a couple of points in from it.
-- **A program's text field stands on the same baseline as the words beside it**, so a label and its field read as one line.
-- **A program's tab strip has no scroll bar.** The edge that goes on fades out, and the mouse wheel scrolls the strip sideways.
-- **An arrow key a program's list or tree cannot use now reaches the program**, such as ↑ on the first row.
+- **Shell ▸ Set Up bateri now applies to that server only.** Another port or user at the same address is still asked first.
+- **Programs' screens are laid out more like web pages.** Borders, text fields and mixed fonts line up more neatly. A program's cards may shift by a pixel until the program updates.
+- **A program's tab strip has no scroll bar.** Its edge fades out and the mouse wheel scrolls it sideways.
 
 ### Fixed
 
-- **A program whose web page stopped says so instead of quitting.** When macOS ends the process behind a program's web page, the program is told its screen failed, not that you closed it.
-- **A program's page comes to rest when a panel closes while it scrolls**, instead of keeping the terminal drawing.
-- **bateri asks again before it returns to a server it was removed from.** If it was taken off from another computer, or through another port of the same account, the next `ssh` asks instead of setting the server up silently.
-- **Removing bateri from a server, or answering Plain ssh for it, leaves the other ports and users of its address alone.** If an earlier removal or answer turned them off, delete that host's `integration = false` line in settings.toml.
-- **Server panes show what runs there after your computer restarts**: the command's timer, the tab's running ring and the server's open ports.
-- **Programs open their screen again after you remove bateri from a server** and connect to it again in the same pane, instead of drawing themselves as pictures.
-- **A program's text fields stay in their boxes after a floating pane comes back from its capsule.** A browser's address bar could stand a row above its box.
-- **A program's rounded boxes cut what they hold at their corners**, so a picture or a list inside no longer pokes out.
-- **A program's rounded text editor is cut at its corners**, and a hint at the end of a long line fades out with the text.
-- **Words in different faces in one text stand on one baseline** in a program's screen, as they do on a web page.
+- **A program whose web page crashes says so**, instead of closing as if you had closed it.
+- **A program's page no longer keeps redrawing, and using battery,** after a panel closes while it scrolls.
+- **bateri asks again before it returns to a server it was removed from**, even if it was removed from another computer.
+- **Removing bateri from a server, or choosing Plain ssh, no longer affects other ports or users at that address.** If it already did, delete that host's `integration = false` line in settings.toml.
+- **Server panes show what runs there after your Mac restarts**: the command's timer, the tab's running ring and open ports.
+- **Programs show their screen again** when you reconnect in the same pane after removing bateri from a server.
+- **Text fields stay in place** after a minimized floating pane is opened again, and **rounded boxes cut their content at the corners**.
 - **browserpen no longer asks for your keychain password** for “Chromium Safe Storage”. After updating, sign in to your sites in browserpen once more.
 - **Full screen uses the whole top row**, and the window slides down with the menu bar instead of being covered by it.
 - **`bateri split` no longer leaves an empty shell behind** when its program ends at once, as `ls` does. Add `--keep-open` to keep the output on screen.
