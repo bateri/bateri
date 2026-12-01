@@ -39,7 +39,7 @@ use std::cell::{Cell, RefCell, RefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bt_core::Flow;
 use bt_gpu::{Renderer, UiContext, UiList, UiPage};
@@ -234,8 +234,49 @@ impl Program for PaneProgram {
         vec![Drawn::Shadow]
     }
 
+    /// How long the module's thread has run on a processor: a call that is cut off says how much
+    /// of its time it ran and how much it waited (a page's time is the wall clock's).
+    fn thread_time(&self) -> Option<Duration> {
+        thread_time()
+    }
+
+    /// How many pages this process has read from disk: a call that is cut off while the
+    /// page's memory came back from swap says so.
+    fn pages_read(&self) -> Option<u64> {
+        pages_read()
+    }
+
     // `keyboard` is the sandbox's own answer: the system this is built for (a Mac's on macOS, which
     // is the only shell there is; `bt-shell-linux` will be Linux's), `a_pages_keyboard_is_the_systems`.
+}
+
+/// The time the calling thread has run on a processor (`CLOCK_THREAD_CPUTIME_ID`); `None` where
+/// the system cannot say.
+fn thread_time() -> Option<Duration> {
+    let mut ran = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `clock_gettime` writes only the `timespec` it is given, which is this function's.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut ran) } != 0 {
+        return None;
+    }
+    Some(Duration::new(
+        u64::try_from(ran.tv_sec).ok()?,
+        u32::try_from(ran.tv_nsec).ok()?,
+    ))
+}
+
+/// The pages this process has read from disk since it started (`getrusage`'s major faults: on a
+/// Mac its page-ins, the pages of files and of swap); `None` where the system cannot say.
+fn pages_read() -> Option<u64> {
+    // SAFETY: `rusage` is plain data; all zeroes is a valid value of it.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `getrusage` writes only the `rusage` it is given, which is this function's.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) } != 0 {
+        return None;
+    }
+    u64::try_from(usage.ru_majflt).ok()
 }
 
 /// How far the person's local time is ahead of UTC at `unix` seconds, in seconds (the system's
@@ -3703,5 +3744,30 @@ return {
             answers.iter().any(|answer| answer.pointer),
             "the wheel is the page's: {answers:?}"
         );
+    }
+
+    /// The time a thread runs on a processor is what a page's call that is cut off says it ran:
+    /// work moves it, a wait does not.
+    #[test]
+    fn the_thread_time_is_the_time_the_thread_ran_and_not_the_time_it_waited() {
+        let before = thread_time().expect("the thread's time");
+        let until = std::time::Instant::now() + Duration::from_millis(60);
+        let mut turns = 0_u64;
+        while std::time::Instant::now() < until {
+            turns = std::hint::black_box(turns.wrapping_add(1));
+        }
+        let worked = thread_time().expect("the thread's time") - before;
+        assert!(worked >= Duration::from_millis(20), "ran {worked:?}");
+        let before = thread_time().expect("the thread's time");
+        std::thread::sleep(Duration::from_millis(100));
+        let waited = thread_time().expect("the thread's time") - before;
+        assert!(waited < Duration::from_millis(20), "waited {waited:?}");
+    }
+
+    #[test]
+    fn the_pages_read_from_disk_are_counted_and_only_grow() {
+        let first = pages_read().expect("the pages read");
+        let then = pages_read().expect("the pages read");
+        assert!(then >= first);
     }
 }

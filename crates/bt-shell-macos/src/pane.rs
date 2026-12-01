@@ -2320,6 +2320,9 @@ pub struct PaneIvars {
     /// The cover waits for the first page of a view that has started
     /// ([`TerminalPane::wait_for_page`]), and no longer for what the terminal draws.
     page_wait: Cell<bool>,
+    /// The page's own failure said its line in the log ([`PageHost::ended`]), with the words it
+    /// failed with: the end of the view it brings is not said again ([`TerminalPane::note_view_end`]).
+    view_end_said: Cell<bool>,
     /// How the connection stands for the terminal the pane shows, as the
     /// application's bridge last said (`Live` for a pane that shows its own
     /// shell). Passive states ([`PaneLink::is_passive`]) take the keys.
@@ -3298,6 +3301,7 @@ impl TerminalPane {
             program_wait: RefCell::new(program_wait.clone()),
             wait_words: RefCell::new(wait_words),
             page_wait: Cell::new(false),
+            view_end_said: Cell::new(false),
             connection: Cell::new(PaneLink::Live),
             card_frame: card_frame.clone(),
             headed: Cell::new(false),
@@ -8469,6 +8473,9 @@ impl TerminalPane {
         {
             handle.guard("the room", || handle.page().room());
         }
+        // Whose view it is, read before the actions that end it forget: the line an end leaves
+        // says whose it was.
+        let program = self.view_program_name();
         for action in session.take_view_actions() {
             match action {
                 Action::StartView(start) => self.start_view(&session, &start),
@@ -8486,6 +8493,7 @@ impl TerminalPane {
                     }
                 }
                 Action::DestroyView => self.end_view(),
+                Action::Ended(ending) => self.note_view_end(&ending, program.as_deref()),
                 // The program's listener that shows where a way ends (the browsers' route).
                 Action::ProbeConnect { probe, port, token } => {
                     if let Some(browsers) = self.page_browsers() {
@@ -8964,6 +8972,31 @@ impl TerminalPane {
     }
 
     /// What the program that opened the view up calls itself.
+    /// A view ended, or its open did: one line in the log with why, and whose (the pane and the
+    /// program), so that a view that went is found by when whatever ended it, and not only when
+    /// its page failed. That failure has said its line already, with the words it failed with
+    /// ([`PageHost::ended`]), and is not said twice.
+    fn note_view_end(&self, ending: &bt_core::pencere::Ending, program: Option<&str>) {
+        let said = self.ivars().view_end_said.replace(false);
+        if said
+            && matches!(
+                ending.why,
+                bt_core::pencere::Ended::Failed { code: "view", .. }
+            )
+        {
+            return;
+        }
+        eprintln!(
+            "{}",
+            view_ended_line(
+                &bt_shell_common::clock::stamp(),
+                ending,
+                self.uuid().as_str(),
+                program,
+            )
+        );
+    }
+
     pub(crate) fn view_program_name(&self) -> Option<String> {
         self.ivars().view_program.borrow().clone()
     }
@@ -10534,6 +10567,8 @@ impl PageDriveHost for PageHost<'_> {
         if pane.program_page_up()
             && let Some(session) = pane.session()
         {
+            // Said above: the end of the view this brings is not said again.
+            pane.ivars().view_end_said.set(true);
             // The program is told the view failed, not that the person closed it, and why: it
             // is the one that can say so on the screen once the shell has it back.
             session.view_failed(&why.to_string());
@@ -10564,11 +10599,28 @@ impl PageDriveHost for PageHost<'_> {
 /// (`stamp`), why, and whose — the pane and the program whose view it was, so that one of a
 /// number of panes and views is told from the others.
 fn page_ended_line(stamp: &str, why: &str, pane: &str, program: Option<&str>) -> String {
-    let whose = match program {
+    let whose = whose(program);
+    format!("{stamp} bateri: {why}; the terminal is back (the pane {pane}, {whose})")
+}
+
+/// The line of the log for any end of a view, or of its open ([`TerminalPane::note_view_end`]):
+/// when, how it ended, and whose.
+fn view_ended_line(
+    stamp: &str,
+    ending: &impl std::fmt::Display,
+    pane: &str,
+    program: Option<&str>,
+) -> String {
+    let whose = whose(program);
+    format!("{stamp} bateri: {ending} (the pane {pane}, {whose})")
+}
+
+/// Whose a view is, as a line of the log says it.
+fn whose(program: Option<&str>) -> String {
+    match program {
         Some(name) => format!("the view of the program {name:?}"),
         None => "a view of no program that named itself".to_owned(),
-    };
-    format!("{stamp} bateri: {why}; the terminal is back (the pane {pane}, {whose})")
+    }
 }
 
 #[cfg(test)]
@@ -10578,23 +10630,59 @@ mod tests {
     fn the_line_of_a_page_that_is_gone_says_when_and_whose_it_was() {
         assert_eq!(
             super::page_ended_line(
-                "11:03:27",
-                "the page did not come back within 5 s (a call: a frame, a settle, an event)",
+                "2026-11-30 11:03:27",
+                "the page did not come back within 5 s (a call: a frame, a settle, an event): 6.12 s passed, 0.02 s of it running, 1840 pages read from disk",
                 "5A1E2D3C-4B5A-6978-8796-A5B4C3D2E1A1",
                 Some("pen"),
             ),
-            "11:03:27 bateri: the page did not come back within 5 s (a call: a frame, a settle, an event); the terminal is back (the pane 5A1E2D3C-4B5A-6978-8796-A5B4C3D2E1A1, the view of the program \"pen\")"
+            "2026-11-30 11:03:27 bateri: the page did not come back within 5 s (a call: a frame, a settle, an event): 6.12 s passed, 0.02 s of it running, 1840 pages read from disk; the terminal is back (the pane 5A1E2D3C-4B5A-6978-8796-A5B4C3D2E1A1, the view of the program \"pen\")"
         );
         let nameless = super::page_ended_line(
-            "00:00:01",
+            "2026-11-30 00:00:01",
             "the page did not finish starting within 10 s",
             "p",
             None,
         );
-        assert!(nameless.starts_with("00:00:01 bateri: "), "{nameless}");
+        assert!(
+            nameless.starts_with("2026-11-30 00:00:01 bateri: "),
+            "{nameless}"
+        );
         assert!(
             nameless.contains("no program that named itself"),
             "{nameless}"
+        );
+    }
+
+    /// Every end of a view leaves a line: how it ended, when and whose, whether the program was
+    /// told or not.
+    #[test]
+    fn the_line_of_any_end_of_a_view_says_how_when_and_whose() {
+        use bt_core::pencere::{Ended, Ending};
+        let ended = |why, ran| {
+            super::view_ended_line(
+                "2026-11-30 11:03:27",
+                &Ending { why, ran },
+                "5A1E",
+                Some("textpen"),
+            )
+        };
+        assert_eq!(
+            ended(Ended::ProgramEnded, true),
+            "2026-11-30 11:03:27 bateri: the view ended: the program ended (the pane 5A1E, the view of the program \"textpen\")"
+        );
+        assert_eq!(
+            ended(
+                Ended::Failed {
+                    code: "timeout",
+                    words: None
+                },
+                false
+            ),
+            "2026-11-30 11:03:27 bateri: the view did not start: it failed (timeout) (the pane 5A1E, the view of the program \"textpen\")"
+        );
+        assert!(
+            ended(Ended::NotOpenedAgain, false)
+                .contains("the program did not open it again after the terminal started it again"),
         );
     }
 

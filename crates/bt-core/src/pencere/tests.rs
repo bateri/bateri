@@ -449,6 +449,15 @@ fn wake_count(wake: &CountingWake) -> usize {
 
 // ---- the stream -----------------------------------------------------------
 
+/// What the desk hands the shell, but the ends of views ([`Action::Ended`]): they are for the
+/// shell's log, and `a_page_closes_itself_and_the_program_is_told_the_view_did` looks at them.
+fn handed(desk: &Desk) -> Vec<Action> {
+    desk.take_views()
+        .into_iter()
+        .filter(|action| !matches!(action, Action::Ended(_)))
+        .collect()
+}
+
 #[test]
 fn a_hello_is_answered_with_a_welcome_and_a_token() {
     let (rig, _, wake) = Rig::new(true);
@@ -557,7 +566,7 @@ fn the_full_opening_ends_with_a_view_for_the_shell_and_two_events() {
         "one event for the wait that began with the open, one for the view that is to start"
     );
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    let views = desk.take_views();
+    let views = handed(desk);
     assert_eq!(views.len(), 1, "{views:?}");
     let Action::StartView(start) = &views[0] else {
         panic!("a view to start, not {:?}", views[0]);
@@ -580,7 +589,7 @@ fn the_full_opening_ends_with_a_view_for_the_shell_and_two_events() {
         "{context}"
     );
     assert!(!context.contains("access"), "{context}");
-    assert!(desk.take_views().is_empty(), "taken once");
+    assert!(handed(desk).is_empty(), "taken once");
     // The bytes of the bundle's page are served from the store.
     let served = desk.apply(|_| {}, |conversation| conversation.serve("index.html"));
     let (media, bytes) = served.expect("the entry is served");
@@ -613,7 +622,7 @@ fn a_program_that_says_what_it_takes_is_found_and_handed_only_that() {
     pane.rig.written();
     pane.feed(&page_file());
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     assert_eq!(
         desk.hosted(),
         Some(Hosted {
@@ -641,7 +650,7 @@ fn a_program_that_says_what_it_takes_is_found_and_handed_only_that() {
     assert!(pane.rig.written().is_empty());
     // The view ends: nothing runs, nothing is handed.
     desk.apply(|_| {}, |conversation| conversation.close_view());
-    desk.take_views();
+    handed(desk);
     assert_eq!(desk.hosted(), None);
     assert!(!desk.hand_over(&address, |bytes| pane.rig.reply(bytes)));
 }
@@ -654,7 +663,7 @@ fn a_program_that_says_nothing_of_what_it_takes_is_handed_nothing() {
     let mut pane = Pane::new(rig);
     open_a_view(&mut pane);
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     assert_eq!(desk.hosted(), None);
     let address = Take::Url("https://example.org/".to_owned());
     assert!(!desk.hand_over(&address, |bytes| pane.rig.reply(bytes)));
@@ -683,7 +692,7 @@ fn a_burst_for_the_shell_is_one_event() {
         2,
         "no second event while the slot is full"
     );
-    desk.take_views();
+    handed(desk);
     desk.apply(|_| {}, |conversation| conversation.close_view());
     assert_eq!(wake_count(&wake), 3, "emptied, and there is news again");
 }
@@ -815,7 +824,7 @@ fn the_right_token_in_a_bye_ends_the_view_and_the_pane_is_written_nothing_after(
     let token = open_a_view(&mut pane);
     let rig = Arc::clone(&pane.rig);
     let desk = rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     assert_eq!(wake_count(&wake), 2);
 
     // Another token, or none: nothing changes.
@@ -824,10 +833,7 @@ fn the_right_token_in_a_bye_ends_the_view_and_the_pane_is_written_nothing_after(
         r#"{"reason":"signal"}"#.to_owned(),
     ] {
         pane.feed(&wire("bye", 6, None, None, &payload));
-        assert!(
-            desk.take_views().is_empty(),
-            "a bye that is not the program's"
-        );
+        assert!(handed(desk).is_empty(), "a bye that is not the program's");
         assert_eq!(
             desk.apply(|_| {}, |conversation| conversation.state()),
             State::Open
@@ -836,7 +842,7 @@ fn the_right_token_in_a_bye_ends_the_view_and_the_pane_is_written_nothing_after(
 
     let bye = format!(r#"{{"token":"{token}","reason":"signal"}}"#);
     pane.feed(&wire("bye", 7, None, None, &bye));
-    assert_eq!(desk.take_views(), [Action::DestroyView]);
+    assert_eq!(handed(desk), [Action::DestroyView]);
     assert_eq!(wake_count(&wake), 3);
     assert_eq!(
         desk.apply(|_| {}, |conversation| conversation.state()),
@@ -870,13 +876,13 @@ fn a_terminal_that_is_not_there_is_written_nothing_and_the_view_ends_all_the_sam
     let token = open_a_view(&mut pane);
     let written = pane.rig.written().len();
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
 
     desk.flow.hold_words(true);
     let bye = format!(r#"{{"token":"{token}","reason":"signal"}}"#);
     pane.feed(&wire("bye", 7, None, None, &bye));
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    assert_eq!(desk.take_views(), [Action::DestroyView]);
+    assert_eq!(handed(desk), [Action::DestroyView]);
     assert_eq!(
         desk.apply(|_| {}, |conversation| conversation.state()),
         State::Ended
@@ -907,11 +913,11 @@ fn the_end_of_the_command_closes_the_view_and_writes_nothing() {
     let mut pane = Pane::new(rig);
     open_a_view(&mut pane);
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
 
     desk.program_ended(pane.rig.write());
 
-    assert_eq!(desk.take_views(), [Action::DestroyView]);
+    assert_eq!(handed(desk), [Action::DestroyView]);
     assert_eq!(wake_count(&wake), 3);
     assert!(lock(&pane.rig.input).is_empty(), "{:?}", pane.rig.written());
 }
@@ -927,14 +933,14 @@ fn the_end_of_a_command_the_stream_says_ends_no_program_while_a_program_holds_th
     let mut pane = Pane::new(rig);
     open_a_view(&mut pane);
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     let changes = wake_count(&wake);
 
     // The program is in front: the mark ends nothing, and writes nothing; nor does its prompt.
     lock(&seen).shell_in_foreground = Some(false);
     desk.command_ended(pane.rig.write());
     desk.prompt_shown(pane.rig.write());
-    assert_eq!(desk.take_views(), []);
+    assert_eq!(handed(desk), []);
     assert_eq!(wake_count(&wake), changes);
     assert!(lock(&pane.rig.input).is_empty(), "{:?}", pane.rig.written());
     assert_eq!(
@@ -945,7 +951,7 @@ fn the_end_of_a_command_the_stream_says_ends_no_program_while_a_program_holds_th
     // The shell is back in front, and shows its prompt: the mark said before it is the program's end.
     lock(&seen).shell_in_foreground = Some(true);
     desk.prompt_shown(pane.rig.write());
-    assert_eq!(desk.take_views(), [Action::DestroyView]);
+    assert_eq!(handed(desk), [Action::DestroyView]);
     assert_eq!(
         desk.apply(|_| {}, |conversation| conversation.state()),
         State::Ended
@@ -959,12 +965,12 @@ fn the_end_of_a_command_with_the_shell_in_front_ends_the_program_at_once() {
     let mut pane = Pane::new(rig);
     open_a_view(&mut pane);
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
 
     lock(&seen).shell_in_foreground = Some(true);
     desk.command_ended(pane.rig.write());
 
-    assert_eq!(desk.take_views(), [Action::DestroyView]);
+    assert_eq!(handed(desk), [Action::DestroyView]);
     assert!(lock(&pane.rig.input).is_empty(), "{:?}", pane.rig.written());
 }
 
@@ -976,12 +982,12 @@ fn a_prompt_ends_no_program_whose_end_was_not_said() {
     let mut pane = Pane::new(rig);
     open_a_view(&mut pane);
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
 
     lock(&seen).shell_in_foreground = Some(true);
     desk.prompt_shown(pane.rig.write());
 
-    assert_eq!(desk.take_views(), []);
+    assert_eq!(handed(desk), []);
 }
 
 /// A tty that cannot be read gives no observation either: the mark is only said, and neither it
@@ -992,15 +998,15 @@ fn the_end_of_a_command_of_a_tty_that_cannot_be_read_waits_for_the_persons_inter
     let mut pane = Pane::new(rig);
     open_a_view(&mut pane);
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
 
     assert_eq!(lock(&seen).shell_in_foreground, None);
     desk.command_ended(pane.rig.write());
     desk.prompt_shown(pane.rig.write());
-    assert_eq!(desk.take_views(), []);
+    assert_eq!(handed(desk), []);
 
     desk.note_quit_asked(pane.rig.write());
-    assert_eq!(desk.take_views(), [Action::DestroyView]);
+    assert_eq!(handed(desk), [Action::DestroyView]);
     assert!(lock(&pane.rig.input).is_empty(), "{:?}", pane.rig.written());
 }
 
@@ -1014,7 +1020,7 @@ fn the_end_said_and_the_quit_asked_end_the_view_in_either_order_and_neither_alon
         let mut pane = Pane::new(rig);
         open_a_view(&mut pane);
         let desk = pane.rig.desk.as_ref().expect("a desk");
-        desk.take_views();
+        handed(desk);
 
         if end_first {
             desk.note_end_said(pane.rig.write());
@@ -1022,11 +1028,7 @@ fn the_end_said_and_the_quit_asked_end_the_view_in_either_order_and_neither_alon
             desk.note_quit_asked(pane.rig.write());
             pane.rig.clock.advance(QUIT_WINDOW);
         }
-        assert_eq!(
-            desk.take_views(),
-            [],
-            "one of the two, end first: {end_first}"
-        );
+        assert_eq!(handed(desk), [], "one of the two, end first: {end_first}");
         assert_eq!(
             desk.apply(|_| {}, |conversation| conversation.state()),
             State::Open
@@ -1037,7 +1039,7 @@ fn the_end_said_and_the_quit_asked_end_the_view_in_either_order_and_neither_alon
             desk.note_end_said(pane.rig.write());
         }
         assert_eq!(
-            desk.take_views(),
+            handed(desk),
             [Action::DestroyView],
             "end first: {end_first}"
         );
@@ -1058,20 +1060,20 @@ fn an_end_mark_after_the_moment_of_the_persons_interrupt_is_only_said() {
     let mut pane = Pane::new(rig);
     open_a_view(&mut pane);
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
 
     desk.note_quit_asked(pane.rig.write());
     pane.rig
         .clock
         .advance(QUIT_WINDOW + std::time::Duration::from_millis(1));
     desk.note_end_said(pane.rig.write());
-    assert_eq!(desk.take_views(), [], "a mark after the moment");
+    assert_eq!(handed(desk), [], "a mark after the moment");
     assert_eq!(
         desk.apply(|_| {}, |conversation| conversation.state()),
         State::Open
     );
     desk.note_quit_asked(pane.rig.write());
-    assert_eq!(desk.take_views(), [Action::DestroyView], "the second ⌃C");
+    assert_eq!(handed(desk), [Action::DestroyView], "the second ⌃C");
     assert!(lock(&pane.rig.input).is_empty(), "{:?}", pane.rig.written());
 }
 
@@ -1084,7 +1086,7 @@ fn a_local_end_of_a_program_in_front_is_no_half_of_an_end_for_the_persons_interr
     let mut pane = Pane::new(rig);
     open_a_view(&mut pane);
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     lock(&seen).shell_in_foreground = Some(false);
 
     // The mark, then the ⌃C; the ⌃C, then the mark.
@@ -1092,18 +1094,18 @@ fn a_local_end_of_a_program_in_front_is_no_half_of_an_end_for_the_persons_interr
     desk.note_quit_asked(pane.rig.write());
     desk.note_quit_asked(pane.rig.write());
     desk.command_ended(pane.rig.write());
-    assert_eq!(desk.take_views(), []);
+    assert_eq!(handed(desk), []);
     assert_eq!(
         desk.apply(|_| {}, |conversation| conversation.state()),
         State::Open
     );
     // The program prints a prompt too: it holds the tty.
     desk.prompt_shown(pane.rig.write());
-    assert_eq!(desk.take_views(), []);
+    assert_eq!(handed(desk), []);
     // The shell's: the tty is back.
     lock(&seen).shell_in_foreground = Some(true);
     desk.prompt_shown(pane.rig.write());
-    assert_eq!(desk.take_views(), [Action::DestroyView]);
+    assert_eq!(handed(desk), [Action::DestroyView]);
     assert!(lock(&pane.rig.input).is_empty(), "{:?}", pane.rig.written());
 }
 
@@ -1128,7 +1130,7 @@ fn an_end_said_while_a_view_opens_is_ended_by_the_persons_interrupt_after_the_vi
     pane.feed(&page_file());
     let desk = pane.rig.desk.as_ref().expect("a desk");
     assert!(
-        desk.take_views()
+        handed(desk)
             .iter()
             .any(|action| matches!(action, Action::StartView(_))),
         "the view starts"
@@ -1140,7 +1142,7 @@ fn an_end_said_while_a_view_opens_is_ended_by_the_persons_interrupt_after_the_vi
 
     // The view is up: the person's ⌃C is the other half.
     desk.note_quit_asked(pane.rig.write());
-    assert_eq!(desk.take_views(), [Action::DestroyView]);
+    assert_eq!(handed(desk), [Action::DestroyView]);
     assert!(lock(&pane.rig.input).is_empty(), "{:?}", pane.rig.written());
 }
 
@@ -1165,21 +1167,17 @@ fn what_is_said_of_the_end_with_no_view_opening_or_open_is_forgotten() {
     let _ = pane.rig.written();
     pane.feed(&page_file());
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     assert_eq!(
         desk.apply(|_| {}, |conversation| conversation.state()),
         State::Open
     );
     desk.note_quit_asked(pane.rig.write());
-    assert_eq!(
-        desk.take_views(),
-        [],
-        "a ⌃C alone, after marks nobody heard"
-    );
+    assert_eq!(handed(desk), [], "a ⌃C alone, after marks nobody heard");
 
     // A view that ended: the program that says hello next has none of it.
     desk.note_end_said(pane.rig.write());
-    assert_eq!(desk.take_views(), [Action::DestroyView], "the first view");
+    assert_eq!(handed(desk), [Action::DestroyView], "the first view");
     pane.feed(&hello());
     let _ = pane.rig.written();
     let desk = pane.rig.desk.as_ref().expect("a desk");
@@ -1206,10 +1204,10 @@ fn a_view_whose_end_was_said_is_closed_with_no_word_for_the_program() {
     let mut pane = Pane::new(rig);
     open_a_view(&mut pane);
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     desk.note_end_said(pane.rig.write());
     desk.close_view(pane.rig.write());
-    assert_eq!(desk.take_views(), [Action::DestroyView]);
+    assert_eq!(handed(desk), [Action::DestroyView]);
     assert_eq!(
         desk.apply(|_| {}, |conversation| conversation.state()),
         State::Ended
@@ -1221,10 +1219,10 @@ fn a_view_whose_end_was_said_is_closed_with_no_word_for_the_program() {
     let mut pane = Pane::new(rig);
     open_a_view(&mut pane);
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     desk.note_end_said(pane.rig.write());
     desk.view_message(r#"{"close":{}}"#, pane.rig.write(), pane.rig.write());
-    assert_eq!(desk.take_views(), [Action::DestroyView]);
+    assert_eq!(handed(desk), [Action::DestroyView]);
     assert_eq!(
         desk.apply(|_| {}, |conversation| conversation.state()),
         State::Ended
@@ -1236,7 +1234,7 @@ fn a_view_whose_end_was_said_is_closed_with_no_word_for_the_program() {
     let mut pane = Pane::new(rig);
     open_a_view(&mut pane);
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     desk.close_view(pane.rig.write());
     let told = pane.rig.written();
     assert_eq!(told.len(), 1, "{told:?}");
@@ -1261,7 +1259,7 @@ fn a_wait_that_begins_or_ends_is_news_for_the_shell_that_has_the_clock() {
     assert_eq!(pane.rig.written().len(), 1, "the `need`");
     let desk = pane.rig.desk.as_ref().expect("a desk");
     assert_eq!(wake_count(&wake), 1, "the wait began");
-    assert!(desk.take_views().is_empty(), "and nothing is kept for it");
+    assert!(handed(desk).is_empty(), "and nothing is kept for it");
     assert_eq!(
         desk.apply(|_| {}, |conversation| conversation.state()),
         State::Opening
@@ -1286,7 +1284,7 @@ fn a_wait_that_begins_or_ends_is_news_for_the_shell_that_has_the_clock() {
         2,
         "the wait ended: the shell forgets the deadline it set"
     );
-    assert!(desk.take_views().is_empty());
+    assert!(handed(desk).is_empty());
 }
 
 #[test]
@@ -1295,7 +1293,7 @@ fn a_restart_offers_a_new_token_to_the_program_that_had_a_view() {
     let mut pane = Pane::new(rig);
     let token = open_a_view(&mut pane);
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     // As after a restart: the pane is a program's again, no shell around it.
     *lock(&seen) = Observed::default();
 
@@ -1314,7 +1312,7 @@ fn a_restart_offers_a_new_token_to_the_program_that_had_a_view() {
         offer.payload
     );
     assert_ne!(token_of(offer), token, "a new token");
-    assert_eq!(desk.take_views(), [Action::DestroyView]);
+    assert_eq!(handed(desk), [Action::DestroyView]);
 }
 
 // ---- a stream with no desk ------------------------------------------------
@@ -1716,9 +1714,9 @@ fn the_systems_random_bytes_are_one_helper_for_the_token_and_the_views_origin() 
 /// context of a started view, as a page is told it.
 fn context_of(pane: &Pane) -> String {
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     desk.view_message(r#"{"context":{}}"#, |_| {}, |_| {});
-    let told = desk.take_views();
+    let told = handed(desk);
     let Some(Action::ToView(answer)) = told.first() else {
         panic!("an answer for the page, not {told:?}");
     };
@@ -1757,7 +1755,7 @@ fn what_the_person_set_reaches_the_page_in_its_context_and_again_when_it_changes
             conversation.set_locale(Some("tr-TR".to_owned()), Some("Europe/Istanbul".to_owned()));
         },
     );
-    let told = desk.take_views();
+    let told = handed(desk);
     let [Action::ToView(motion), Action::ToView(locale)] = told.as_slice() else {
         panic!("a context for each change, got {told:?}");
     };
@@ -1768,7 +1766,7 @@ fn what_the_person_set_reaches_the_page_in_its_context_and_again_when_it_changes
     );
     // The same value again is nothing to tell.
     desk.apply(|_| {}, |conversation| conversation.set_reduce_motion(true));
-    assert!(desk.take_views().is_empty());
+    assert!(handed(desk).is_empty());
 }
 
 #[test]
@@ -1778,7 +1776,7 @@ fn the_six_messages_pass_between_the_page_and_the_program_unread() {
     open_a_view(&mut pane);
     let rig = Arc::clone(&pane.rig);
     let desk = rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     let input = Arc::clone(&pane.rig.input);
     let write = |bytes: Vec<u8>| lock(&input).extend_from_slice(&bytes);
     // The page's own words go to the lane of the module's, apart from the keys.
@@ -1812,7 +1810,7 @@ fn the_six_messages_pass_between_the_page_and_the_program_unread() {
         r#"{"progress":{"id":8,"done":1,"total":2}}"#,
     ] {
         pane.feed(&wire("msg", 4, None, None, text));
-        assert_eq!(desk.take_views(), [Action::ToView(text.to_owned())]);
+        assert_eq!(handed(desk), [Action::ToView(text.to_owned())]);
     }
     // A program does not speak as the host: a `context` of its own never reaches the page.
     pane.feed(&wire(
@@ -1822,7 +1820,7 @@ fn the_six_messages_pass_between_the_page_and_the_program_unread() {
         None,
         r#"{"context":{"mode":"light"}}"#,
     ));
-    assert!(desk.take_views().is_empty());
+    assert!(handed(desk).is_empty());
 }
 
 #[test]
@@ -1831,13 +1829,23 @@ fn a_page_closes_itself_and_the_program_is_told_the_view_did() {
     let mut pane = Pane::new(rig);
     open_a_view(&mut pane);
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     let input = Arc::clone(&pane.rig.input);
     let said = Arc::new(Mutex::new(Vec::new()));
     let keys = |bytes: Vec<u8>| lock(&input).extend_from_slice(&bytes);
     let page = |bytes: Vec<u8>| lock(&said).extend_from_slice(&bytes);
     desk.view_message(r#"{"close":{}}"#, keys, page);
-    assert_eq!(desk.take_views(), [Action::DestroyView]);
+    // The end comes to the shell with why, for its log.
+    assert_eq!(
+        desk.take_views(),
+        [
+            Action::DestroyView,
+            Action::Ended(Ending {
+                why: Ended::Page,
+                ran: true
+            })
+        ]
+    );
     // The program is told by the protocol's own word, on the lane every key takes: the page's
     // lane is shut the moment the view is over.
     assert!(lock(&said).is_empty());
@@ -1861,7 +1869,7 @@ fn what_a_view_says_is_written_like_the_hosts_own_words_and_none_is_left_for_the
     let mut pane = Pane::new(rig);
     open_a_view(&mut pane);
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     let call = r#"{"call":{"id":8,"method":"list","params":{"all":true}}}"#;
     desk.apply(pane.rig.write(), |conversation| {
         conversation.view_message(call);
@@ -1872,7 +1880,7 @@ fn what_a_view_says_is_written_like_the_hosts_own_words_and_none_is_left_for_the
     let kinds: Vec<&str> = written.iter().map(|frame| frame.kind.as_str()).collect();
     assert_eq!(kinds, ["msg", "closed"], "{written:?}");
     assert_eq!(written[0].payload, call, "the view's word, as it was said");
-    let views = desk.take_views();
+    let views = handed(desk);
     assert!(
         views
             .iter()
@@ -1888,20 +1896,20 @@ fn a_link_the_page_asks_for_is_put_to_the_person_and_the_page_is_never_answered(
     let mut pane = Pane::new(rig);
     open_a_view(&mut pane);
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     let input = Arc::clone(&pane.rig.input);
     let write = |bytes: Vec<u8>| lock(&input).extend_from_slice(&bytes);
 
     // A link that is not http or https is dropped: nobody is asked.
     desk.view_message(r#"{"link":{"url":"file:///etc/passwd"}}"#, write, write);
-    assert!(desk.take_views().is_empty());
+    assert!(handed(desk).is_empty());
 
     desk.view_message(
         r#"{"link":{"url":"https://example.com/docs"}}"#,
         write,
         write,
     );
-    let asked = desk.take_views();
+    let asked = handed(desk);
     let [Action::OpenLink { link, url }] = asked.as_slice() else {
         panic!("one link to ask about, got {asked:?}");
     };
@@ -1910,7 +1918,7 @@ fn a_link_the_page_asks_for_is_put_to_the_person_and_the_page_is_never_answered(
         conversation.link_decision(*link, true)
     });
     // Whether the person agreed is not the page's to learn, and not the program's either.
-    assert!(desk.take_views().is_empty());
+    assert!(handed(desk).is_empty());
     assert!(lock(&input).is_empty(), "{:?}", decoded(&lock(&input)));
     // An answer that comes again settles nothing.
     desk.apply(write, |conversation| {
@@ -1921,7 +1929,7 @@ fn a_link_the_page_asks_for_is_put_to_the_person_and_the_page_is_never_answered(
     desk.apply(write, |conversation| {
         conversation.module_link("https://example.com/other")
     });
-    assert!(desk.take_views().is_empty());
+    assert!(handed(desk).is_empty());
 }
 
 /// The link of a native page's reply is put to the person as a web page's link is, by the same
@@ -1932,14 +1940,14 @@ fn a_link_the_page_asks_for_is_put_to_the_person_and_the_page_is_never_answered(
 fn a_link_a_native_view_asks_for_is_put_to_the_person_as_a_web_pages_is() {
     let (pane, _, wake) = open_a_script_view();
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     let write = pane.rig.write();
     let before = wake_count(&wake);
 
     // Not an address a page may open: nobody is asked, and the shell hears of nothing.
     for url in ["file:///etc/passwd", "javascript:alert(1)", "https://a b"] {
         desk.apply(&write, |conversation| conversation.module_link(url));
-        assert!(desk.take_views().is_empty(), "{url}");
+        assert!(handed(desk).is_empty(), "{url}");
     }
     assert_eq!(wake_count(&wake), before);
 
@@ -1947,7 +1955,7 @@ fn a_link_a_native_view_asks_for_is_put_to_the_person_as_a_web_pages_is() {
         conversation.module_link("https://example.com/docs")
     });
     assert_eq!(wake_count(&wake), before + 1, "the shell is told");
-    let asked = desk.take_views();
+    let asked = handed(desk);
     let [Action::OpenLink { link, url }] = asked.as_slice() else {
         panic!("one link to ask about, got {asked:?}");
     };
@@ -1955,7 +1963,7 @@ fn a_link_a_native_view_asks_for_is_put_to_the_person_as_a_web_pages_is() {
     desk.apply(&write, |conversation| {
         conversation.link_decision(*link, true)
     });
-    assert!(desk.take_views().is_empty());
+    assert!(handed(desk).is_empty());
     assert!(pane.rig.written().is_empty(), "the program hears nothing");
     // A web page's link message is not a native view's to send.
     desk.view_message(
@@ -1963,7 +1971,7 @@ fn a_link_a_native_view_asks_for_is_put_to_the_person_as_a_web_pages_is() {
         &write,
         &write,
     );
-    assert!(desk.take_views().is_empty());
+    assert!(handed(desk).is_empty());
 }
 
 #[test]
@@ -1976,7 +1984,7 @@ fn a_page_that_asks_for_an_address_waits_for_the_person_and_is_told_what_was_all
     assert_eq!(pane.rig.written()[0].kind, "need");
     pane.feed(&page_file());
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    let asked = desk.take_views();
+    let asked = handed(desk);
     let [Action::Consent(consent)] = asked.as_slice() else {
         panic!("one question for the person, got {asked:?}");
     };
@@ -1992,7 +2000,7 @@ fn a_page_that_asks_for_an_address_waits_for_the_person_and_is_told_what_was_all
     desk.apply(pane.rig.write(), |conversation| {
         conversation.consent(consent.id, consent.grant_all());
     });
-    let started = desk.take_views();
+    let started = handed(desk);
     let [Action::StartView(start)] = started.as_slice() else {
         panic!("the view starts with the answer, got {started:?}");
     };
@@ -2211,7 +2219,7 @@ fn a_script_opens_a_view_of_its_kind_and_messages_go_between_it_and_the_program(
     let (mut pane, _, _) = open_a_script_view();
     let rig = Arc::clone(&pane.rig);
     let desk = rig.desk.as_ref().expect("a desk");
-    let views = desk.take_views();
+    let views = handed(desk);
     let [Action::StartView(start)] = views.as_slice() else {
         panic!("one view to start, got {views:?}");
     };
@@ -2222,7 +2230,7 @@ fn a_script_opens_a_view_of_its_kind_and_messages_go_between_it_and_the_program(
     // The program says something to the view: it reaches the shell as it is.
     let text = r#"{"push":{"id":1,"value":{"readings":[]}}}"#;
     pane.feed(&wire("msg", 4, None, None, text));
-    assert_eq!(desk.take_views(), [Action::ToView(text.to_owned())]);
+    assert_eq!(handed(desk), [Action::ToView(text.to_owned())]);
 
     // The view says something to the program: it is written through the pane's input.
     let said = r#"{"subscribe":{"id":1,"topic":"stats"}}"#;
@@ -2275,7 +2283,7 @@ fn a_script_opens_a_view_of_its_kind_and_its_failure_reaches_the_program_with_it
     ));
     let rig = Arc::clone(&pane.rig);
     let desk = rig.desk.as_ref().expect("a desk");
-    let views = desk.take_views();
+    let views = handed(desk);
     let [Action::StartView(start)] = views.as_slice() else {
         panic!("one view to start, got {views:?}");
     };
@@ -2300,12 +2308,12 @@ fn what_the_program_says_for_the_module_is_counted_until_the_module_takes_it() {
     let (mut pane, _, _) = open_a_script_view();
     let rig = Arc::clone(&pane.rig);
     let desk = rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     assert_eq!(rig.flow.inbox(), 0);
     let text = r#"{"push":{"id":1,"value":{"readings":[]}}}"#;
     pane.feed(&wire("msg", 4, None, None, text));
     pane.feed(&wire("msg", 5, None, None, text));
-    assert_eq!(desk.take_views().len(), 2);
+    assert_eq!(handed(desk).len(), 2);
     let counted = rig.flow.inbox();
     assert!(counted >= 2 * text.len(), "{counted}");
     rig.flow.taken(text.len());
@@ -2322,11 +2330,11 @@ fn what_the_program_says_with_escapes_is_taken_by_the_count_the_sandbox_gives() 
     let (mut pane, _, _) = open_a_script_view();
     let rig = Arc::clone(&pane.rig);
     let desk = rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     let text = r#"{"push":{"id":1,"value":{"name":"caf\u00e9 \u2603 \ud83d\ude00"}}}"#;
     pane.feed(&wire("msg", 4, None, None, text));
     pane.feed(&wire("msg", 5, None, None, text));
-    let heard = desk.take_views();
+    let heard = handed(desk);
     assert_eq!(heard.len(), 2);
     assert!(rig.flow.inbox() > 0);
     for action in heard {
@@ -2345,7 +2353,7 @@ fn the_end_of_the_view_forgets_what_the_module_never_took() {
     let (mut pane, token, _) = open_a_script_view();
     let rig = Arc::clone(&pane.rig);
     let desk = rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     let text = r#"{"push":{"id":1,"value":{"readings":[]}}}"#;
     for id in 4..8 {
         pane.feed(&wire("msg", id, None, None, text));
@@ -2364,7 +2372,7 @@ fn a_module_told_full_is_news_for_the_shell_once_like_any_other() {
     let (pane, _, wake) = open_a_script_view();
     let rig = Arc::clone(&pane.rig);
     let desk = rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     let before = wake_count(&wake);
     assert!(!desk.take_room());
     desk.room_returned();
@@ -2424,7 +2432,7 @@ fn a_message_the_module_sends_after_its_view_ended_writes_nothing_to_the_pane() 
         let (pane, token, _) = open_a_script_view();
         let rig = Arc::clone(&pane.rig);
         let desk = rig.desk.as_ref().expect("a desk");
-        desk.take_views();
+        handed(desk);
         assert!(
             desk.module_message(said, pane.rig.write(), pane.rig.write()),
             "{name}: while it is open"
@@ -2433,7 +2441,7 @@ fn a_message_the_module_sends_after_its_view_ended_writes_nothing_to_the_pane() 
 
         end(&pane, &token, desk);
         assert!(
-            desk.take_views().contains(&Action::DestroyView),
+            handed(desk).contains(&Action::DestroyView),
             "{name}: the view is destroyed"
         );
         // Whatever the end wrote (a `closed`), the pane's input is emptied: what matters is
@@ -2483,21 +2491,21 @@ fn a_message_over_the_limit_ends_the_view_and_the_program_is_told_on_the_keys_la
     open_a_view(&mut pane);
     let rig = Arc::clone(&pane.rig);
     let desk = rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     let (keys, lane) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
     desk.view_message(
         &huge,
         |bytes| lock(&keys).extend_from_slice(&bytes),
         |bytes| lock(&lane).extend_from_slice(&bytes),
     );
-    assert!(desk.take_views().contains(&Action::DestroyView));
+    assert!(handed(desk).contains(&Action::DestroyView));
     told(&lock(&keys), &lock(&lane));
 
     // A script.
     let (pane, _, _) = open_a_script_view();
     let rig = Arc::clone(&pane.rig);
     let desk = rig.desk.as_ref().expect("a desk");
-    desk.take_views();
+    handed(desk);
     let (keys, lane) = (Mutex::new(Vec::new()), Mutex::new(Vec::new()));
     let wrote = desk.module_message(
         &huge,
@@ -2505,7 +2513,7 @@ fn a_message_over_the_limit_ends_the_view_and_the_program_is_told_on_the_keys_la
         |bytes| lock(&lane).extend_from_slice(&bytes),
     );
     assert!(!wrote, "nothing of the module's was written");
-    assert!(desk.take_views().contains(&Action::DestroyView));
+    assert!(handed(desk).contains(&Action::DestroyView));
     told(&lock(&keys), &lock(&lane));
 }
 
@@ -2540,7 +2548,7 @@ fn a_view_with_more_waiting_for_the_tty_than_the_bound_is_closed_as_a_failure() 
         };
         let rig = Arc::clone(&pane.rig);
         let desk = rig.desk.as_ref().expect("a desk");
-        desk.take_views();
+        handed(desk);
         let epoch = desk
             .flow
             .module_ticket()
@@ -2550,7 +2558,7 @@ fn a_view_with_more_waiting_for_the_tty_than_the_bound_is_closed_as_a_failure() 
         assert!(desk.backlog(0, pane.rig.write()), "web: {web}");
         assert!(desk.backlog(MAX_BACKLOG, pane.rig.write()), "web: {web}");
         assert!(pane.rig.written().is_empty(), "web: {web}");
-        assert!(desk.take_views().is_empty(), "web: {web}");
+        assert!(handed(desk).is_empty(), "web: {web}");
         assert_eq!(desk.flow.module_ticket(), Some(epoch));
 
         // A byte over it: the words are not held, the view is closed, the program told, and
@@ -2560,10 +2568,7 @@ fn a_view_with_more_waiting_for_the_tty_than_the_bound_is_closed_as_a_failure() 
             "web: {web}"
         );
         told(&pane.rig.written());
-        assert!(
-            desk.take_views().contains(&Action::DestroyView),
-            "web: {web}"
-        );
+        assert!(handed(desk).contains(&Action::DestroyView), "web: {web}");
         assert_eq!(
             desk.flow.module_ticket(),
             None,
@@ -2585,7 +2590,7 @@ fn a_view_with_more_waiting_for_the_tty_than_the_bound_is_closed_as_a_failure() 
             "web: {web}"
         );
         assert!(pane.rig.written().is_empty(), "web: {web}");
-        assert!(desk.take_views().is_empty(), "web: {web}");
+        assert!(handed(desk).is_empty(), "web: {web}");
     }
 }
 
@@ -2610,7 +2615,7 @@ fn a_pane_that_shows_no_scripts_refuses_one_and_runs_no_view() {
         closed[0].payload
     );
     let desk = pane.rig.desk.as_ref().expect("a desk");
-    assert!(desk.take_views().is_empty());
+    assert!(handed(desk).is_empty());
 }
 
 #[test]
