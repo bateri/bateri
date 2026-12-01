@@ -578,10 +578,14 @@ define_class!(
             still::first(web_view, self.mtm(), &self.ivars().shot);
         }
 
-        /// The web content process died: the view is closed now.
+        /// The web content process died: the view is closed now, and the program is told its view
+        /// failed (`closed` with `error`, `view`), as it is of any view that ended on its own. Told
+        /// that the person closed it, a program ends as if the person had asked it to.
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn process_terminated(&self, _web_view: &WKWebView) {
-            self.ivars().session.close_view();
+            self.ivars()
+                .session
+                .view_failed("the web view's process ended");
         }
     }
 

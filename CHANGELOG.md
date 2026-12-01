@@ -39,6 +39,7 @@ of every installed copy. A version without a section is not released.
 
 ### Fixed
 
+- **A program whose web page stopped says so instead of quitting.** When macOS ends the process behind a program's web page, the program is told its screen failed, not that you closed it.
 - **A program's page comes to rest when a panel closes while it scrolls**, instead of keeping the terminal drawing.
 - **bateri asks again before it returns to a server it was removed from.** If it was taken off from another computer, or through another port of the same account, the next `ssh` asks instead of setting the server up silently.
 - **Removing bateri from a server, or answering Plain ssh for it, leaves the other ports and users of its address alone.** If an earlier removal or answer turned them off, delete that host's `integration = false` line in settings.toml.
