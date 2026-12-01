@@ -12,6 +12,8 @@ of every installed copy. A version without a section is not released.
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-02
+
 ### Added
 
 - **A hotkey window.** One shortcut slides a bateri window in from the edge of the screen and hides it again; what runs in it keeps running. Set it up in Settings ▸ Hotkey Window.
