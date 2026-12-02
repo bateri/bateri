@@ -121,7 +121,7 @@ impl World {
             home: None,
             settings: Box::new(Settings::default),
             setup: Box::new(|_, _, _| ()),
-            panes: Box::new(|_| Some(PaneInfo::default())),
+            panes: Box::new(|_| PaneFound::In(super::super::service::PaneInfo::default())),
             runner: Box::new(Through(self.ssh.clone())),
             name: Some("MacBook".into()),
             history: Box::new(|| Some(5000)),

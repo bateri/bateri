@@ -47,7 +47,7 @@ use super::local::{self, LocalChannel};
 use super::remote::{RemoteCommand, RemoteStream};
 use super::served;
 use super::service::{
-    Answer, Backend, Carried, Consent, Letter, PaneInfo, PaneLink, Peer, Reached, Refusal, Setup,
+    Answer, Backend, Carried, Consent, Letter, PaneFound, PaneLink, Peer, Reached, Refusal, Setup,
     Streams,
 };
 use crate::ssh_route::{self, Ask, Asker, Denied, Masters, Plan, Route, SshRunner};
@@ -55,7 +55,7 @@ use crate::ssh_wrap::{self, Fact, KabloHost, Wants};
 use crate::upload::ssh_argv_for;
 
 /// How a process is found to be in a pane (see [`SshBackend::panes`]).
-pub type PaneLookup = Box<dyn Fn(&Peer) -> Option<PaneInfo> + Send + Sync>;
+pub type PaneLookup = Box<dyn Fn(&Peer) -> PaneFound + Send + Sync>;
 
 /// Told the pane whose first-connection row is not what it was ([`Setup`]).
 pub type SetupNews = Box<dyn Fn(&PaneUuid, &str, Setup) + Send + Sync>;
@@ -535,7 +535,7 @@ impl SshBackend {
 }
 
 impl Backend for SshBackend {
-    fn pane(&self, peer: &Peer) -> Option<PaneInfo> {
+    fn pane(&self, peer: &Peer) -> PaneFound {
         (self.panes)(peer)
     }
 

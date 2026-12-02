@@ -18,7 +18,7 @@ use crate::kablo::install::{
     upgrade_sessions,
 };
 use crate::kablo::ledger::Ledger;
-use crate::kablo::service::{Backend, PaneInfo, Peer, Refusal, Service};
+use crate::kablo::service::{Backend, PaneFound, PaneInfo, Peer, Refusal, Service};
 use crate::kablo::{Attach, Client, Event, Exit, NewSession, Size};
 use crate::settings::TempRoot;
 
@@ -1010,8 +1010,12 @@ impl RealMac {
 }
 
 impl Backend for RealMac {
-    fn pane(&self, _: &Peer) -> Option<PaneInfo> {
-        self.stand_in.panes.then(PaneInfo::default)
+    fn pane(&self, _: &Peer) -> PaneFound {
+        if self.stand_in.panes {
+            PaneFound::In(PaneInfo::default())
+        } else {
+            PaneFound::Nowhere
+        }
     }
 
     fn route(&self, _: &[String]) -> Option<KabloHost> {
@@ -3961,8 +3965,8 @@ struct RaspBackend {
 }
 
 impl Backend for RaspBackend {
-    fn pane(&self, _: &Peer) -> Option<PaneInfo> {
-        None
+    fn pane(&self, _: &Peer) -> PaneFound {
+        PaneFound::Nowhere
     }
     fn route(&self, _: &[String]) -> Option<KabloHost> {
         None
@@ -5513,8 +5517,8 @@ mod relayed {
     }
 
     impl Backend for Sshd {
-        fn pane(&self, _: &Peer) -> Option<PaneInfo> {
-            None
+        fn pane(&self, _: &Peer) -> PaneFound {
+            PaneFound::Nowhere
         }
 
         fn route(&self, _: &[String]) -> Option<KabloHost> {

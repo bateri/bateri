@@ -12,6 +12,10 @@ of every installed copy. A version without a section is not released.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Server panes show their terminals again after an update.** Since 0.34 a pane that showed a server's terminal could come back as the shell on your Mac, while the programs on the server kept running out of sight.
+
 ## [0.35.0] - 2026-12-02
 
 ### Added

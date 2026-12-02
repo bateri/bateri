@@ -101,6 +101,13 @@ struct Fake {
     pane: AtomicBool,
     /// What the pane lookup says of the pane when there is one.
     info: Mutex<PaneInfo>,
+    /// The application is still building its first windows: the pane lookup is not answered
+    /// until it is done, as the main queue answers nothing before ([`Fake::windows_built`]).
+    building: AtomicBool,
+    /// A pane of this Mac that waits for its terminal: until its program's pid is known, the
+    /// application cannot tell whether a process is in it, and says so ([`PaneFound::Coming`]),
+    /// as it does for every process then ([`locate`]).
+    found_by: Mutex<Option<bt_core::ChildPid>>,
     kablo: AtomicBool,
     /// The program the master step runs on the pane, if any.
     master: Mutex<Option<Vec<String>>>,
@@ -190,6 +197,8 @@ impl Fake {
             most_at_once: AtomicU32::new(0),
             pane: AtomicBool::new(true),
             info: Mutex::new(PaneInfo::default()),
+            building: AtomicBool::new(false),
+            found_by: Mutex::new(None),
             kablo: AtomicBool::new(true),
             master: Mutex::new(None),
             consent: Mutex::new(Consent::Granted),
@@ -224,6 +233,11 @@ impl Fake {
             lines: Mutex::new(Vec::new()),
             slow_open_millis: AtomicU64::new(0),
         })
+    }
+
+    /// The application has built its first windows: the pane lookup is answered from now on.
+    fn windows_built(&self) {
+        self.building.store(false, Ordering::SeqCst);
     }
 
     /// The server's counter works and gives `n` next.
@@ -377,11 +391,25 @@ impl Write for ToBridge {
 }
 
 impl Backend for Fake {
-    fn pane(&self, _: &Peer) -> Option<PaneInfo> {
+    fn pane(&self, _: &Peer) -> PaneFound {
         self.note("pane");
-        self.pane
-            .load(Ordering::SeqCst)
-            .then(|| self.info.lock().expect("lock").clone())
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.building.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let coming = self
+            .found_by
+            .lock()
+            .expect("lock")
+            .as_ref()
+            .is_some_and(|pid| pid.get().is_none());
+        if coming {
+            PaneFound::Coming
+        } else if self.pane.load(Ordering::SeqCst) {
+            PaneFound::In(self.info.lock().expect("lock").clone())
+        } else {
+            PaneFound::Nowhere
+        }
     }
 
     fn route(&self, _: &[String]) -> Option<KabloHost> {
@@ -943,6 +971,278 @@ fn a_numbered_terminal_is_found_again_by_its_number_after_a_restart() {
     until("the rest, once", || holder.shown.bytes() == b"abcdefghi");
     until("the pane found again", || second.shown(&pane).is_some());
     assert_eq!(second.shown(&pane).expect("shown").terminal, terminal);
+    second.stop();
+}
+
+/// Which pane a process is in: the pane on its terminal; else not known while a pane waits for
+/// its program or a kept terminal of this Mac has no pane yet; else none. "None" is said only when
+/// nothing could still be the process's.
+#[test]
+fn a_process_is_in_the_pane_on_its_terminal_and_in_none_only_when_nothing_is_on_its_way() {
+    let on = |device: u64| PaneTerminal {
+        device: Some(device),
+        settled: true,
+    };
+    let waiting = PaneTerminal {
+        device: None,
+        settled: false,
+    };
+    // Its program ended, or its terminal cannot be read: it is nobody's now, and nothing to wait for.
+    let gone = PaneTerminal {
+        device: None,
+        settled: true,
+    };
+    /// What is asked, of what panes, with a kept terminal no pane carries or not, and the answer.
+    type Case = (&'static str, Option<u64>, Vec<PaneTerminal>, bool, Located);
+    let cases: [Case; 9] = [
+        (
+            "the pane on its terminal",
+            Some(7),
+            vec![on(5), on(7)],
+            false,
+            Located::Pane(1),
+        ),
+        (
+            "found though another waits",
+            Some(7),
+            vec![waiting, on(7)],
+            false,
+            Located::Pane(1),
+        ),
+        (
+            "found though a terminal has no pane",
+            Some(5),
+            vec![on(5)],
+            true,
+            Located::Pane(0),
+        ),
+        (
+            "a pane waits for its program",
+            Some(7),
+            vec![on(5), waiting],
+            false,
+            Located::Coming,
+        ),
+        (
+            "a kept terminal has no pane yet",
+            Some(7),
+            vec![on(5)],
+            true,
+            Located::Coming,
+        ),
+        ("no pane yet at all", Some(7), vec![], true, Located::Coming),
+        (
+            "every pane said, none is it",
+            Some(7),
+            vec![on(5), gone],
+            false,
+            Located::Nowhere,
+        ),
+        (
+            "no pane and nothing kept",
+            Some(7),
+            vec![],
+            false,
+            Located::Nowhere,
+        ),
+        (
+            "on no terminal",
+            None,
+            vec![waiting],
+            true,
+            Located::Nowhere,
+        ),
+    ];
+    for (what, device, panes, uncarried, expected) in cases {
+        assert_eq!(locate(device, &panes, uncarried), expected, "{what}");
+    }
+}
+
+/// An update: the pipe that showed a server's terminal outlives the bateri that showed it, in the
+/// pane's terminal of this Mac, and asks the next bateri for it as soon as that one listens — before
+/// the pane has its terminal of this Mac back (this Mac's account is still being made), so that no
+/// pane can be told to be the pipe's yet. It is answered once the pane's terminal has come, and is
+/// shown its terminal again from where it left off; it is not refused, which ended it and left the
+/// pane with the shell behind it while the server's program ran on unseen.
+#[test]
+fn a_pipe_that_asks_again_before_its_panes_terminal_has_come_is_shown_its_terminal_once_it_has() {
+    let ledger = Arc::new(Ledger::memory());
+    let world = Fake::new(Bridge::new(Age::Current));
+    // The server and this Mac are two machines: the pane's terminal of this Mac is the one the
+    // pipe runs in, and the server's is the one it shows.
+    world.apart_mac();
+    world.counts_from(7);
+    let pane = pane_named(&world);
+    let first = Rig::kept("pipe-before-pane", world.clone(), ledger.clone(), END_GRACE);
+    let holder = Holder::new(&first.socket(), "b-1");
+    first.has_terminals(&["p7"]);
+    let terminal = SessionId::new("p7").expect("a name");
+    world.bridge().write(&terminal, b"abc");
+    until("shown", || holder.shown.bytes() == b"abc");
+    // The pane's own terminal of this Mac, the one the pipe runs in: the next bateri finds it
+    // again, and knows its program's pid once this Mac's list says it is still there.
+    let mac = Pane::of(open_local(&first, &pane).expect("a terminal of this Mac"));
+    let own = ledger
+        .local_terminal_of(&pane)
+        .expect("the pane's terminal of this Mac");
+    drop(mac);
+
+    first.service.stop();
+    world.bridge().write(&terminal, b"def");
+    // The next bateri: its windows are being built, and this Mac's account takes a moment to be
+    // made, as when the terminals of this Mac are renewed for a new kablo.
+    world.building.store(true, Ordering::SeqCst);
+    world.install_millis.store(400, Ordering::SeqCst);
+    let (stream, ask) = LocalAsk::new(&pane, a_shell(), MAC, a_launch(), true).expect("a request");
+    *world.found_by.lock().expect("lock") = Some(stream.pid.clone());
+    let second = Service::start_with(&first.dir, world.clone(), ledger.clone(), END_GRACE)
+        .expect("a second service");
+    // Another pane of the windows asks for a new terminal, which takes longer to come (the
+    // counter is slow): the pipe is answered when its own pane's terminal comes, not the last.
+    *world.number_takes.lock().expect("lock") = Duration::from_secs(3);
+    let (later, other) =
+        LocalAsk::new(&a_pane(), a_shell(), MAC, a_launch(), false).expect("a request");
+    // Every pane of the windows asked for its terminal, and the windows are built.
+    second.submit_local(ask);
+    second.submit_local(other);
+    world.windows_built();
+    world.bridge().write(&terminal, b"ghi");
+    until("the rest, once the pane's terminal has come", || {
+        holder.shown.bytes() == b"abcdefghi"
+    });
+    assert!(stream.pid.get().is_some(), "the pane's terminal came");
+    assert!(
+        later.pid.get().is_none(),
+        "the other pane's terminal is still on its way"
+    );
+    assert_eq!(
+        ledger.local_terminal_of(&pane),
+        Some(own),
+        "the pane's terminal of this Mac was found again, not made"
+    );
+    until("the pane found again", || second.shown(&pane).is_some());
+    assert_eq!(second.shown(&pane).expect("shown").terminal, terminal);
+    assert!(
+        holder
+            .handle
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished()),
+        "the pipe goes on"
+    );
+    // The log says that the pipe waited, once, and which pane it was found in.
+    let lines = world.lines.lock().expect("lock").clone();
+    let waited = "the pipe of the terminal p7 of u@rasp:22 is in no pane yet";
+    let found = format!(
+        "the pipe of the terminal p7 of u@rasp:22 is in the pane {}",
+        pane.as_str()
+    );
+    assert_eq!(
+        lines.iter().filter(|line| line.contains(waited)).count(),
+        1,
+        "{lines:?}"
+    );
+    assert!(lines.iter().any(|line| line.contains(&found)), "{lines:?}");
+    second.stop();
+}
+
+/// A pipe that is in no pane at all waits only while a pane of this Mac waits for its terminal:
+/// once the panes have theirs it is refused, says so in the terminal it runs in, and the log says
+/// which terminal now runs on unseen.
+#[test]
+fn a_pipe_in_no_pane_is_refused_once_the_panes_of_this_mac_have_their_terminals() {
+    let ledger = Arc::new(Ledger::memory());
+    let world = Fake::new(Bridge::new(Age::Current));
+    world.apart_mac();
+    world.counts_from(7);
+    let pane = pane_named(&world);
+    let first = Rig::kept("pipe-in-no-pane", world.clone(), ledger.clone(), END_GRACE);
+    let mut holder = Holder::new(&first.socket(), "b-1");
+    first.has_terminals(&["p7"]);
+    let terminal = SessionId::new("p7").expect("a name");
+    world.bridge().write(&terminal, b"abc");
+    until("shown", || holder.shown.bytes() == b"abc");
+
+    first.service.stop();
+    world.building.store(true, Ordering::SeqCst);
+    world.install_millis.store(400, Ordering::SeqCst);
+    // The pipe's process is in none of the panes, whatever comes.
+    world.pane.store(false, Ordering::SeqCst);
+    let (stream, ask) = LocalAsk::new(&pane, a_shell(), MAC, a_launch(), false).expect("a request");
+    *world.found_by.lock().expect("lock") = Some(stream.pid.clone());
+    let second = Service::start_with(&first.dir, world.clone(), ledger.clone(), END_GRACE)
+        .expect("a second service");
+    second.submit_local(ask);
+    world.windows_built();
+    assert_eq!(holder.outcome(), Outcome::Exit(crate::hold::EXIT_REFUSED));
+    assert!(
+        stream.pid.get().is_some(),
+        "refused only once the pane of this Mac had its terminal"
+    );
+    // What it ends with is said in the terminal it runs in.
+    let shown = String::from_utf8_lossy(&holder.shown.bytes()).into_owned();
+    assert!(shown.starts_with("abc"), "{shown:?}");
+    assert!(shown.contains(NO_PANE), "{shown:?}");
+    let lines = world.lines.lock().expect("lock").clone();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("p7 of u@rasp:22 is in no pane")),
+        "{lines:?}"
+    );
+    second.stop();
+}
+
+/// A pane that did not come back (a layout that was lost): its terminal of this Mac comes back in a
+/// tab of its own, under a new pane, and the pipe in it asks for the server's terminal before that
+/// tab is there. It waits for the tab, and is shown its terminal in it: the ledger handed the
+/// server's terminal to the new pane with the terminal of this Mac ([`Ledger::rehome`]), as the
+/// application does before it opens the tab.
+#[test]
+fn a_pipe_whose_pane_comes_back_as_a_new_tab_is_shown_its_terminal_in_it() {
+    let ledger = Arc::new(Ledger::memory());
+    let world = Fake::new(Bridge::new(Age::Current));
+    world.apart_mac();
+    world.counts_from(7);
+    let old = pane_named(&world);
+    let first = Rig::kept("pipe-new-tab", world.clone(), ledger.clone(), END_GRACE);
+    let holder = Holder::new(&first.socket(), "b-1");
+    first.has_terminals(&["p7"]);
+    let terminal = SessionId::new("p7").expect("a name");
+    world.bridge().write(&terminal, b"abc");
+    until("shown", || holder.shown.bytes() == b"abc");
+    let mac = Pane::of(open_local(&first, &old).expect("a terminal of this Mac"));
+    let own = ledger
+        .local_terminal_of(&old)
+        .expect("the pane's terminal of this Mac");
+    drop(mac);
+    first.service.stop();
+    world.bridge().write(&terminal, b"def");
+
+    // The next bateri: no pane of its windows carries the terminal (the layout is lost), so the
+    // pipe's pane is not known while it is not shown — it is the application that says so, until
+    // the tab is there and its terminal has come.
+    world.building.store(true, Ordering::SeqCst);
+    let tab = a_pane();
+    world.info.lock().expect("lock").tab = Some(tab.clone());
+    let pending = bt_core::ChildPid::unknown();
+    *world.found_by.lock().expect("lock") = Some(pending.clone());
+    let second = Service::start_with(&first.dir, world.clone(), ledger.clone(), END_GRACE)
+        .expect("a second service");
+    world.windows_built();
+    until("the pipe asked", || world.count("pane") >= 2);
+    // The tab: what the old pane carried is the new pane's, then the pane asks for the terminal.
+    assert_eq!(ledger.rehome(&old, &tab), 2);
+    let (stream, ask) = LocalAsk::new(&tab, a_shell(), MAC, a_launch(), true).expect("a request");
+    *world.found_by.lock().expect("lock") = Some(stream.pid.clone());
+    second.submit_local(ask);
+    world.bridge().write(&terminal, b"ghi");
+    until("the rest, in the tab", || {
+        holder.shown.bytes() == b"abcdefghi"
+    });
+    assert_eq!(ledger.local_terminal_of(&tab), Some(own));
+    until("the tab shows it", || second.shown(&tab).is_some());
+    assert_eq!(second.shown(&tab).expect("shown").terminal, terminal);
+    drop(pending);
     second.stop();
 }
 

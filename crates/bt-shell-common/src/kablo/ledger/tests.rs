@@ -820,3 +820,27 @@ fn the_terminals_of_this_mac_no_pane_shows_are_the_live_ones_without_a_shown_pan
         vec![id("p1"), id("p2"), id("p3")]
     );
 }
+
+/// A pane that did not come back hands what it carried to the tab its terminal of this Mac comes
+/// back in: that terminal and the server's one its pipe shows, written to the file, and nothing of
+/// another pane's.
+#[test]
+fn what_a_pane_that_did_not_come_back_carried_goes_to_the_tab_its_terminal_comes_back_in() {
+    let dir = crate::settings::TempRoot::new("ledger-rehome");
+    let path = dir.0.join("kablo");
+    let ledger = Ledger::open(path.clone());
+    let tab = PaneUuid::parse("2B3C4D5E-6F70-8192-A3B4-C5D6E7F80912").expect("a pane");
+    ledger.remember(&server("u@rasp:2222", &["ssh", "rasp"]), &installed());
+    ledger.shown(local::ACCOUNT, &id("t1"), Some(&pane()));
+    ledger.shown("u@rasp:2222", &id("p7"), Some(&pane()));
+    ledger.shown("u@rasp:2222", &id("p8"), Some(&other_pane()));
+    assert_eq!(ledger.rehome(&pane(), &tab), 2);
+    let next = Ledger::open(path);
+    assert_eq!(next.local_terminal_of(&tab), Some(id("t1")));
+    assert_eq!(next.local_terminal_of(&pane()), None);
+    assert_eq!(next.pane_of("u@rasp:2222", &id("p7")), Some(tab.clone()));
+    assert_eq!(next.pane_of("u@rasp:2222", &id("p8")), Some(other_pane()));
+    assert!(next.keeps("u@rasp:2222", &id("p7")), "still meant to live");
+    // Nothing names the pane any more: a second move moves nothing.
+    assert_eq!(next.rehome(&pane(), &tab), 0);
+}

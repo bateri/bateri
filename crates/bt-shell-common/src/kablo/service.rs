@@ -178,6 +178,60 @@ impl PaneInfo {
     }
 }
 
+/// Which pane a process is in, as far as the application can tell now ([`Backend::pane`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaneFound {
+    /// In this pane.
+    In(PaneInfo),
+    /// Not known yet: a pane whose terminal has not come, or a terminal of this Mac that no pane
+    /// carries yet, may be the process's. Asked again when a terminal of this Mac comes or goes
+    /// ([`Core::defer`]).
+    Coming,
+    /// In none of the panes, and nothing is on its way that could be the process's.
+    Nowhere,
+}
+
+/// What the application knows of one of its open panes, for [`find_pane`]: the device of the
+/// terminal its program is on, when it can be read, and whether the pane's wait for that program
+/// is over ([`bt_core::Session::child_settled`]: its pid is known, or no program will have one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaneTerminal {
+    pub device: Option<u64>,
+    pub settled: bool,
+}
+
+/// Where a process is among the application's open panes ([`locate`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Located {
+    /// In the pane at this place of the list.
+    Pane(usize),
+    /// [`PaneFound::Coming`].
+    Coming,
+    /// [`PaneFound::Nowhere`].
+    Nowhere,
+}
+
+/// Where a process on the terminal `device` is among `panes`: the first pane on that terminal;
+/// else not yet known while a pane still waits for its program, or while a terminal of this Mac
+/// that is kept is carried by no pane (`uncarried`: it comes back as a tab, or at the next
+/// launch); else nowhere. A pane is known by the kernel's record of its terminal
+/// ([`crate::jobs::controlling_terminal`]), which can be read only once its program is known:
+/// "nowhere" is said only when every pane that could be the process's has said its terminal. A
+/// process on no terminal is in no pane.
+pub fn locate(device: Option<u64>, panes: &[PaneTerminal], uncarried: bool) -> Located {
+    let Some(device) = device else {
+        return Located::Nowhere;
+    };
+    if let Some(at) = panes.iter().position(|pane| pane.device == Some(device)) {
+        return Located::Pane(at);
+    }
+    if uncarried || panes.iter().any(|pane| !pane.settled) {
+        Located::Coming
+    } else {
+        Located::Nowhere
+    }
+}
+
 /// The terminal a pane shows, as far as the application's questions go.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shown {
@@ -472,9 +526,10 @@ pub struct Carried {
 /// [`Backend::pane`] and [`Backend::route`] may take its time: the service
 /// calls them on a thread of their own.
 pub trait Backend: Send + Sync + 'static {
-    /// The pane the process runs in, or `None` when it is in no pane's own
-    /// terminal.
-    fn pane(&self, peer: &Peer) -> Option<PaneInfo>;
+    /// The pane the process runs in, not known yet, or none ([`PaneFound`]). It may wait for the
+    /// application's answer for as long as that takes: it is asked on a thread of its own, and an
+    /// answer it could not get is [`PaneFound::Coming`], never [`PaneFound::Nowhere`].
+    fn pane(&self, peer: &Peer) -> PaneFound;
 
     /// Whether the `ssh` arguments are a kablo call, and to whom. `None`: the
     /// plain `ssh`.
@@ -931,6 +986,80 @@ struct Awaiting {
 /// that has just failed (and is given the same reason, and an ordinary shell, as the first).
 const LOCAL_REFUSAL: Duration = Duration::from_secs(60);
 
+/// What a pipe that showed a server's terminal is told when it is in no pane: it ends with this
+/// line, in the terminal it runs in.
+const NO_PANE: &str =
+    "bateri: no pane shows this terminal any more; it keeps running on the server";
+
+/// A pipe as the log names it: the terminal it shows again, or the new one it asks for.
+fn pipe_words(open: &Open) -> String {
+    match &open.target {
+        Target::Resume { account, .. } => {
+            format!(
+                "the pipe of the terminal {} of {account}",
+                open.terminal.as_str()
+            )
+        }
+        Target::New { .. } => "a pipe that asks for a new terminal".to_owned(),
+    }
+}
+
+/// A holder whose pane was not known yet when it asked ([`PaneFound::Coming`]): asked again when
+/// a terminal of this Mac has come or gone since ([`Core::defer`]).
+struct Deferred {
+    /// What it asked for.
+    open: Open,
+    /// When it was first told to wait, for the log.
+    since: Instant,
+    /// [`AwaitingTerminals::changes`] when the question that was answered last was put.
+    asked: u64,
+    /// The question is on its way: not put again until it is answered.
+    asking: bool,
+}
+
+/// The terminals of this Mac that were asked for and have not been made ([`Awaiting`]), with how
+/// many times one was added or went: the event a holder whose pane was not known waits for
+/// ([`Core::defer`]). A terminal goes from here when it has come (its program's pid is known from
+/// then on, which is what tells a pane's terminal), and when its pane stops waiting for it (an
+/// ordinary shell, a refusal, a close); each is a change. Read through [`std::ops::Deref`]; added
+/// to and taken from only here, so that no change is missed.
+#[derive(Default)]
+struct AwaitingTerminals {
+    map: BTreeMap<HoldId, Awaiting>,
+    changes: u64,
+}
+
+impl AwaitingTerminals {
+    fn insert(&mut self, hold: HoldId, awaiting: Awaiting) -> Option<Awaiting> {
+        self.changes += 1;
+        self.map.insert(hold, awaiting)
+    }
+
+    fn remove(&mut self, hold: &HoldId) -> Option<Awaiting> {
+        let removed = self.map.remove(hold);
+        if removed.is_some() {
+            self.changes += 1;
+        }
+        removed
+    }
+
+    fn get_mut(&mut self, hold: &HoldId) -> Option<&mut Awaiting> {
+        self.map.get_mut(hold)
+    }
+
+    fn values_mut(&mut self) -> std::collections::btree_map::ValuesMut<'_, HoldId, Awaiting> {
+        self.map.values_mut()
+    }
+}
+
+impl std::ops::Deref for AwaitingTerminals {
+    type Target = BTreeMap<HoldId, Awaiting>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
 /// What the loop is told, from the threads that carry bytes and do the slow
 /// work.
 enum Msg {
@@ -967,8 +1096,10 @@ enum Msg {
     Admitted {
         hold: HoldId,
         open: Open,
-        pane: Option<PaneInfo>,
+        pane: PaneFound,
         server: Option<KabloHost>,
+        /// [`AwaitingTerminals::changes`] when the question was put.
+        asked: u64,
     },
     Prepared {
         hold: HoldId,
@@ -1715,7 +1846,8 @@ impl Service {
             local_waiting: Vec::new(),
             local_when: Vec::new(),
             local_refused: None,
-            awaiting: BTreeMap::new(),
+            awaiting: AwaitingTerminals::default(),
+            deferred: BTreeMap::new(),
             end_on_arrival: BTreeSet::new(),
             ordinaries: BTreeMap::new(),
             left_running: Arc::clone(&left_running),
@@ -2424,7 +2556,10 @@ struct Core {
     /// When the account of this Mac was last refused, and why.
     local_refused: Option<(Instant, Refusal)>,
     /// The terminals of this Mac that were asked for and have not been made.
-    awaiting: BTreeMap<HoldId, Awaiting>,
+    awaiting: AwaitingTerminals,
+    /// The holders whose pane was not known yet: asked again when a terminal of this Mac has come
+    /// or gone ([`Core::defer`], [`Core::ask_deferred`]).
+    deferred: BTreeMap<HoldId, Deferred>,
     /// The terminals asked for a pane that was closed while they were on their way: ended when
     /// they come ([`Core::created`]).
     end_on_arrival: BTreeSet<(String, SessionId)>,
@@ -2875,9 +3010,10 @@ impl Core {
                 open,
                 pane,
                 server,
+                asked,
             } => {
                 self.refresh = true;
-                self.admitted(hold, &open, pane, server);
+                self.admitted(hold, &open, pane, server, asked);
             }
             Msg::Prepared { hold, outcome } => {
                 self.refresh = true;
@@ -3336,6 +3472,9 @@ impl Core {
         for account in std::mem::take(&mut self.reached) {
             self.reach(&account);
         }
+        // Last: a terminal of this Mac found again is given its program's pid by the list the
+        // passes above read ([`Core::found`]), and nothing else may wake the loop after it.
+        self.ask_deferred();
     }
 
     /// [`Backend::reachable`] for `account`, on a thread of its own: it may wait on the server.
@@ -4487,6 +4626,7 @@ impl Core {
             return;
         };
         let shared = Arc::clone(&self.shared);
+        let asked = self.awaiting.changes;
         let spawned = thread::Builder::new()
             .name("ssh-hold admits".into())
             .spawn({
@@ -4495,7 +4635,7 @@ impl Core {
                     // In a pane's own terminal, or not at all.
                     let pane = shared.backend.pane(&peer);
                     let server = match (&pane, &open.target) {
-                        (Some(_), Target::New { args }) => args
+                        (PaneFound::In(_), Target::New { args }) => args
                             .iter()
                             .map(|arg| String::from_utf8(arg.clone()).ok())
                             .collect::<Option<Vec<String>>>()
@@ -4508,6 +4648,7 @@ impl Core {
                         open,
                         pane,
                         server,
+                        asked,
                     });
                 }
             });
@@ -4516,17 +4657,100 @@ impl Core {
         }
     }
 
+    /// The holder's pane is not known yet ([`PaneFound::Coming`]): it is kept, to be asked again
+    /// once a terminal of this Mac has come or gone since the question was put
+    /// ([`Core::ask_deferred`]), for as long as its connection lasts. Nothing else ends the wait:
+    /// every terminal a pane waits for comes or is given up, which is a change.
+    ///
+    /// A process is told to be in a pane by the pane's terminal, which is read once the terminal's
+    /// program is known. After an update the pipes that ran in the terminals of this Mac ask the
+    /// next bateri for the server terminals they showed as soon as it listens — before their panes
+    /// have those terminals back (this Mac's account is made first, and renews its terminals for a
+    /// new kablo), and before the terminals no pane came back for are shown as tabs. Told "no
+    /// pane", each pipe ended, its pane showed the shell behind it, and the server's program ran on
+    /// with nobody to see it.
+    fn defer(&mut self, hold: HoldId, open: &Open, asked: u64) {
+        if !self.conns.contains_key(&hold) {
+            self.deferred.remove(&hold);
+            return;
+        }
+        let now = Instant::now();
+        let since = match self.deferred.get(&hold) {
+            Some(deferred) => deferred.since,
+            None => {
+                self.shared.backend.log_line(&format!(
+                    "{} is in no pane yet: it waits for the terminals of this Mac",
+                    pipe_words(open)
+                ));
+                now
+            }
+        };
+        self.deferred.insert(
+            hold,
+            Deferred {
+                open: open.clone(),
+                since,
+                asked,
+                asking: false,
+            },
+        );
+    }
+
+    /// The deferred holders asked before a terminal of this Mac last came or went are asked again
+    /// which pane they are in.
+    fn ask_deferred(&mut self) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        self.deferred
+            .retain(|hold, _| self.conns.contains_key(hold));
+        let changes = self.awaiting.changes;
+        let due: Vec<(HoldId, Open)> = self
+            .deferred
+            .iter_mut()
+            .filter(|(_, deferred)| !deferred.asking && deferred.asked < changes)
+            .map(|(hold, deferred)| {
+                deferred.asking = true;
+                (*hold, deferred.open.clone())
+            })
+            .collect();
+        for (hold, open) in due {
+            self.wants(hold, open);
+        }
+    }
+
     fn admitted(
         &mut self,
         hold: HoldId,
         open: &Open,
-        pane: Option<PaneInfo>,
+        pane: PaneFound,
         server: Option<KabloHost>,
+        asked: u64,
     ) {
-        let Some(pane) = pane else {
-            self.hub.refuse(hold, true, "");
-            return;
+        let pane = match pane {
+            PaneFound::In(pane) => pane,
+            PaneFound::Coming => return self.defer(hold, open, asked),
+            PaneFound::Nowhere => {
+                self.deferred.remove(&hold);
+                if let Target::Resume { .. } = &open.target {
+                    self.shared.backend.log_line(&format!(
+                        "{} is in no pane: it ends, and the terminal runs on unseen",
+                        pipe_words(open)
+                    ));
+                    // Said in the terminal the pipe runs in, which no pane shows.
+                    return self.hub.refuse(hold, false, NO_PANE);
+                }
+                return self.hub.refuse(hold, true, "");
+            }
         };
+        if let Some(deferred) = self.deferred.remove(&hold) {
+            self.shared.backend.log_line(&format!(
+                "{} is in the pane {} after {}",
+                pipe_words(open),
+                pane.tab.as_ref().map_or("-", PaneUuid::as_str),
+                waiting::seconds(Instant::now().saturating_duration_since(deferred.since))
+            ));
+        }
         if let Some(tab) = &pane.tab {
             self.panes.insert(hold, tab.clone());
         }

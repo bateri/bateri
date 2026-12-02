@@ -609,6 +609,27 @@ impl Ledger {
         })
     }
 
+    /// What the pane `from` carried is carried by the pane `to` now: a terminal of this Mac whose
+    /// pane did not come back comes back in a tab of its own, under a new pane. Every row that
+    /// names `from` names `to` — the terminal of this Mac and the server's terminal the pipe in it
+    /// shows go together: left with a pane that is not there, the server's would be refused to
+    /// that pipe, as shown by another pane. The caller says `from` is not open: an open pane that
+    /// shows the server's terminal (with a pipe of its own) keeps it. How many rows moved.
+    pub fn rehome(&self, from: &PaneUuid, to: &PaneUuid) -> usize {
+        self.change(|rows| {
+            let mut moved = 0;
+            for row in rows
+                .terminals
+                .iter_mut()
+                .filter(|row| row.pane.as_ref() == Some(from))
+            {
+                row.pane = Some(to.clone());
+                moved += 1;
+            }
+            (moved > 0, moved)
+        })
+    }
+
     /// The terminal was asked to end: the row stays until it is seen to have.
     pub fn end(&self, account: &str, terminal: &SessionId) {
         self.change(|rows| {

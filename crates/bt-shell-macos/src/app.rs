@@ -3159,26 +3159,42 @@ impl AppDelegate {
     /// The pane a process is in — the one whose pseudo-terminal is the process's
     /// controlling terminal, the kernel's record and nothing the process says —
     /// for the `ssh-hold` service: the pane's identity and the local block of the
-    /// command that is running in it (the `ssh`). `None` for a process in no pane.
-    pub(crate) fn pane_of_process(
-        &self,
-        pid: u32,
-    ) -> Option<bt_shell_common::kablo::service::PaneInfo> {
-        let device = jobs::controlling_terminal(pid)?;
+    /// command that is running in it (the `ssh`). The decision is
+    /// [`bt_shell_common::kablo::service::locate`]'s; this gathers what it reads: a pane whose
+    /// program is not known yet, or a kept terminal of this Mac no pane carries, may still be the
+    /// process's, and the answer is then "not known yet", never "no pane".
+    pub(crate) fn pane_of_process(&self, pid: u32) -> bt_shell_common::kablo::service::PaneFound {
+        use bt_shell_common::kablo::service::{Located, PaneFound, PaneInfo, PaneTerminal, locate};
+        let device = jobs::controlling_terminal(pid);
+        // A closed pane is no pane, even if it matches: the pane's window leaves the list one
+        // turn later, and a stale request must not find it.
+        let panes: Vec<_> = self
+            .all_panes()
+            .into_iter()
+            .filter(|pane| !pane.is_closed())
+            .collect();
         // The pane's own PTY master where it has one, the kernel's record of its program's
         // terminal where its shell runs in a terminal kablo keeps: either way a number the
         // kernel gave, equal to `device` exactly when the process is in that pane.
-        let pane = find_open(self.all_panes(), |pane| {
-            let in_it = pane
-                .session()
-                .and_then(|session| jobs::session_device(session))
-                == Some(device);
-            (in_it, pane.is_closed())
-        })?;
+        let terminals: Vec<PaneTerminal> = panes
+            .iter()
+            .map(|pane| pane.terminal_for_lookup())
+            .collect();
+        let carried: Vec<PaneUuid> = panes
+            .iter()
+            .filter(|pane| pane.keeps_local_terminal())
+            .map(|pane| pane.uuid().clone())
+            .collect();
+        let uncarried = crate::hold_service::uncarried_local(&carried);
+        let pane = match locate(device, &terminals, uncarried) {
+            Located::Pane(at) => &panes[at],
+            Located::Coming => return PaneFound::Coming,
+            Located::Nowhere => return PaneFound::Nowhere,
+        };
         // The program a click opened the pane for, and the folder it starts in: the terminal the
         // pipe asks for runs that and not a shell.
         let program = pane.program_start();
-        Some(bt_shell_common::kablo::service::PaneInfo {
+        PaneFound::In(PaneInfo {
             tab: Some(pane.uuid().clone()),
             rows: pane.has_dock(),
             // A pane's own first program is the `ssh` that stood in for the command the shell
@@ -4691,7 +4707,6 @@ impl AppDelegate {
     fn restore_or_open(&self) -> Result<(), String> {
         let opened = self.restore_or_open_windows();
         let skipping = self.ivars().skip_restore.get();
-        crate::hold_service::launch_over();
         // The first windows are built and every pane of them has asked for its terminal. What
         // the bateri before left on this Mac and none of them shows is a program the user did not
         // close: once this Mac's account is there it is shown again, in tabs of its own
@@ -4743,10 +4758,25 @@ impl AppDelegate {
         if terminals.is_empty() {
             return;
         }
+        // A pane that is open keeps what it shows: one that came back as an ordinary shell runs a
+        // pipe of its own to the server's terminal its old terminal of this Mac showed.
+        let open: Vec<PaneUuid> = self
+            .all_panes()
+            .iter()
+            .filter(|pane| !pane.is_closed())
+            .map(|pane| pane.uuid().clone())
+            .collect();
         let panes = terminals
             .iter()
             .map(|terminal| {
                 let uuid = crate::pane::new_pane_uuid();
+                // What the pane that did not come back carried goes with its terminal of this
+                // Mac: the server's terminal the pipe in it shows is the new pane's to show.
+                if let Some(before) = crate::hold_service::local_pane_of(terminal)
+                    && !open.contains(&before)
+                {
+                    crate::hold_service::rehome(&before, &uuid);
+                }
                 crate::hold_service::register_local(&uuid, terminal);
                 SavedPane {
                     uuid,

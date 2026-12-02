@@ -3727,6 +3727,27 @@ impl TerminalPane {
         self.host().kept_terminal(self.uuid()).is_some()
     }
 
+    /// What tells whether a process is in this pane
+    /// ([`bt_shell_common::kablo::service::locate`]): whether the pane's wait for its program is
+    /// over, then the device of the terminal it is on. **In that order**: the program's pid is set
+    /// before the wait is said to be over ([`bt_core::ChildPid::set`]), so a wait read as over has
+    /// a pid to read; read the other way round, a pid set between the two reads shows a pane on no
+    /// terminal whose wait is over — nobody's, and a pipe in it would be told it is in no pane.
+    /// A pane whose session has not started has said nothing yet.
+    pub(crate) fn terminal_for_lookup(&self) -> bt_shell_common::kablo::service::PaneTerminal {
+        let Some(session) = self.session() else {
+            return bt_shell_common::kablo::service::PaneTerminal {
+                device: None,
+                settled: false,
+            };
+        };
+        let settled = session.child_settled();
+        bt_shell_common::kablo::service::PaneTerminal {
+            device: jobs::session_device(session),
+            settled,
+        }
+    }
+
     /// Whether the pane's shell runs in a terminal of this Mac that kablo keeps
     /// ([`Session::streamed`]) — one that is on its way as well — and not in a child of this
     /// process: not a pane that was refused its terminal and has an ordinary shell behind its

@@ -28,7 +28,7 @@ use bt_shell_common::kablo::ledger::{Ledger, ViewMark, WaitCause};
 use bt_shell_common::kablo::local;
 use bt_shell_common::kablo::roster::Background;
 use bt_shell_common::kablo::service::{
-    Answer, Backend, LocalAsk, PaneInfo, PaneLink, Peer, QUIT_END_WAIT, Screen, Service, Setup,
+    Answer, Backend, LocalAsk, PaneFound, PaneLink, Peer, QUIT_END_WAIT, Screen, Service, Setup,
     Shown, Survey,
 };
 use bt_shell_common::kablo::ssh::SshBackend;
@@ -93,6 +93,23 @@ pub(crate) fn unshown_local(shown: &[PaneUuid]) -> Vec<SessionId> {
         Some(service) => service.unshown_local(shown),
         None => ledger().unshown_local(shown),
     }
+}
+
+/// Whether the ledger keeps a terminal of this Mac that none of `shown` carries — not even one a
+/// pane left running when its person chose an ordinary shell, which comes back at the next launch:
+/// a process in such a terminal is in no pane **yet** ([`PaneFound::Coming`]).
+pub(crate) fn uncarried_local(shown: &[PaneUuid]) -> bool {
+    !ledger().unshown_local(shown).is_empty()
+}
+
+/// The pane the ledger says carries the terminal of this Mac `terminal`.
+pub(crate) fn local_pane_of(terminal: &SessionId) -> Option<PaneUuid> {
+    ledger().pane_of(local::ACCOUNT, terminal)
+}
+
+/// What the pane `from` carried is carried by `to` now ([`Ledger::rehome`]): `from` is not open.
+pub(crate) fn rehome(from: &PaneUuid, to: &PaneUuid) {
+    ledger().rehome(from, to);
 }
 
 /// Whether the ledger has a terminal of this Mac that is meant to live: a launch that asks it
@@ -693,19 +710,6 @@ pub(crate) fn take_directory(pane: u64) -> Option<String> {
     starts.take(pane, Instant::now())
 }
 
-/// How long the main queue is waited for when a process asks which pane it is in:
-/// a busy main thread is a request that is not served (the plain `ssh`).
-const PANE_WAIT: Duration = Duration::from_secs(2);
-
-/// How long it is waited for while the launch is still building its windows. The main thread is
-/// then in one long stretch, each pane of it waiting for its terminal, and the pipes that were
-/// running in the terminals found again are asking bateri for the server terminals they showed:
-/// a pipe that is answered that it is in no pane ends, and its pane with the shell behind it.
-const LAUNCH_PANE_WAIT: Duration = Duration::from_secs(30);
-
-/// Whether the launch is still building its first windows ([`launch_over`]).
-static LAUNCHING: AtomicBool = AtomicBool::new(true);
-
 /// Whether the terminals of this Mac this launch shows again are read from their past
 /// ([`without_past`]).
 static PAST: AtomicBool = AtomicBool::new(true);
@@ -716,12 +720,6 @@ static PAST: AtomicBool = AtomicBool::new(true);
 /// for its terminal; read as each one does.
 pub(crate) fn without_past() {
     PAST.store(false, Ordering::Release);
-}
-
-/// The launch's first windows are built, whatever became of them: the main queue is not busy
-/// with them any more.
-pub(crate) fn launch_over() {
-    LAUNCHING.store(false, Ordering::Release);
 }
 
 /// Whether the service is on its way, so that a pane that wants a terminal of this Mac knows
@@ -941,23 +939,22 @@ fn first_label(host: &str) -> Option<String> {
     (!label.is_empty()).then(|| label.to_owned())
 }
 
-/// The pane a process is in: one hop to the main queue, where the panes are.
-/// `None` for a process in no pane's terminal, and for a main thread too busy
-/// to say.
-fn pane_of(peer: &Peer) -> Option<PaneInfo> {
+/// The pane a process is in: one hop to the main queue, where the panes are. The answer is waited
+/// for as long as the main thread takes to give it — the service asks on a thread of its own, and
+/// a busy main thread (a launch building its windows, panes reading their terminals' past) is no
+/// answer: a pipe told "no pane" ends and leaves its pane with the shell behind it. An answer that
+/// cannot be had (no application) is "not known yet", never "nowhere".
+fn pane_of(peer: &Peer) -> PaneFound {
     let pid = peer.pid;
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     DispatchQueue::main().exec_async(move || {
         // audit: a block running on the main queue is on the main thread by definition.
         let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
-        let _ = sender.send(delegate(mtm).and_then(|delegate| delegate.pane_of_process(pid)));
+        let _ = sender.send(
+            delegate(mtm).map_or(PaneFound::Coming, |delegate| delegate.pane_of_process(pid)),
+        );
     });
-    let wait = if LAUNCHING.load(Ordering::Acquire) {
-        LAUNCH_PANE_WAIT
-    } else {
-        PANE_WAIT
-    };
-    receiver.recv_timeout(wait).ok().flatten()
+    receiver.recv().unwrap_or(PaneFound::Coming)
 }
 
 #[cfg(test)]
