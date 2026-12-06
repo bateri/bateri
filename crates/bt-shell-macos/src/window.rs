@@ -2026,6 +2026,11 @@ impl RootView {
         self.ivars().shade.hold(secs);
     }
 
+    /// The slide the shade waited out was cut: it is seen again now.
+    pub(crate) fn release_shade(&self) {
+        self.ivars().shade.release();
+    }
+
     /// How far the content is pushed down by full screen's strip: the view's origin is above its
     /// top by this much, and everything in it — what is drawn and where a press lands — is this
     /// much lower, the last of it out under the window's bottom edge. Nothing in it changes

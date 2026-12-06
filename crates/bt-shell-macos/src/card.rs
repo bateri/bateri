@@ -1608,6 +1608,13 @@ impl Shade {
         fade.setFillMode(unsafe { kCAFillModeBackwards });
         layer.addAnimation_forKey(&fade, Some(ns_string!("bateri.hold")));
     }
+
+    /// The slide it waited for was cut: the shade is seen again now.
+    pub(crate) fn release(&self) {
+        if let Some(layer) = self.layer() {
+            layer.removeAnimationForKey(ns_string!("bateri.hold"));
+        }
+    }
 }
 
 /// How long the shade takes to come back after a slide.

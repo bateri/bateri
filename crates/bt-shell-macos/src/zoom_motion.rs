@@ -299,6 +299,8 @@ pub(crate) fn uncover(
 }
 
 /// One number of `layer` from `was` to `is` over `timing`, timed by `clock`'s time.
+// The four numbers of a mask's edges are played one call each and share all of these; a struct
+// of them would only rename the arguments.
 #[allow(clippy::too_many_arguments)]
 fn number(
     layer: &CALayer,

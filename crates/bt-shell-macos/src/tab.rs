@@ -1678,7 +1678,9 @@ impl TerminalTab {
             NSSize::new(landing.width, landing.height),
         );
         let pane = embed::open(mtm, frame, launch).map_err(|e| e.to_string())?;
-        if !container.receive(tree, std::slice::from_ref(&pane)) {
+        // What the motion starts from is taken while the panes stand as they did.
+        let start = container.planned_begins();
+        if !container.receive_planned(tree, std::slice::from_ref(&pane)) {
             drop(pane.begin_close());
             return Err("no room for the pane".to_owned());
         }
@@ -1708,6 +1710,11 @@ impl TerminalTab {
         self.layout_changed();
         if let Some(app) = app::delegate(mtm) {
             app.refresh_dock_tile();
+        }
+        // Last: the panes stand as they will. The keyboard and the zoom stayed where they were
+        // (a zoom keeps the motion from starting: the pane is born behind it).
+        if let Some(start) = start {
+            container.split_plays(start, pane.id());
         }
         Ok(pane)
     }
@@ -3179,9 +3186,10 @@ mod tests {
         assert!(begins < inserted, "{body}");
         assert!(focused < plays, "{body}");
         // The last thing it does before it answers.
+        let rest = &body[plays + "container.split_plays(start, pane.id());".len()..];
         assert!(
-            body[plays..].trim_end().ends_with("Ok(())"),
-            "the motion is the last step: {body}"
+            rest.replace('}', "").trim() == "Ok(())",
+            "the motion is the last step: {rest:?}"
         );
         // The shell that did not start gives the pane back and plays nothing.
         let started = place("pane.start(mtm)");
@@ -3237,5 +3245,34 @@ mod tests {
             rest.chars().all(|c| c.is_whitespace() || c == '}'),
             "{rest:?}"
         );
+    }
+
+    /// A pane a program on a server asked for plays the motion too, where the tab shows it: the
+    /// start is taken before the plan is laid out and the motion plays last, after the pane is
+    /// told what the tab's panes know. The keyboard stays where it was here (the caller gives it
+    /// to the pane afterwards when `--focus` says), so the focus frame is not walked. The plan
+    /// lays out without its own slide (`receive_planned`). A source scan, because a tab needs a
+    /// window server.
+    #[test]
+    fn a_planned_pane_takes_its_start_before_the_plan_is_laid_out_and_plays_last() {
+        let tab = include_str!("tab.rs");
+        let tab = &tab[..tab.find("#[cfg(test)]").unwrap_or(tab.len())];
+        let at = tab
+            .find("    pub(crate) fn add_planned_pane(")
+            .expect("add_planned_pane");
+        let body = &tab[at..at + tab[at..].find("\n    }\n").expect("its end")];
+        let place = |word: &str| body.find(word).unwrap_or_else(|| panic!("{word}: {body}"));
+        let begins = place("container.planned_begins()");
+        let laid = place("container.receive_planned(");
+        let started = place("pane.start(mtm)");
+        let focused = place("self.focus_pane(&pane)");
+        let plays = place("container.split_plays(start, pane.id())");
+        assert!(
+            begins < laid && laid < started && started < focused && focused < plays,
+            "{body}"
+        );
+        assert!(!body.contains("container.receive("), "{body}");
+        let rest = &body[plays + "container.split_plays(start, pane.id());".len()..];
+        assert!(rest.replace('}', "").trim() == "Ok(pane)", "{rest:?}");
     }
 }

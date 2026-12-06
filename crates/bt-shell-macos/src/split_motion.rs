@@ -101,6 +101,15 @@ pub(crate) fn come(view: &NSView, card: Rect, from_card: Rect, begin: f64) {
     );
 }
 
+/// Takes the animations of [`come`] and [`walk`] off `view`: the motion was cut before they were
+/// over, and the view shows what it is.
+pub(crate) fn cut(view: &NSView) {
+    if let Some(layer) = view.layer() {
+        layer.removeAnimationForKey(ns_string!("bateri.split"));
+        layer.removeAnimationForKey(ns_string!("bateri.split.fade"));
+    }
+}
+
 /// One explicit animation of `key_path` on `layer` over [`SPRING`] from `begin`.
 fn play(
     layer: &CALayer,
@@ -240,6 +249,33 @@ mod tests {
         );
         // And it starts slowly: nothing of it moves at the first instant.
         assert!(left_after(0.0) > 0.999);
+    }
+
+    /// Core Animation's own account of the spring: it rests (within its threshold) a little after
+    /// the ceiling the motion is cut at, never before the spring has begun and not long after
+    /// it: a spring that rested at the first instant would play nothing, one that took long
+    /// would be cut while visibly on its way.
+    #[test]
+    fn the_spring_settles_by_core_animations_own_reckoning_close_to_the_ceiling() {
+        use objc2_quartz_core::CASpringAnimation;
+        let Timing::Spring {
+            mass,
+            stiffness,
+            damping,
+            ..
+        } = SPRING
+        else {
+            panic!("a spring");
+        };
+        let spring = CASpringAnimation::animationWithKeyPath(Some(ns_string!("opacity")));
+        spring.setMass(mass);
+        spring.setStiffness(stiffness);
+        spring.setDamping(damping);
+        let settles = spring.settlingDuration();
+        assert!(
+            settles > 0.1 && settles < 3.0 * SPLIT_SECS,
+            "settles in {settles} s, the ceiling is {SPLIT_SECS}"
+        );
     }
 
     /// A pane that opens begins smaller than it ends and one that closes ends smaller than it

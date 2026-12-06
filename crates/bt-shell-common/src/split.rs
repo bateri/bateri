@@ -441,6 +441,21 @@ impl Role {
     /// Whether the pane's frame has less room at the end than at the start: what it shows is
     /// then what it showed (a picture of the place it leaves), not what it will (a picture of the
     /// place it takes).
+    /// Whether the pane grows along one side and shrinks along the other: neither its old
+    /// picture nor its new one covers the room it moves through, so no picture plays it.
+    pub fn mixed(self) -> bool {
+        match self {
+            Role::Slides { from, to } => {
+                let wider = to.width > from.width + EPSILON;
+                let narrower = to.width < from.width - EPSILON;
+                let taller = to.height > from.height + EPSILON;
+                let shorter = to.height < from.height - EPSILON;
+                (wider && shorter) || (narrower && taller)
+            }
+            Role::Stands | Role::Arrives { .. } | Role::Leaves { .. } => false,
+        }
+    }
+
     pub fn shrinks(self) -> bool {
         match self {
             Role::Slides { from, to } => to.width * to.height < from.width * from.height - EPSILON,
@@ -3493,6 +3508,18 @@ mod tests {
         assert_eq!(roles.len(), 4);
         // The ones that stay come first, in the layout's order, and the one that left last.
         assert_eq!(roles.last().map(|(id, _)| *id), Some(1));
+    }
+
+    #[test]
+    fn a_pane_that_grows_one_way_and_shrinks_the_other_is_mixed_and_a_plain_one_is_not() {
+        let r = |w: f64, h: f64| Rect::new(0.0, 0.0, w, h);
+        let slides = |from, to| Role::Slides { from, to };
+        assert!(slides(r(100.0, 100.0), r(200.0, 50.0)).mixed());
+        assert!(slides(r(100.0, 100.0), r(50.0, 200.0)).mixed());
+        assert!(!slides(r(100.0, 100.0), r(200.0, 100.0)).mixed());
+        assert!(!slides(r(100.0, 100.0), r(50.0, 100.0)).mixed());
+        assert!(!slides(r(100.0, 100.0), r(200.0, 200.0)).mixed());
+        assert!(!Role::Stands.mixed());
     }
 
     #[test]
