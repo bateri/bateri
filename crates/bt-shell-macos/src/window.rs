@@ -4627,6 +4627,8 @@ impl TerminalWindow {
         let old = old.filter(|old| old.id() != new.id());
         if let Some(old) = old {
             old.container().setHidden(true);
+            // A motion that plays on the tab's pictures ends where it was going.
+            old.container().zoom_ends();
         }
         new.container().setHidden(false);
         self.ivars().root.sync_ground();

@@ -1727,6 +1727,8 @@ impl TerminalTab {
             .ok_or_else(|| "no pane to split".to_owned())?;
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), half);
         let pane = embed::open(mtm, frame, launch).map_err(|e| e.to_string())?;
+        // What the motion starts from is taken while the panes stand as they did.
+        let start = container.split_begins(target);
         if !container.insert(target, axis, &pane) {
             return Err("no pane to split".to_owned());
         }
@@ -1738,6 +1740,10 @@ impl TerminalTab {
             return Err(format!("could not start the shell: {e}"));
         }
         self.focus_pane(&pane);
+        // Last: the panes stand as they will and the focus frame is round the new pane.
+        if let Some(start) = start {
+            container.split_plays(start, pane.id());
+        }
         Ok(())
     }
 
@@ -3134,5 +3140,40 @@ mod tests {
         let saved = body_of("    pub(crate) fn saved_tab(");
         assert!(saved.contains("SavedTab::shapes_without("), "{saved}");
         assert!(!saved.contains("SavedTab::shapes("), "{saved}");
+    }
+
+    /// A split's motion is taken before the new pane joins the tree and plays last: the
+    /// keyboard has gone to the newcomer by then (its focus frame is round it), and a shell that
+    /// did not start plays nothing. A source scan, because a tab needs a window server.
+    #[test]
+    fn a_split_takes_its_start_before_the_newcomer_joins_and_plays_after_everything() {
+        let tab = include_str!("tab.rs");
+        let tab = &tab[..tab.find("#[cfg(test)]").unwrap_or(tab.len())];
+        let at = tab.find("    pub(crate) fn add_pane(").expect("add_pane");
+        let body = &tab[at..at + tab[at..].find("\n    }\n").expect("its end")];
+        let place = |word: &str| body.find(word).unwrap_or_else(|| panic!("{word}: {body}"));
+        let begins = place("container.split_begins(target)");
+        let inserted = place("container.insert(target, axis, &pane)");
+        let focused = place("self.focus_pane(&pane)");
+        let plays = place("container.split_plays(");
+        assert!(begins < inserted, "{body}");
+        assert!(focused < plays, "{body}");
+        // The last thing it does before it answers.
+        assert!(
+            body[plays..].trim_end().ends_with("Ok(())"),
+            "the motion is the last step: {body}"
+        );
+        // The shell that did not start gives the pane back and plays nothing.
+        let started = place("pane.start(mtm)");
+        assert!(started < plays, "{body}");
+        let rollback = &body[started..focused];
+        assert!(!rollback.contains("split_plays"), "{rollback}");
+        // A tab that leaves the screen ends the motion it was in.
+        let window = include_str!("window.rs");
+        let switch = &window[window
+            .find("    fn switch(&self, old: Option<&TerminalTab>)")
+            .expect("switch")..];
+        let switch = &switch[..switch.find("\n    }\n").expect("its end")];
+        assert!(switch.contains("zoom_ends()"), "{switch}");
     }
 }

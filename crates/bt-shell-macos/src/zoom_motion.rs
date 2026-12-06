@@ -1,5 +1,6 @@
 //! The motion of Zoom Pane: a pane grows to fill the room its kind has and pushes the others of
-//! its layer out, and gives the room back the same way.
+//! its layer out, and gives the room back the same way. A split's and a close's motion plays on
+//! the same stages, with a spring for its clock ([`Timing`]).
 //!
 //! **Everything that moves is a picture.** The layout changes once, before anything plays — a
 //! program is resized once — and what the eye follows is pictures on a [`Stage`]: the panes that
@@ -23,8 +24,8 @@ use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{NSColor, NSImage, NSView};
 use objc2_foundation::{NSNumber, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, ns_string};
 use objc2_quartz_core::{
-    CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CATransaction,
-    NSValueCATransform3DAdditions, kCAFillModeBoth,
+    CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CASpringAnimation,
+    CATransaction, NSValueCATransform3DAdditions, kCAFillModeBackwards, kCAFillModeBoth,
 };
 
 use crate::card;
@@ -33,6 +34,35 @@ use crate::split::Rect;
 /// How long a zoom's motion takes, in seconds. A design constant, the canvas's 240 ms: the base
 /// a new motion starts from.
 pub(crate) const ZOOM_SECS: f64 = 0.24;
+
+/// How a motion's parts keep time: the one number every part of it shares.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Timing {
+    /// Over `secs` on the slides' curve: quick, then slow to rest.
+    Curve { secs: f64 },
+    /// A spring: it gets going slowly and comes to rest without passing it. `secs` is not how
+    /// long the spring takes but the ceiling the motion is held to (its pictures go then), so
+    /// the spring is cut there; a spring that has all but settled by then loses nothing a
+    /// pixel shows.
+    Spring {
+        secs: f64,
+        mass: f64,
+        stiffness: f64,
+        damping: f64,
+    },
+}
+
+impl Timing {
+    /// How long the motion is given, in seconds.
+    pub(crate) fn secs(self) -> f64 {
+        match self {
+            Timing::Curve { secs } | Timing::Spring { secs, .. } => secs,
+        }
+    }
+}
+
+/// Zoom Pane's timing: [`ZOOM_SECS`] on the slides' curve.
+pub(crate) const ZOOM: Timing = Timing::Curve { secs: ZOOM_SECS };
 
 /// How far past the tab's edge a floating card that is pushed out goes, in points: clear of the
 /// edge with its picture's corners.
@@ -158,9 +188,9 @@ impl Hold {
 }
 
 /// Plays `view` between its place — its frame — and the point `(dx, dy)` points from it over
-/// [`ZOOM_SECS`], on the slides' curve. Without a transform that lands there
-/// ([`card::fitted`]) the view stays where it is, which beats a picture that jumps.
-pub(crate) fn travel(view: &NSView, (dx, dy): (f64, f64), run: Run, begin: f64) {
+/// `timing`. Without a transform that lands there ([`card::fitted`]) the view stays where it is,
+/// which beats a picture that jumps.
+pub(crate) fn travel(view: &NSView, (dx, dy): (f64, f64), run: Run, begin: f64, timing: Timing) {
     let Some(layer) = view.layer() else {
         return;
     };
@@ -188,20 +218,27 @@ pub(crate) fn travel(view: &NSView, (dx, dy): (f64, f64), run: Run, begin: f64) 
     };
     // The animation holds both its ends ([`timed`]) and the layer's own transform is left
     // alone: AppKit keeps a view's layer transform as it likes.
-    let animation = CABasicAnimation::animationWithKeyPath(Some(ns_string!("transform")));
+    let animation = animation_of(ns_string!("transform"), timing);
     // SAFETY: both values are `NSValue`s of a `CATransform3D`, what `transform` takes.
     unsafe {
         animation.setFromValue(Some(&from_value));
         animation.setToValue(Some(&to_value));
     }
-    timed(&animation, &layer, begin);
+    timed(&animation, &layer, begin, timing);
     layer.addAnimation_forKey(&animation, Some(ns_string!("bateri.zoom")));
 }
 
 /// Shows `stage` — one that covers its container, so its space is the container's — through a
-/// rounded rectangle that goes from `from` to `to` over [`ZOOM_SECS`]: the edges of the pane
-/// that grows or comes back. The mask stays at `to`.
-pub(crate) fn uncover(stage: &Stage, from: Rect, to: Rect, corner: f64, begin: f64) {
+/// rounded rectangle that goes from `from` to `to` over `timing`: the edges of the pane that
+/// grows, shrinks or comes back. The mask stays at `to`.
+pub(crate) fn uncover(
+    stage: &Stage,
+    from: Rect,
+    to: Rect,
+    corner: f64,
+    begin: f64,
+    timing: Timing,
+) {
     let Some(layer) = stage.layer() else {
         return;
     };
@@ -257,11 +294,12 @@ pub(crate) fn uncover(stage: &Stage, from: Rect, to: Rect, corner: f64, begin: f
             ns_string!("bateri.zoom.height"),
         ),
     ] {
-        number(&mask, path, was, is, key, &layer, begin);
+        number(&mask, path, was, is, key, &layer, begin, timing);
     }
 }
 
-/// One number of `layer` from `was` to `is` over [`ZOOM_SECS`], timed by `clock`'s time.
+/// One number of `layer` from `was` to `is` over `timing`, timed by `clock`'s time.
+#[allow(clippy::too_many_arguments)]
 fn number(
     layer: &CALayer,
     path: &NSString,
@@ -270,28 +308,71 @@ fn number(
     key: &NSString,
     clock: &CALayer,
     begin: f64,
+    timing: Timing,
 ) {
-    let animation = CABasicAnimation::animationWithKeyPath(Some(path));
+    let animation = animation_of(path, timing);
     // SAFETY: plain `NSNumber`s, what a layer's coordinates take.
     unsafe {
         animation.setFromValue(Some(&NSNumber::numberWithDouble(was)));
         animation.setToValue(Some(&NSNumber::numberWithDouble(is)));
     }
-    timed(&animation, clock, begin);
+    timed(&animation, clock, begin, timing);
     layer.addAnimation_forKey(&animation, Some(key));
 }
 
-/// The timing every part of a zoom's motion has: [`ZOOM_SECS`] on the slides' curve from
-/// `begin` (`CACurrentMediaTime`), holding its ends, so the parts keep step and none shows a
-/// frame of its resting place before it starts or after it ends.
-fn timed(animation: &CABasicAnimation, clock: &CALayer, begin: f64) {
-    animation.setDuration(ZOOM_SECS);
+/// A new animation of `path` that runs on `timing`'s kind of clock: the slides' curve or a
+/// spring (a spring animation is a basic one, whose ends the caller sets).
+pub(crate) fn animation_of(path: &NSString, timing: Timing) -> Retained<CABasicAnimation> {
+    match timing {
+        Timing::Curve { .. } => CABasicAnimation::animationWithKeyPath(Some(path)),
+        Timing::Spring {
+            mass,
+            stiffness,
+            damping,
+            ..
+        } => {
+            let spring = CASpringAnimation::animationWithKeyPath(Some(path));
+            spring.setMass(mass);
+            spring.setStiffness(stiffness);
+            spring.setDamping(damping);
+            spring.into_super()
+        }
+    }
+}
+
+/// The clock every part of a motion has: `timing` from `begin` (`CACurrentMediaTime`), on
+/// the time of `clock`'s layer.
+fn start(animation: &CABasicAnimation, clock: &CALayer, begin: f64, timing: Timing) {
+    animation.setDuration(timing.secs());
     animation.setBeginTime(clock.convertTime_fromLayer(begin, None));
-    let curve = CAMediaTimingFunction::functionWithControlPoints(0.2, 0.8, 0.2, 1.0);
-    animation.setTimingFunction(Some(&curve));
+    if let Timing::Curve { .. } = timing {
+        let curve = CAMediaTimingFunction::functionWithControlPoints(0.2, 0.8, 0.2, 1.0);
+        animation.setTimingFunction(Some(&curve));
+    }
+}
+
+/// The timing every part of a motion that plays on pictures has: [`start`], holding its ends,
+/// so the parts keep step and none shows a frame of its resting place before it starts or
+/// after it ends.
+pub(crate) fn timed(animation: &CABasicAnimation, clock: &CALayer, begin: f64, timing: Timing) {
+    start(animation, clock, begin, timing);
     // SAFETY: a constant `NSString` Core Animation exposes, only read.
     animation.setFillMode(unsafe { kCAFillModeBoth });
     animation.setRemovedOnCompletion(false);
+}
+
+/// The timing of a part that is a pane's own live view, not a picture: [`start`], showing
+/// nothing of its resting state before it begins and taking itself away when it ends — the
+/// model value it ends at is the live view's own, so nothing is left to undo.
+pub(crate) fn timed_live(
+    animation: &CABasicAnimation,
+    clock: &CALayer,
+    begin: f64,
+    timing: Timing,
+) {
+    start(animation, clock, begin, timing);
+    // SAFETY: a constant `NSString` Core Animation exposes, only read.
+    animation.setFillMode(unsafe { kCAFillModeBackwards });
 }
 
 fn ns_rect(rect: Rect) -> NSRect {

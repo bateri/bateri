@@ -669,7 +669,7 @@ pub(crate) fn follow(
 }
 
 /// Where `part` of a card at `card` is when the card is shown at `to`: the same share of it.
-fn mapped(part: Rect, card: Rect, to: Rect) -> Rect {
+pub(crate) fn mapped(part: Rect, card: Rect, to: Rect) -> Rect {
     let (sx, sy) = if card.width > 0.0 && card.height > 0.0 {
         (to.width / card.width, to.height / card.height)
     } else {

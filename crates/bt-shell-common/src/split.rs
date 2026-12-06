@@ -136,6 +136,22 @@ impl Rect {
         }
     }
 
+    /// The rectangle `factor` of its size about its middle.
+    pub fn shrunk(self, factor: f64) -> Self {
+        let (width, height) = (self.width * factor, self.height * factor);
+        let (x, y) = self.center();
+        Self::new(x - width / 2.0, y - height / 2.0, width, height)
+    }
+
+    /// Whether the two are one rectangle: frames are points snapped to device pixels, so any
+    /// difference is a pixel or rounding noise.
+    pub fn is_near(self, other: Self) -> bool {
+        (self.x - other.x).abs() < EPSILON
+            && (self.y - other.y).abs() < EPSILON
+            && (self.width - other.width).abs() < EPSILON
+            && (self.height - other.height).abs() < EPSILON
+    }
+
     fn scaled(self, factor: f64) -> Self {
         Self::new(
             self.x * factor,
@@ -408,14 +424,71 @@ pub fn slide(from: Rect, to: Rect) -> Slide {
     }
 }
 
-/// Where a pane that did not exist begins to grow: a line along its far edge on the axis it was
-/// split on (the right edge of a pane split side by side, the bottom of one split above and below),
-/// as long as the pane is across. A new pane is always the second of its split.
-pub fn sliver(to: Rect, axis: Axis) -> Rect {
-    match axis {
-        Axis::Horizontal => Rect::new(to.x + to.width, to.y, 0.0, to.height),
-        Axis::Vertical => Rect::new(to.x, to.y + to.height, to.width, 0.0),
+/// What a pane does across one change of layout ([`transitions`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Role {
+    /// It stands where it stood.
+    Stands,
+    /// It stood at `from` and stands at `to`.
+    Slides { from: Rect, to: Rect },
+    /// It did not exist: it comes into `to`, from a smaller `from` about the same middle.
+    Arrives { from: Rect, to: Rect },
+    /// It is gone: it leaves `from`, going to a smaller `to` about the same middle.
+    Leaves { from: Rect, to: Rect },
+}
+
+impl Role {
+    /// Whether the pane's frame has less room at the end than at the start: what it shows is
+    /// then what it showed (a picture of the place it leaves), not what it will (a picture of the
+    /// place it takes).
+    pub fn shrinks(self) -> bool {
+        match self {
+            Role::Slides { from, to } => to.width * to.height < from.width * from.height - EPSILON,
+            Role::Leaves { .. } => true,
+            Role::Stands | Role::Arrives { .. } => false,
+        }
     }
+}
+
+/// What each pane does when the panes stood in `before` and stand in `after` (id and frame, in
+/// points): a pane in both either stands or slides, one only in `after` arrives (from `born` of
+/// its size, about its middle), one only in `before` leaves (down to `gone` of its size, about
+/// its middle). `after`'s panes in their order, then the ones that left in theirs.
+pub fn transitions(
+    before: &[(u64, Rect)],
+    after: &[(u64, Rect)],
+    born: f64,
+    gone: f64,
+) -> Vec<(u64, Role)> {
+    let mut out: Vec<(u64, Role)> = after
+        .iter()
+        .map(|&(id, to)| {
+            let role = match before.iter().find(|(was, _)| *was == id) {
+                Some(&(_, from)) if from.is_near(to) => Role::Stands,
+                Some(&(_, from)) => Role::Slides { from, to },
+                None => Role::Arrives {
+                    from: to.shrunk(born),
+                    to,
+                },
+            };
+            (id, role)
+        })
+        .collect();
+    out.extend(
+        before
+            .iter()
+            .filter(|(id, _)| !after.iter().any(|(now, _)| now == id))
+            .map(|&(id, from)| {
+                (
+                    id,
+                    Role::Leaves {
+                        from,
+                        to: from.shrunk(gone),
+                    },
+                )
+            }),
+    );
+    out
 }
 
 /// How near two edges count as one, in points: frames are snapped to device pixels.
@@ -1780,9 +1853,9 @@ pub fn arrange(ids: &[u64], room: &Room<'_>) -> Vec<Tree> {
 mod tests {
     use super::{
         Axis, Direction, Divider, HeadPress, Layout, MOST_PER_TAB, PANE_EDGE_SHARE, Placement,
-        Rect, Removal, Room, SWAP_CORE, Share, Size, Slide, Spacing, Tree, Verdict,
+        Rect, Removal, Role, Room, SWAP_CORE, Share, Size, Slide, Spacing, Tree, Verdict,
         WINDOW_EDGE_SHARE, WINDOW_EDGE_STRIP, Zone, arrange, band_depth, head_press, in_band,
-        pushed, pushed_room, slide, sliver, solve_share,
+        pushed, pushed_room, slide, solve_share, transitions,
     };
 
     fn area(rect: &Rect) -> f64 {
@@ -3312,22 +3385,78 @@ mod tests {
         );
     }
 
+    /// The frames of `tree` in `bounds`, with the cards' gaps.
+    fn frames(tree: &Tree) -> Vec<(u64, Rect)> {
+        let bounds = Rect::new(0.0, 0.0, 1000.0, 600.0);
+        tree.layout_spaced(bounds, 2.0, Spacing::gapped(8.0, 8.0, 2.0))
+            .panes
+    }
+
     #[test]
-    fn a_new_pane_grows_from_its_far_edge() {
-        let to = Rect::new(503.0, 6.0, 491.0, 588.0);
+    fn a_pane_split_in_two_slides_and_the_new_one_arrives_small_about_its_middle() {
+        let before = frames(&Tree::Leaf(1));
+        let mut tree = Tree::Leaf(1);
+        assert!(tree.split(1, Axis::Horizontal, 2));
+        let after = frames(&tree);
+        let roles = transitions(&before, &after, 0.85, 0.9);
+        assert_eq!(roles.len(), 2);
         assert_eq!(
-            sliver(to, Axis::Horizontal),
-            Rect::new(994.0, 6.0, 0.0, 588.0)
+            roles[0],
+            (
+                1,
+                Role::Slides {
+                    from: before[0].1,
+                    to: after[0].1
+                }
+            )
         );
-        assert_eq!(
-            sliver(to, Axis::Vertical),
-            Rect::new(503.0, 594.0, 491.0, 0.0)
-        );
-        // Nothing to divide by at rest: the zero-size end is the start, never the rest.
-        let from = sliver(to, Axis::Horizontal);
-        assert_eq!(slide(from, to).scale_x, 0.0);
-        assert_eq!(slide(from, to).scale_y, 1.0);
-        assert_eq!(slide(to, from).scale_x, 1.0);
+        let (id, Role::Arrives { from, to }) = roles[1] else {
+            panic!("{roles:?}");
+        };
+        assert_eq!((id, to), (2, after[1].1));
+        // Smaller by the share, the same middle: it grows where it will stand.
+        assert!((from.width - to.width * 0.85).abs() < 1e-9);
+        assert!((from.height - to.height * 0.85).abs() < 1e-9);
+        assert!((from.center().0 - to.center().0).abs() < 1e-9);
+        assert!((from.center().1 - to.center().1).abs() < 1e-9);
+        // The one that slides shrinks: it shows the place it leaves; the newcomer does not.
+        assert!(roles[0].1.shrinks());
+        assert!(!roles[1].1.shrinks());
+    }
+
+    #[test]
+    fn splitting_one_of_two_moves_only_the_one_split_on_either_axis() {
+        for axis in [Axis::Horizontal, Axis::Vertical] {
+            let mut tree = pair(Axis::Horizontal, 0.5, 1, 2);
+            let before = frames(&tree);
+            assert!(tree.split(2, axis, 3));
+            let after = frames(&tree);
+            let roles = transitions(&before, &after, 0.85, 0.9);
+            assert_eq!(roles.len(), 3);
+            assert_eq!(roles[0], (1, Role::Stands), "{axis:?}");
+            assert!(matches!(roles[1], (2, Role::Slides { .. })), "{axis:?}");
+            assert!(matches!(roles[2], (3, Role::Arrives { .. })), "{axis:?}");
+        }
+    }
+
+    #[test]
+    fn a_pane_that_is_gone_leaves_small_about_its_middle_and_the_one_beside_it_slides() {
+        let mut tree = pair(Axis::Horizontal, 0.5, 1, 2);
+        let before = frames(&tree);
+        assert!(matches!(tree.remove(2), Removal::Removed { focus: 1 }));
+        let after = frames(&tree);
+        let roles = transitions(&before, &after, 0.85, 0.9);
+        assert_eq!(roles.len(), 2);
+        assert!(matches!(roles[0], (1, Role::Slides { .. })));
+        // The pane that grows shows the place it takes.
+        assert!(!roles[0].1.shrinks());
+        let (id, Role::Leaves { from, to }) = roles[1] else {
+            panic!("{roles:?}");
+        };
+        assert_eq!((id, from), (2, before[1].1));
+        assert!((to.width - from.width * 0.9).abs() < 1e-9);
+        assert!((to.center().0 - from.center().0).abs() < 1e-9);
+        assert!(roles[1].1.shrinks());
     }
 
     #[test]

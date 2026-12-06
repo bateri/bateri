@@ -94,6 +94,7 @@ mod settings_window;
 mod setup_row;
 mod sheets;
 mod snapshot;
+mod split_motion;
 mod split_view;
 mod stats;
 mod stderr_log;

@@ -20,11 +20,12 @@
 //! card carries its own frame. Under lines a single pane (or a zoomed one) is
 //! the container's bounds **unadjusted**, several touch one pixel apart.
 //!
-//! **Going from one pane to two (and back) slides** ([`SplitView::insert`],
-//! [`SplitView::detach`]): the panes are laid out once, at their final
-//! frames, and each pane's layer then plays a transform from where it stood
-//! to where it stands ([`crate::card::slide`]). The pane count in between
-//! (3 → 2, a restore) just lays out.
+//! **A split moves** ([`SplitView::split_begins`], [`SplitView::split_plays`]): the panes are
+//! laid out once, at their final frames, and the pane that was split shrinks into its half on a
+//! picture while the new pane, live, grows where it will stand ([`crate::split_motion`]); it
+//! plays whatever the pane count. **A pane that leaves for another tab, and a pane count that
+//! changes by a restore, slide** ([`SplitView::detach`], [`SplitView::receive`]): each pane's
+//! layer plays a transform from where it stood to where it stands ([`crate::card::slide`]).
 //!
 //! **A move slides the same way** ([`SplitView::rearrange`], a swap): one
 //! layout at the final frames — a program is resized once, at the drop —
@@ -104,8 +105,10 @@ use crate::card::{self, Change, GAP_PT};
 use crate::pane::TerminalPane;
 use crate::sheets::{self, OwnerSlot};
 use crate::split::{
-    self, Axis, Direction, Divider, Placement, Rect, Removal, Room, Size, Spacing, Tree, Verdict,
+    self, Axis, Direction, Divider, Placement, Rect, Removal, Role, Room, Size, Spacing, Tree,
+    Verdict,
 };
+use crate::split_motion;
 use crate::tab_bar::{Capsule, HeadLook, PaneHead, move_window};
 use crate::window::RootView;
 use crate::zoom_motion::{self, Hold, Run, Stage, Still, Way};
@@ -1171,7 +1174,8 @@ impl SplitView {
     /// Splits `target` along `axis` and puts `pane` in the second half (right
     /// or below). If the target is not in the tree, `false` and nothing changes.
     pub(crate) fn insert(&self, target: u64, axis: Axis, pane: &TerminalPane) -> bool {
-        let before = self.snapshot();
+        // A slide that still runs is where it was going: the layout below starts from there.
+        self.settle_slides();
         let split = self
             .ivars()
             .tree
@@ -1188,12 +1192,9 @@ impl SplitView {
         }
         self.ivars().panes.borrow_mut().push(pane.retain());
         self.add_pane(pane);
+        // Laid out once, at the final frames. What the eye follows is the caller's: it takes
+        // [`SplitView::split_begins`] before this and plays [`SplitView::split_plays`] after.
         self.layout_panes();
-        // One pane became two: the first slides into its card, the newcomer
-        // grows from the edge it was split off.
-        if before.len() == 1 && !self.floating(target) {
-            self.slide(&before, Some((pane.id(), axis)), card::SLIDE_SECS);
-        }
         true
     }
 
@@ -1245,11 +1246,11 @@ impl SplitView {
             return false;
         }
         if before.len() == 1 {
-            self.slide(&before, None, card::SLIDE_SECS);
+            self.slide(&before, card::SLIDE_SECS);
         } else if floating_before != floating_after {
             // Only a float or a dock slides; a pane moved into a tab that merely has a card
             // takes its place at once, as it does in a tab without one.
-            self.slide(&before, None, card::MOVE_SECS);
+            self.slide(&before, card::MOVE_SECS);
             self.hide_backdrop_while_sliding(card::MOVE_SECS);
         }
         true
@@ -1305,7 +1306,7 @@ impl SplitView {
         self.add_pane(pane);
         self.layout_panes();
         if let Some(before) = before {
-            self.slide(&before, None, card::MOVE_SECS);
+            self.slide(&before, card::MOVE_SECS);
         }
         true
     }
@@ -1441,7 +1442,7 @@ impl SplitView {
         // an opened one's ask for a frame again.
         self.apply_visibility(visible);
         if let Some(before) = before {
-            self.slide(&before, None, card::MOVE_SECS);
+            self.slide(&before, card::MOVE_SECS);
         }
         let begin = CACurrentMediaTime();
         for (id, frame, picture) in going {
@@ -1905,7 +1906,7 @@ impl SplitView {
             return false;
         }
         self.layout_panes();
-        self.slide(&before, None, card::MOVE_SECS);
+        self.slide(&before, card::MOVE_SECS);
         true
     }
 
@@ -1923,7 +1924,7 @@ impl SplitView {
         }
         self.ivars().cards.replace(layers.cards);
         self.layout_panes();
-        self.slide(before, None, card::MOVE_SECS);
+        self.slide(before, card::MOVE_SECS);
         true
     }
 
@@ -1948,7 +1949,7 @@ impl SplitView {
             return false;
         }
         self.layout_panes();
-        self.slide(&before, None, card::MOVE_SECS);
+        self.slide(&before, card::MOVE_SECS);
         true
     }
 
@@ -2068,7 +2069,7 @@ impl SplitView {
         // Two panes became one: the survivor opens out to the whole area (the
         // closed one is already gone, closing does not wait for a slide).
         if before.len() == 2 {
-            self.slide(&before, None, card::SLIDE_SECS);
+            self.slide(&before, card::SLIDE_SECS);
         }
         Some(removed)
     }
@@ -2271,15 +2272,7 @@ impl SplitView {
     pub(crate) fn zoom_begins(&self, pane: u64, way: Way) -> Option<ZoomStart> {
         // A motion still playing ends where it was going: the next starts from the layout.
         self.zoom_ends();
-        let visible = self.window().is_some_and(|window| {
-            window
-                .occlusionState()
-                .contains(NSWindowOcclusionState::Visible)
-        });
-        let still = !visible
-            || self.isHidden()
-            || crate::app::delegate(self.mtm()).is_some_and(|app| app.reduce_motion());
-        if still {
+        if self.still() {
             return None;
         }
         let frame = self.zoom_frame(pane)?;
@@ -2382,14 +2375,20 @@ impl SplitView {
         ] {
             if let Some(still) = still {
                 let ghost = edges.add(still, 0.0);
-                zoom_motion::travel(&ghost, hold.shift(small, big), run, begin);
+                zoom_motion::travel(
+                    &ghost,
+                    hold.shift(small, big),
+                    run,
+                    begin,
+                    zoom_motion::ZOOM,
+                );
             }
         }
         let (from, to) = match start.way {
             Way::In => (small, big),
             Way::Out => (big, small),
         };
-        zoom_motion::uncover(edges, from, to, corner, begin);
+        zoom_motion::uncover(edges, from, to, corner, begin, zoom_motion::ZOOM);
         // The others of its layer: pushed out as they stood, or back to where they stand.
         let others: Vec<Still> = match start.way {
             Way::In => start.others,
@@ -2417,7 +2416,7 @@ impl SplitView {
                 split::pushed(still.frame, small, big)
             };
             let ghost = push.add(still, corner);
-            zoom_motion::travel(&ghost, by, run, begin);
+            zoom_motion::travel(&ghost, by, run, begin, zoom_motion::ZOOM);
         }
         for view in &unseen {
             view.setAlphaValue(0.0);
@@ -2435,6 +2434,7 @@ impl SplitView {
             stages: stages.to_vec(),
             over_cards: floating,
             unseen,
+            settled: None,
         }));
         if floating {
             self.restack();
@@ -2483,6 +2483,233 @@ impl SplitView {
         }
         iv.focus_ring.setAlphaValue(1.0);
         debug_assert!(motion.round <= iv.zoom_round.get());
+    }
+
+    /// Whether no motion is to play now: the window is not seen, the tab is not the one on
+    /// screen, or Reduce Motion is on.
+    fn still(&self) -> bool {
+        let visible = self.window().is_some_and(|window| {
+            window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible)
+        });
+        !visible
+            || self.isHidden()
+            || crate::app::delegate(self.mtm()).is_some_and(|app| app.reduce_motion())
+    }
+
+    /// The frame of every pane of the container, by id: what a motion's end is held to.
+    fn pane_frames(&self) -> Vec<(u64, Rect)> {
+        self.ivars()
+            .panes
+            .borrow()
+            .iter()
+            .map(|pane| {
+                let frame = pane.frame();
+                (
+                    pane.id(),
+                    Rect::new(
+                        frame.origin.x,
+                        frame.origin.y,
+                        frame.size.width,
+                        frame.size.height,
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    /// The card frame of every flat pane in view: where a split's or a close's motion sees each
+    /// pane stand.
+    fn card_frames(&self) -> Vec<(u64, Rect)> {
+        self.flat_panes()
+            .iter()
+            .filter(|view| !view.isHidden())
+            .map(|view| {
+                let frame = self.card_frame(view);
+                (
+                    view.id(),
+                    Rect::new(
+                        frame.origin.x,
+                        frame.origin.y,
+                        frame.size.width,
+                        frame.size.height,
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    /// Ends the motion that plays if a layout put a pane elsewhere than the motion was made
+    /// for: its pictures would stand where nothing is. A layout that moves none (the focus, a
+    /// tint) leaves it be.
+    fn end_motion_that_moved(&self) {
+        let moved = self
+            .ivars()
+            .zoom_motion
+            .try_borrow()
+            .ok()
+            .and_then(|motion| motion.as_ref().and_then(|motion| motion.settled.clone()))
+            .is_some_and(|settled| settled != self.pane_frames());
+        if moved {
+            self.zoom_ends();
+        }
+    }
+
+    /// A pane is about to be split off `target`: what its motion starts from, taken while the
+    /// panes still stand as they did. `None` when nothing is to play: the window is not seen,
+    /// the tab is not the one on screen, Reduce Motion is on, a zoom hides the panes, the pane
+    /// floats, or the pane's picture cannot be had. The split itself is the caller's
+    /// ([`SplitView::insert`]), between this and [`SplitView::split_plays`].
+    pub(crate) fn split_begins(&self, target: u64) -> Option<SplitStart> {
+        // A motion still playing ends where it was going: the next starts from the layout.
+        self.zoom_ends();
+        if self.still() || self.zoomed().is_some() || self.floating(target) {
+            return None;
+        }
+        self.settle_slides();
+        let before = self.card_frames();
+        if !before.iter().any(|(id, _)| *id == target) {
+            return None;
+        }
+        Some(SplitStart {
+            target,
+            before,
+            parts: self.zoom_parts(target, true)?,
+        })
+    }
+
+    /// Plays the motion of the split that was made since `start` was taken
+    /// ([`SplitView::split_begins`]), now that the panes are laid out as they will stay and the
+    /// keyboard and the focus frame are with the new pane `arrived`: the pane that was split
+    /// shrinks into its half on pictures, seen through edges that move, and the new pane's own
+    /// views grow where they stand ([`crate::split_motion`]). The live views of the pane that
+    /// was split wait unseen until [`SplitView::zoom_ends`], [`split_motion::SPLIT_SECS`] on.
+    pub(crate) fn split_plays(&self, start: SplitStart, arrived: u64) {
+        let iv = self.ivars();
+        let mtm = self.mtm();
+        // One motion at a time: one that began since `start` was taken ends first.
+        self.zoom_ends();
+        let Some(newcomer) = self.pane(arrived) else {
+            return;
+        };
+        let after = self.card_frames();
+        let roles = split::transitions(
+            &start.before,
+            &after,
+            split_motion::BORN,
+            split_motion::GONE,
+        );
+        let full = self.full_rect();
+        let corner = if self.carded() {
+            card::corner_pt()
+        } else {
+            0.0
+        };
+        let begin = CACurrentMediaTime();
+        let mut kept = Some(start.parts);
+        let mut stages: Vec<Retained<Stage>> = Vec::new();
+        let mut unseen: Vec<Retained<NSView>> = Vec::new();
+        // The pictures stand over the live views of what was there and under the new pane's:
+        // the new pane joined the container last, so its views are the highest of the flat
+        // area's, and nothing of it is a picture.
+        let anchor: &NSView = &newcomer;
+        for (id, role) in &roles {
+            match *role {
+                Role::Slides { from, to } => {
+                    let shrinks = role.shrinks();
+                    // What shrinks shows what it showed, taken before the layout, and only the
+                    // pane that was split has it; what grows shows what it will, taken now.
+                    let own = match (shrinks, *id == start.target) {
+                        (true, true) => kept.take(),
+                        (true, false) => None,
+                        (false, _) => self.zoom_parts(*id, true),
+                    };
+                    let Some(own) = own else {
+                        continue;
+                    };
+                    let (small, big) = if shrinks { (to, from) } else { (from, to) };
+                    let run = if shrinks { Run::Leaves } else { Run::Arrives };
+                    let edges = Stage::new(mtm, full);
+                    self.addSubview_positioned_relativeTo(
+                        &edges,
+                        NSWindowOrderingMode::Below,
+                        Some(anchor),
+                    );
+                    for (still, hold) in [
+                        (Some(&own.body), Hold::BottomLeft),
+                        (own.head.as_ref(), Hold::TopLeft),
+                        (own.tools.as_ref(), Hold::TopRight),
+                    ] {
+                        if let Some(still) = still {
+                            let ghost = edges.add(still, 0.0);
+                            zoom_motion::travel(
+                                &ghost,
+                                hold.shift(small, big),
+                                run,
+                                begin,
+                                split_motion::SPRING,
+                            );
+                        }
+                    }
+                    zoom_motion::uncover(&edges, from, to, corner, begin, split_motion::SPRING);
+                    unseen.extend(self.zoom_views(*id));
+                    stages.push(edges);
+                }
+                Role::Arrives { from, to } if *id == arrived => {
+                    split_motion::come(anchor, to, from, begin);
+                    if let Some(head) = iv.heads.borrow().iter().find(|head| head.pane() == arrived)
+                    {
+                        let view: &NSView = head;
+                        split_motion::come(view, to, from, begin);
+                    }
+                    // The frame was on its way from the pane that had the focus: it is round the
+                    // new pane now and grows with it.
+                    if iv.framed.get() == Some(arrived)
+                        && !iv.focus_ring.isHidden()
+                        && let Some(layer) = iv.focus_ring.layer()
+                    {
+                        layer.removeAllAnimations();
+                        let ring: &NSView = &iv.focus_ring;
+                        split_motion::come(ring, to, from, begin);
+                    }
+                }
+                Role::Stands | Role::Arrives { .. } | Role::Leaves { .. } => {}
+            }
+        }
+        for view in &unseen {
+            view.setAlphaValue(0.0);
+        }
+        // The window's shade and the lines' divider fill stand at the final places already:
+        // they wait the motion out.
+        if let Some(root) = self.root() {
+            root.hold_shade(split_motion::SPLIT_SECS);
+        }
+        self.hide_backdrop_while_sliding(split_motion::SPLIT_SECS);
+        let round = iv.zoom_round.get() + 1;
+        iv.zoom_round.set(round);
+        iv.zoom_motion.replace(Some(ZoomMotion {
+            round,
+            stages,
+            over_cards: false,
+            unseen,
+            settled: Some(self.pane_frames()),
+        }));
+        let this = self.retain();
+        let ended = RcBlock::new(move |_timer: NonNull<NSTimer>| {
+            // A newer motion took the stage: this one's end is not its end.
+            if this.ivars().zoom_round.get() == round {
+                this.zoom_ends();
+            }
+        });
+        // SAFETY: a one-shot timer on the main run loop with a block that takes it.
+        let _ = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_repeats_block(
+                split_motion::SPLIT_SECS,
+                false,
+                &ended,
+            )
+        };
     }
 
     /// Whether `pane` fills the tab: the flat area's zoomed pane, or a pane of the floating card
@@ -2880,28 +3107,33 @@ impl SplitView {
         backdrop.setHidden(!shown);
     }
 
-    /// Where every pane stands and whether it is a card, **after** settling
-    /// the slide that may still be running: the model values are the end of
+    /// Settles whatever slide is still running on the panes: the model values are the end of
     /// every slide, so they are where the next one starts.
-    fn snapshot(&self) -> Vec<Before> {
+    fn settle_slides(&self) {
         let panes = self.ivars().panes.borrow().clone();
-        let mut out = Vec::with_capacity(panes.len());
         for pane in &panes {
             card::settle(pane, pane.frame_view());
-            out.push(Before {
+        }
+    }
+
+    /// Where every pane stands and whether it is a card, **after** settling
+    /// the slide that may still be running.
+    fn snapshot(&self) -> Vec<Before> {
+        self.settle_slides();
+        let panes = self.ivars().panes.borrow().clone();
+        panes
+            .iter()
+            .map(|pane| Before {
                 id: pane.id(),
                 frame: pane.frame(),
                 card: pane.is_card(),
-            });
-        }
-        out
+            })
+            .collect()
     }
 
     /// Plays the slide of one pane count to the other: every pane's layer from
-    /// where it stood in `before` to where it stands now. The pane in `grows`
-    /// did not exist: it begins as a line along the far edge of the split it
-    /// was made by. Honors Reduce Motion by not playing.
-    fn slide(&self, before: &[Before], grows: Option<(u64, Axis)>, secs: f64) {
+    /// where it stood in `before` to where it stands now. Honors Reduce Motion by not playing.
+    fn slide(&self, before: &[Before], secs: f64) {
         let still = crate::app::delegate(self.mtm()).is_some_and(|app| app.reduce_motion());
         if still {
             return;
@@ -2925,29 +3157,23 @@ impl SplitView {
                 frame.size.width,
                 frame.size.height,
             );
-            let (from, was_card) = match before.iter().find(|b| b.id == pane.id()) {
-                Some(b) => (
-                    Rect::new(
-                        b.frame.origin.x,
-                        b.frame.origin.y,
-                        b.frame.size.width,
-                        b.frame.size.height,
-                    ),
-                    b.card,
-                ),
-                None => match grows {
-                    Some((id, axis)) if id == pane.id() => (split::sliver(to, axis), false),
-                    _ => continue,
-                },
+            let Some(b) = before.iter().find(|b| b.id == pane.id()) else {
+                continue;
             };
+            let from = Rect::new(
+                b.frame.origin.x,
+                b.frame.origin.y,
+                b.frame.size.width,
+                b.frame.size.height,
+            );
             // A pane that stands where it stood has nothing to play.
-            if from == to && was_card == pane.is_card() {
+            if from == to && b.card == pane.is_card() {
                 continue;
             }
             let change = Change {
                 from,
                 to,
-                was_card,
+                was_card: b.card,
                 is_card: pane.is_card(),
             };
             card::slide(pane, pane.frame_view(), &change, secs);
@@ -3035,6 +3261,7 @@ impl SplitView {
         self.restack();
         self.place_ring();
         self.ground_follows();
+        self.end_motion_that_moved();
     }
 
     /// Lays the floating cards out over the flat area: each card's frame, its panes in it, its
@@ -3929,6 +4156,17 @@ struct ZoomParts {
     tools: Option<Still>,
 }
 
+/// What a split's motion starts from ([`SplitView::split_begins`]), taken before the new pane
+/// joins the tree.
+pub(crate) struct SplitStart {
+    /// The pane that was split: the one that shrinks into its half.
+    target: u64,
+    /// Where each pane in view stood, by its card's frame.
+    before: Vec<(u64, Rect)>,
+    /// The target's picture as it stood.
+    parts: ZoomParts,
+}
+
 /// A zoom's motion while it plays.
 struct ZoomMotion {
     round: u64,
@@ -3937,6 +4175,9 @@ struct ZoomMotion {
     over_cards: bool,
     /// The live views that wait unseen under the pictures.
     unseen: Vec<Retained<NSView>>,
+    /// Where every pane stands for the motion to go on: a layout that puts one elsewhere ends
+    /// it. `None` for a zoom, which a layout does not end.
+    settled: Option<Vec<(u64, Rect)>>,
 }
 
 /// A pane as it stood before a layout: the slide starts from it.
@@ -4377,7 +4618,7 @@ mod tests {
     fn the_splits_slide_only_when_the_strip_comes_or_goes() {
         let body = body_of("pub(crate) fn set_cards(");
         assert!(body.contains("self.strip_of(&cards) != self.strip_height()"));
-        assert!(body.contains("self.slide(&before, None, card::MOVE_SECS)"));
+        assert!(body.contains("self.slide(&before, card::MOVE_SECS)"));
         // A pane that is hidden now draws no frames, and one that is opened asks for one.
         assert!(body.contains("self.apply_visibility("));
         // Opening a card from its capsule takes the same road.
@@ -4408,7 +4649,7 @@ mod tests {
             .expect(body);
         let snapshot = body.find("self.snapshot()").expect(body);
         let slide = body
-            .find("self.slide(&before, None, card::MOVE_SECS)")
+            .find("self.slide(&before, card::MOVE_SECS)")
             .expect(body);
         assert!(
             strip < snapshot && snapshot < stored && laid < slide,
@@ -4545,7 +4786,32 @@ mod tests {
         assert!(plays.contains("zoom_round.get() == round"));
         let begins = body_of("pub(crate) fn zoom_begins(");
         assert!(begins.contains("self.zoom_ends()"));
-        assert!(begins.contains("app.reduce_motion()"));
+        assert!(begins.contains("self.still()"));
+        assert!(body_of("fn still(").contains("app.reduce_motion()"));
+    }
+
+    #[test]
+    fn a_splits_motion_is_one_at_a_time_ends_with_a_move_and_stands_under_the_newcomer() {
+        let begins = body_of("pub(crate) fn split_begins(");
+        // The motion that still plays ends where it was going, by the same gate as the zoom's.
+        assert!(begins.contains("self.zoom_ends()"), "{begins}");
+        assert!(begins.contains("self.still()"), "{begins}");
+        assert!(body_of("fn still(").contains("app.reduce_motion()"));
+        let plays = body_of("pub(crate) fn split_plays(");
+        assert!(plays.contains("self.zoom_ends()"), "{plays}");
+        assert!(plays.contains("zoom_round.get() == round"), "{plays}");
+        assert!(plays.contains("split_motion::SPLIT_SECS"), "{plays}");
+        // The pictures stand over the old pane's live views and under the newcomer's: the
+        // newcomer is a view of the container that has no picture.
+        assert!(plays.contains("NSWindowOrderingMode::Below"), "{plays}");
+        // A layout that moves a pane ends the motion; one that moves none does not.
+        let layout = body_of("pub(crate) fn layout_panes(");
+        assert!(layout.contains("self.end_motion_that_moved()"), "{layout}");
+        let moved = body_of("fn end_motion_that_moved(");
+        assert!(moved.contains("self.pane_frames()"), "{moved}");
+        assert!(moved.contains("self.zoom_ends()"), "{moved}");
+        // The old one-to-two slide and its sliver are gone: a split plays this motion alone.
+        assert!(!body_of("pub(crate) fn insert(").contains("self.slide("));
     }
 
     #[test]
