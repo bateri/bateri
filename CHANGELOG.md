@@ -12,6 +12,10 @@ of every installed copy. A version without a section is not released.
 
 ## [Unreleased]
 
+### Changed
+
+- **A floating pane without the keyboard has an edge.** A thin line now runs round it, so it no longer melts into the pane under it on a light theme.
+
 ### Fixed
 
 - **Server panes show their terminals again after an update.** Since 0.34 a pane that showed a server's terminal could come back as the shell on your Mac, while the programs on the server kept running out of sight.

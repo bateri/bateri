@@ -1059,6 +1059,32 @@ pub(crate) fn footing(dark: bool, focused: bool) -> Footing {
     }
 }
 
+/// The theme's ink as sRGB bytes: its default foreground.
+pub(crate) fn ink_of(theme: &Theme) -> [u8; 3] {
+    let ink = theme.foreground;
+    [(ink >> 16) as u8, (ink >> 8) as u8, ink as u8]
+}
+
+/// How much of the theme's ink the line round a floating card at rest is. A floating card's
+/// ground is the ground of the pane under it, and on a light theme its footing alone leaves its
+/// sides and top with no edge the eye can find; the focused card has the focus frame.
+const REST_EDGE: f64 = 0.22;
+
+/// The footing a floating card stands on: a card's own ([`footing`]), and at rest its cut is a
+/// line a point wide in the theme's ink (`ink`), so the card is told from the pane under it.
+/// Without an ink (the window's shade, whose cards are panes on a ground of another tone) it is
+/// the card's own.
+pub(crate) fn floating_footing(dark: bool, focused: bool, ink: Option<[u8; 3]>) -> Footing {
+    let own = footing(dark, focused);
+    match ink {
+        Some(ink) if !focused => Footing {
+            cut: (FRAME_PT, ink, REST_EDGE),
+            ..own
+        },
+        _ => own,
+    }
+}
+
 impl Footing {
     /// The stretch of the shadow's reach that runs out to nothing, as `(from, to)` points off the
     /// caster's edge: the last quarter of the blur, ending a little short of it. `None` for a blur
@@ -1414,6 +1440,9 @@ pub(crate) struct ShadeIvars {
     /// without it the line would show the footing's caster, the fill that casts the shadow and
     /// is meant to be hidden.
     plate: Cell<Option<[u8; 3]>>,
+    /// The theme's ink, for the line round a floating card at rest ([`floating_footing`]); none
+    /// for the window's shade.
+    ink: Cell<Option<[u8; 3]>>,
 }
 
 define_class!(
@@ -1453,6 +1482,7 @@ impl Shade {
             dark: Cell::new(true),
             layers: RefCell::new(Vec::new()),
             plate: Cell::new(None),
+            ink: Cell::new(None),
         });
         // SAFETY: `initWithFrame:` is NSView's designated initializer and the
         // ivars are set.
@@ -1477,6 +1507,14 @@ impl Shade {
     /// only when it changed.
     pub(crate) fn set_plate(&self, tone: Option<[u8; 3]>) {
         if self.ivars().plate.replace(tone) != tone {
+            self.lay();
+        }
+    }
+
+    /// The ink a floating card at rest is edged in (`Theme::foreground`; the floating cards'
+    /// shades), or none; laid again only when it changed.
+    pub(crate) fn set_ink(&self, ink: Option<[u8; 3]>) {
+        if self.ivars().ink.replace(ink) != ink {
             self.lay();
         }
     }
@@ -1514,7 +1552,7 @@ impl Shade {
                 layers.push(layer);
             }
             let layer = &layers[index];
-            let footing = footing(dark, *focused);
+            let footing = floating_footing(dark, *focused, iv.ink.get());
             let slices = Slices::of(&footing, corner, rect.size);
             let picture = footing_picture(footing, corner, &slices, scale);
             layer.setContentsScale(scale);
@@ -1795,6 +1833,27 @@ mod tests {
         on_retina_of(window, || {
             draw_footing(NSRect::new(NSPoint::new(margin, margin), card), footing);
         })
+    }
+
+    #[test]
+    fn a_floating_card_at_rest_is_edged_in_the_themes_ink() {
+        let ink = [36, 38, 44];
+        for dark in [false, true] {
+            let own = footing(dark, false);
+            let rest = floating_footing(dark, false, Some(ink));
+            assert_eq!(rest.cut, (FRAME_PT, ink, REST_EDGE));
+            // Only the cut: the shadow under it is the card's own.
+            assert_eq!(
+                Footing {
+                    cut: own.cut,
+                    ..rest
+                },
+                own
+            );
+            // The focused card has the focus frame, and the window's shade has no ink.
+            assert_eq!(floating_footing(dark, true, Some(ink)), footing(dark, true));
+            assert_eq!(floating_footing(dark, false, None), own);
+        }
     }
 
     #[test]

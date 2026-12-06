@@ -2676,6 +2676,7 @@ impl SplitView {
         for shade in self.ivars().shades.borrow().iter() {
             shade.paint(theme);
             shade.set_plate(Some(theme.separator_srgb()));
+            shade.set_ink(Some(card::ink_of(theme)));
         }
         self.place_ring();
     }
@@ -3059,6 +3060,7 @@ impl SplitView {
                 if let Some(theme) = &theme {
                     shade.paint(theme);
                     shade.set_plate(Some(theme.separator_srgb()));
+                    shade.set_ink(Some(card::ink_of(theme)));
                 }
                 self.addSubview(&shade);
                 shades.push(shade);
