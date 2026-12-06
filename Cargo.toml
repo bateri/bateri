@@ -338,6 +338,12 @@ alacritty_terminal = { git = "https://github.com/bateri/kablo", rev = "866ac384d
 debug = "line-tables-only"
 split-debuginfo = "off"
 
+# Dependencies carry no debug info at all: with split debug info off on macOS theirs never
+# reaches a binary, so it was only compiled and stored. Measured on pencere's test build (the
+# same sandbox, engine and code generator): a clean build 7% smaller and 5% cheaper.
+[profile.dev.package."*"]
+debug = false
+
 # A page module is compiled to machine code when its page opens, by the sandbox's code
 # generator; built without optimization (a debug build) that takes seconds and the page is
 # not there while it does. The generator and what feeds it are optimized in the development
