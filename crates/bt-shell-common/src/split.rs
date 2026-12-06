@@ -3460,6 +3460,54 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_pane_beside_a_subtree_moves_every_pane_of_the_subtree_and_none_besides() {
+        // Top: 4. Below it: 1 beside a column of 2 over 3. Closing 1 gives its room to the
+        // column: both of its panes grow together and 4 stays where it is.
+        let mut tree = Tree::Leaf(4);
+        assert!(tree.split(4, Axis::Vertical, 1));
+        assert!(tree.split(1, Axis::Horizontal, 2));
+        assert!(tree.split(2, Axis::Vertical, 3));
+        let before = frames(&tree);
+        assert!(matches!(tree.remove(1), Removal::Removed { .. }));
+        let after = frames(&tree);
+        let roles = transitions(&before, &after, 0.85, 0.9);
+        let role = |id: u64| {
+            roles
+                .iter()
+                .find(|(pane, _)| *pane == id)
+                .expect("a role")
+                .1
+        };
+        assert_eq!(role(4), Role::Stands);
+        for id in [2, 3] {
+            let Role::Slides { from, to } = role(id) else {
+                panic!("{id}: {roles:?}");
+            };
+            // The column took the closed pane's room: wider, as tall as before.
+            assert!(to.width > from.width + 1.0, "{id}");
+            assert!((to.height - from.height).abs() < 1e-9, "{id}");
+            // Growing, it shows what it will be, not what it was.
+            assert!(!role(id).shrinks(), "{id}");
+        }
+        assert!(matches!(role(1), Role::Leaves { .. }));
+        assert_eq!(roles.len(), 4);
+        // The ones that stay come first, in the layout's order, and the one that left last.
+        assert_eq!(roles.last().map(|(id, _)| *id), Some(1));
+    }
+
+    #[test]
+    fn a_layout_that_changed_nothing_has_every_pane_standing() {
+        let mut tree = Tree::Leaf(1);
+        assert!(tree.split(1, Axis::Horizontal, 2));
+        let frames = frames(&tree);
+        assert!(
+            transitions(&frames, &frames, 0.85, 0.9)
+                .iter()
+                .all(|(_, role)| *role == Role::Stands)
+        );
+    }
+
+    #[test]
     fn a_subtrees_minimum_is_the_trees_own_arithmetic() {
         let min = min_100_by_60;
         let room = room_in(1000.0, 600.0, Spacing::DIVIDED, &min);

@@ -581,6 +581,9 @@ pub(crate) struct TabIvars {
     /// told apart by pane for the summary card's map. `unseen` is the tab's memory and outlives
     /// a pane that closes with its tick on it; these go with their pane.
     ends: RefCell<Vec<(u64, Unseen)>>,
+    /// Whether a closing is going on of a pane's inspector, inside the closing of the pane: the
+    /// pane's closing plays the motion, an inspector's does not.
+    inside_close: Cell<bool>,
 }
 
 define_class!(
@@ -632,6 +635,7 @@ impl TerminalTab {
             unseen: Cell::new(Unseen::default()),
             tallies: RefCell::new(Vec::new()),
             ends: RefCell::new(Vec::new()),
+            inside_close: Cell::new(false),
         });
         // SAFETY: NSObject's init takes no arguments and the ivars are set.
         unsafe { msg_send![super(this), init] }
@@ -1766,12 +1770,21 @@ impl TerminalTab {
             return;
         };
         // The inspectors of the pane go first, before it leaves its place: a card of theirs that
-        // stood beside the last pane of the flat area would take the area when it went.
+        // stood beside the last pane of the flat area would take the area when it went. Theirs
+        // is a closing inside this one: only the outermost plays the motion.
+        let inside = self.ivars().inside_close.replace(true);
         for inspector in crate::inspector::inspectors_of(id) {
             if container.pane(inspector).is_some() {
                 self.close_pane(inspector);
             }
         }
+        self.ivars().inside_close.set(inside);
+        // What the motion starts from is taken while the panes stand as they did.
+        let start = if inside {
+            None
+        } else {
+            container.close_begins(id)
+        };
         let handover = self.handover(id);
         let floating = container.floating(id);
         match container.remove_pane(id) {
@@ -1806,6 +1819,13 @@ impl TerminalTab {
                 if let Some(app) = app::delegate(self.mtm()) {
                     app.refresh_dock_tile();
                     app.layout_changed();
+                }
+                // Last: the panes stand as they will, the keyboard is with the one that has it
+                // and the pane is gone.
+                if matches!(gone, Gone::Closed { .. })
+                    && let Some(start) = start
+                {
+                    container.close_plays(start);
                 }
             }
         }
@@ -3175,5 +3195,47 @@ mod tests {
             .expect("switch")..];
         let switch = &switch[..switch.find("\n    }\n").expect("its end")];
         assert!(switch.contains("zoom_ends()"), "{switch}");
+    }
+
+    /// A closing's motion is taken before the pane leaves the tree and plays after everything,
+    /// once, by the outermost closing: the terminal a server keeps and the pane's own end do not
+    /// wait for it and do not depend on it. A source scan, because a tab needs a window server.
+    #[test]
+    fn a_closing_takes_its_start_before_the_pane_leaves_and_plays_after_everything() {
+        let tab = include_str!("tab.rs");
+        let tab = &tab[..tab.find("#[cfg(test)]").unwrap_or(tab.len())];
+        let at = tab
+            .find("    pub(crate) fn close_pane(")
+            .expect("close_pane");
+        let body = &tab[at..at + tab[at..].find("\n    }\n").expect("its end")];
+        let place = |word: &str| body.find(word).unwrap_or_else(|| panic!("{word}: {body}"));
+        let inspectors = place("crate::inspector::inspectors_of(id)");
+        let begins = place("container.close_begins(id)");
+        let removed = place("container.remove_pane(id)");
+        assert!(inspectors < begins && begins < removed, "{body}");
+        // An inspector's closing, inside this one, plays nothing: the outermost plays.
+        assert!(
+            place("let inside = self.ivars().inside_close.replace(true)") < inspectors,
+            "{body}"
+        );
+        assert!(body.contains("if inside {\n            None"), "{body}");
+        // The pane ends, and the terminal a server keeps with it, before the motion plays and
+        // whether it plays or not: neither is inside the motion's `if`.
+        let plays = place("container.close_plays(start)");
+        let motion = place("if matches!(gone, Gone::Closed { .. })");
+        for step in [
+            "pane.end_kept_terminal()",
+            "pane.begin_close()",
+            "container.detach(id)",
+        ] {
+            assert!(place(step) < motion && motion < plays, "{step}: {body}");
+        }
+        // The last step of the arm, and only for a pane that closed (a card that comes down
+        // whole plays nothing).
+        let rest = &body[plays + "container.close_plays(start);".len()..];
+        assert!(
+            rest.chars().all(|c| c.is_whitespace() || c == '}'),
+            "{rest:?}"
+        );
     }
 }

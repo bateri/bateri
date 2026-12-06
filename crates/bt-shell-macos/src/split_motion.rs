@@ -11,7 +11,8 @@
 //! opens is live**: its views — the pane, its header and the focus frame — stay where they
 //! will stand and play a scale and an opacity on their own layers, about one middle ([`come`]),
 //! so the first prompt and the first letter typed show while it grows. The pane that closes is a
-//! picture on a stage of its own, under the others, that shrinks and fades.
+//! picture on a stage of its own, under the others, that shrinks and fades ([`go`]); the focus
+//! frame walks from the place it had to the one it has ([`walk`]).
 //!
 //! **One clock.** Every part is on the same spring ([`SPRING`], the cursor's family: ω = 30,
 //! critically damped, so it starts slowly and rests without passing its place) from the same
@@ -117,6 +118,98 @@ fn play(
         animation.setToValue(Some(to));
     }
     zoom_motion::timed_live(&animation, layer, begin, SPRING);
+    layer.addAnimation_forKey(&animation, Some(key));
+}
+
+/// Plays the stage `ghost` — a picture of a pane that closes, that covers the container —: from
+/// the pane's place `card` to [`GONE`] of its size about the same middle, and clear, over
+/// [`SPRING`] from `begin`. The ends are held: the picture goes with its stage. `full` is what
+/// the stage covers.
+pub(crate) fn go(ghost: &NSView, card: Rect, full: Rect, begin: f64) {
+    let Some(layer) = ghost.layer() else {
+        return;
+    };
+    let small = card.shrunk(GONE);
+    if let Some(end) = card::fitted(&layer, card::mapped(full, card, small), full) {
+        // SAFETY: plain `NSValue`s around `CATransform3D` values, nothing retained or borrowed.
+        let (from, to) = unsafe {
+            (
+                NSValue::valueWithCATransform3D(card::IDENTITY),
+                NSValue::valueWithCATransform3D(end),
+            )
+        };
+        held(
+            &layer,
+            ns_string!("transform"),
+            &from,
+            &to,
+            ns_string!("bateri.split.go"),
+            begin,
+        );
+    }
+    held(
+        &layer,
+        ns_string!("opacity"),
+        &NSNumber::numberWithDouble(1.0),
+        &NSNumber::numberWithDouble(0.0),
+        ns_string!("bateri.split.go.fade"),
+        begin,
+    );
+}
+
+/// Plays the live `view` from the frame `from` it had to the one it has now, over [`SPRING`]
+/// from `begin`: the focus frame going with the panes whose edges move. A view that stands where
+/// it stood, or that no transform lands on (`card::fitted`), plays nothing.
+pub(crate) fn walk(view: &NSView, from: Rect, begin: f64) {
+    let Some(layer) = view.layer() else {
+        return;
+    };
+    let frame = view.frame();
+    let to = Rect::new(
+        frame.origin.x,
+        frame.origin.y,
+        frame.size.width,
+        frame.size.height,
+    );
+    if from.is_near(to) {
+        return;
+    }
+    if let Some(start) = card::fitted(&layer, from, to) {
+        // SAFETY: plain `NSValue`s around `CATransform3D` values, nothing retained or borrowed.
+        let (was, is) = unsafe {
+            (
+                NSValue::valueWithCATransform3D(start),
+                NSValue::valueWithCATransform3D(card::IDENTITY),
+            )
+        };
+        play(
+            &layer,
+            ns_string!("transform"),
+            &was,
+            &is,
+            ns_string!("bateri.split"),
+            begin,
+        );
+    }
+}
+
+/// [`play`] on a picture: both ends held, so it shows neither before it starts nor after it
+/// ends what it is not.
+fn held(
+    layer: &CALayer,
+    key_path: &objc2_foundation::NSString,
+    from: &objc2::runtime::AnyObject,
+    to: &objc2::runtime::AnyObject,
+    key: &objc2_foundation::NSString,
+    begin: f64,
+) {
+    let animation = zoom_motion::animation_of(key_path, SPRING);
+    // SAFETY: as in [`play`].
+    unsafe {
+        animation.setFromValue(Some(from));
+        animation.setToValue(Some(to));
+    }
+    zoom_motion::timed(&animation, layer, begin, SPRING);
     layer.addAnimation_forKey(&animation, Some(key));
 }
 
