@@ -14,20 +14,17 @@ of every installed copy. A version without a section is not released.
 
 ### Added
 
-- **`bateri ls` says what the program in a pane is doing.** A `STATUS` column (`working`, `blocked`, `done`, `error`, `idle`) and, with `--json`, the program's records, its title and its last reply.
-- **`bateri events` tells you what changes in bateri**, one line each (`--json` for a program): the windows, tabs and panes, what a program in a terminal reports (working, waiting for you, done), bells, notifications, commands that end, and where the keyboard goes. A program reads this instead of asking `bateri ls` again and again.
-- **`bateri ls` at the `full` level lists the terminals of your other machines**, each by its address such as `p1@rasp`, with what runs in it and where.
+- **`bateri ls` shows what each program is doing** (working, waiting for you, done). At the `full` level it also lists your other machines' terminals, such as `p1@rasp`.
+- **`bateri events`** tells a program what changes in bateri as it happens: windows, tabs, panes, where the keyboard is, and what the program in a terminal reports.
 
 ### Changed
 
 - **Splits open and close smoothly.** A new pane fades and grows into place while the panes beside it glide over to make room, and closing one plays the same in reverse. Reduce Motion turns it off.
 - **Floating panes are easier to see.** A floating pane you are not typing in now has a thin outline, so it no longer blends into the pane behind it.
-- **`bateri ls` marks a pane that shows a view** with `(view)` in its layout, as its table already did.
 
 ### Fixed
 
-- **`bateri events` hears of a terminal started on another machine.** At the `full` level a terminal a program starts on a server (`kablo new` there, or an agent's `bateri tab`) was told only when something else made bateri ask that server; the server's list is now asked every ten seconds while `bateri events` is open.
-- **`bateri ls` puts a floating pane in its tab.** A terminal shown only in a floating pane was listed as in no tab (`placed: "list"`, `tab: null`); it now names its window and tab like any other pane, and `bateri events` tells it the same.
+- **`bateri ls` lists a floating pane under its tab.** It used to show it as belonging to no tab.
 - **Server panes show their terminals again after an update.** Since 0.34 a pane that showed a server's terminal could come back as the shell on your Mac, while the programs on the server kept running out of sight.
 
 ## [0.35.0] - 2026-12-02
