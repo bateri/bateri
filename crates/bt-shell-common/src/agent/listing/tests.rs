@@ -1554,6 +1554,48 @@ fn a_card_that_is_a_terminal_of_another_machine_seen_by_the_level_is_marked_too(
     assert!(!card.keys().contains(&"on_screen"), "{card:?}");
 }
 
+#[test]
+fn a_terminal_in_a_floating_card_is_in_its_tab_like_one_in_the_flat_area() {
+    // p4 is flat, p9 floats and p10 is a capsule; each is on a tab of the window, so each row
+    // says the tab (a pane in a card was told `list` and no tab).
+    let mut scene = floated(vec![card_of(&leaf(3), false), card_of(&leaf(4), true)]);
+    scene.terminals = vec![
+        row(status("p4", "zsh")),
+        row(status("p9", "zsh")),
+        row(status("p10", "zsh")),
+    ];
+    let parsed = Json::parse(&scene.json());
+    for id in ["p4", "p9", "p10"] {
+        let row = row_of(parsed.get("terminals").items(), id);
+        assert_eq!(row.get("placed").string(), "tab", "{id}: {row:?}");
+        assert_eq!(row.get("window").string(), "w1", "{id}");
+        assert_eq!(row.get("tab").string(), "t3", "{id}");
+    }
+    let text = scene.text(NOW);
+    for id in ["p4", "p9", "p10"] {
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(id) && line.contains("zsh"))
+            .unwrap_or_else(|| panic!("{id}: {text}"));
+        assert!(line.contains("t3"), "{line}");
+    }
+    // Another machine's terminal in a card is in the tab as well.
+    let mut scene = floated(vec![Card {
+        tree: Node::Pane(Pane::Remote {
+            machine: "prod".to_owned(),
+            name: Some("p9".to_owned()),
+        }),
+        minimized: false,
+    }]);
+    let mut remote = row(status("p9", "claude"));
+    remote.machine = Some("prod".to_owned());
+    scene.terminals = vec![remote];
+    let parsed = Json::parse(&scene.json());
+    let row = row_of(parsed.get("terminals").items(), "p9@prod");
+    assert_eq!(row.get("placed").string(), "tab", "{row:?}");
+    assert_eq!(row.get("tab").string(), "t3");
+}
+
 /// `scene()` with the marks of its terminals: the view each pane shows and the order the keyboard
 /// has been in them.
 fn marked(marks: &[(&str, Marks)]) -> Scene {

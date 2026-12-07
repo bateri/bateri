@@ -26,6 +26,7 @@ of every installed copy. A version without a section is not released.
 
 ### Fixed
 
+- **`bateri ls` puts a floating pane in its tab.** A terminal shown only in a floating pane was listed as in no tab (`placed: "list"`, `tab: null`); it now names its window and tab like any other pane, and `bateri events` tells it the same.
 - **Server panes show their terminals again after an update.** Since 0.34 a pane that showed a server's terminal could come back as the shell on your Mac, while the programs on the server kept running out of sight.
 
 ## [0.35.0] - 2026-12-02

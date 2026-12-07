@@ -295,6 +295,11 @@ fn the_tab_that_is_selected_and_the_layout_are_told_apart() {
         line.contains("\"floating\":true") && line.contains("\"on_screen\":false"),
         "a card of a tab that is not shown: {line}"
     );
+    // It stands in the tab as `ls` says of it: placed in a tab, which tab named.
+    assert!(
+        line.contains("\"placed\":\"tab\"") && !line.contains("\"tab\":null"),
+        "a pane in a card is in its tab: {line}"
+    );
 }
 
 #[test]

@@ -25,8 +25,9 @@
 //! - **A pane** is told by where its terminal stands (`pane_placed`, with the window, group and
 //!   tab, whether it is on screen, floating or a capsule) and by `pane_closed` when it has none
 //!   (the terminal is waiting, in the list, or gone). A terminal whose pane is in a floating card
-//!   has its `placed` as `ls` says it (`list`) and `floating` true. A window whose selected tab is
-//!   one this level cannot see says `tab_selected` with no tab.
+//!   is placed in its tab as `ls` says it (`placed` `tab`, the window, group and tab named) and
+//!   `floating` true. A window whose selected tab is one this level cannot see says
+//!   `tab_selected` with no tab.
 //! - **What counts.** The bell, the notifications and the commands that ended are counters the
 //!   server keeps: the first reading of one is where it starts from, and only an increase after it
 //!   is an event (`bell`, `notification`, `command_ended`, with how many there were in between,
@@ -696,10 +697,10 @@ fn nowhere() -> Fields {
     ])
 }
 
-/// Whether a placement is of a terminal that has a pane: one in a tab's flat area, or one of a card.
+/// Whether a placement is of a terminal that has a pane: one in a tab's flat area, or one of a card
+/// (`ls` says `tab` of both).
 fn holds_pane(placement: &Fields) -> bool {
     placement.get("placed").map(String::as_str) == Some("\"tab\"")
-        || placement.get("floating").map(String::as_str) == Some("true")
 }
 
 fn kind_word(kind: &'static str, fresh: bool, gone: bool) -> &'static str {

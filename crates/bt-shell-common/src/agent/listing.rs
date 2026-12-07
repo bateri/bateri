@@ -218,6 +218,12 @@ pub struct Tab {
 }
 
 impl Tab {
+    /// Every tree of the tab: the flat area's, then each floating card's. A pane in a card is as
+    /// much in its tab as one in the flat area (`ls` marks it floating in the tree).
+    fn panes(&self) -> impl Iterator<Item = &Node> {
+        std::iter::once(&self.tree).chain(self.cards.iter().map(|card| &card.tree))
+    }
+
     /// Nothing in it is a terminal of this server.
     pub(super) fn elsewhere(&self) -> bool {
         let none = Node::Pane(Pane::Elsewhere);
@@ -534,9 +540,13 @@ impl Scene {
         let windows = self.windows.as_ref()?;
         windows.iter().find_map(|window| {
             window.tabs.iter().find_map(|tab| {
-                let mut found = Vec::new();
-                tab.tree.terminals(&mut found);
-                found.contains(&terminal).then_some((window, tab))
+                tab.panes()
+                    .any(|node| {
+                        let mut found = Vec::new();
+                        node.terminals(&mut found);
+                        found.contains(&terminal)
+                    })
+                    .then_some((window, tab))
             })
         })
     }
@@ -549,10 +559,12 @@ impl Scene {
         let windows = self.windows.as_ref()?;
         windows.iter().find_map(|window| {
             window.tabs.iter().find_map(|tab| {
-                let mut found = Vec::new();
-                tab.tree.remotes(&mut found);
-                found
-                    .contains(&(machine, row.status.id.as_str()))
+                tab.panes()
+                    .any(|node| {
+                        let mut found = Vec::new();
+                        node.remotes(&mut found);
+                        found.contains(&(machine, row.status.id.as_str()))
+                    })
                     .then_some((window, tab))
             })
         })
