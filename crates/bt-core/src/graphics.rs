@@ -986,6 +986,14 @@ pub(crate) trait Sink: Send + Sync {
     /// drawn by the renderer.
     fn pointer_changed(&self);
 
+    /// The terminal moved to (`true`) or from the alternate screen: a program
+    /// took it or gave it back (DECSET 1049), or a reset left it. Said by the
+    /// wrapper at the move, with the terminal locked, so the session knows the
+    /// screen the stream left without reading `Term` and without a frame
+    /// ([`crate::Session::on_alternate_screen`]). A stream with no session
+    /// behind it lets it go.
+    fn screen_moved(&self, _alternate: bool) {}
+
     /// A program is about to take the alternate screen: the newest block on the screen it
     /// leaves, with its command's text (`None` when nothing anchored is there). The command
     /// memory ([`crate::history`]) keeps it, because once the screen is taken the rows are out of

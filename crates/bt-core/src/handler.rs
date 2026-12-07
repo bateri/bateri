@@ -404,8 +404,9 @@ impl<'a, U: EventListener> ClusterHandler<'a, U> {
         self.term.clear_screen(mode);
     }
 
-    /// Runs a private mode change and drops the alternate screen's images
-    /// when it moved to or from that screen.
+    /// Runs a private mode change and, when it moved to or from the alternate
+    /// screen, drops that screen's images, shows the pointer of the screen
+    /// now in front and tells the session which screen it is on.
     fn switching_screens(&mut self, change: impl FnOnce(&mut Term<U>)) {
         *self.last_input = false;
         let before = self.on_alternate_screen();
@@ -417,6 +418,7 @@ impl<'a, U: EventListener> ClusterHandler<'a, U> {
             if graphics.pointer().show(!before) {
                 graphics.pointer_changed();
             }
+            graphics.screen_moved(!before);
         }
     }
 
@@ -795,7 +797,14 @@ impl<U: EventListener> Handler for ClusterHandler<'_, U> {
         {
             graphics.pointer_changed();
         }
+        // A reset leaves the alternate screen (alacritty swaps the grids back).
+        let before = self.on_alternate_screen();
         self.term.reset_state();
+        if let Some(graphics) = self.graphics
+            && self.on_alternate_screen() != before
+        {
+            graphics.screen_moved(!before);
+        }
     }
 
     /// The kitty keyboard protocol's `CSI > flags u`: every flag the program

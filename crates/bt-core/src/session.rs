@@ -880,7 +880,9 @@ pub struct Activity {
     /// How many commands ended with `0` — the local shell's (our identified
     /// `D`) and our remote shell's. A count that only grows: the reader
     /// compares it with the one it saw last, so a command that started and
-    /// ended between two looks is not missed.
+    /// ended between two looks is not missed. What ended in the past of a
+    /// terminal shown again ([`Silence`]) is not counted: it ended before this
+    /// bateri was there, and is no news.
     pub finished: u64,
     /// How many ended with another code. A `D` whose code could not be read
     /// counts in neither — unknown is not drawn.
@@ -2242,6 +2244,13 @@ struct AdapterInner {
     /// ([`Session::pointer_shape`]). Unlike `modes` no replay carries
     /// them — the module says why.
     pointer: PointerShapes,
+    /// Whether the terminal is on the alternate screen **now**, as the stream left it: the
+    /// wrapper says each move with the terminal locked ([`graphics::Sink::screen_moved`]), and
+    /// the session's birth sets the screen its replay left. What a program in the pane does is
+    /// read from this ([`Session::on_alternate_screen`]), never from what the last frame drew
+    /// ([`Session::alt_screen`]): a tab that is not on screen draws no frame, nor does a pane
+    /// that shows a page.
+    on_alternate: AtomicBool,
 }
 
 impl Adapter {
@@ -2280,6 +2289,7 @@ impl Adapter {
             graphics: Hub::new(),
             modes: KeptModes::default(),
             pointer: PointerShapes::default(),
+            on_alternate: AtomicBool::new(false),
         }))
     }
 
@@ -2359,6 +2369,14 @@ impl graphics::Sink for Adapter {
 
     fn pointer_changed(&self) {
         self.0.wake.pointer_changed();
+    }
+
+    /// Kept for [`Session::on_alternate_screen`] and told on a move. In the past of a terminal
+    /// shown again too ([`Wake::screen_changed`] says why): a move is state, not news.
+    fn screen_moved(&self, alternate: bool) {
+        if self.0.on_alternate.swap(alternate, Ordering::AcqRel) != alternate {
+            self.0.wake.screen_changed();
+        }
     }
 }
 
@@ -2853,7 +2871,16 @@ impl io::Read for TappedPty {
                 return;
             }
             let answers = key_gen.load(Ordering::Acquire);
-            let outcome = lock(&self.shell).apply_scan_answering(event, answers);
+            // What the past ends is no news: taken as seen in the very turn that counts it
+            // ([`ShellLog::apply_past_scan`]), before the news below wakes any reader.
+            let outcome = {
+                let mut log = lock(&self.shell);
+                if past {
+                    log.apply_past_scan(event, answers)
+                } else {
+                    log.apply_scan_answering(event, answers)
+                }
+            };
             if outcome.title {
                 wake.title_changed();
             }
@@ -3074,9 +3101,11 @@ pub struct Stream {
 /// ([`AdapterInner::muted`]): the questions in them are not answered — the program was told
 /// long ago, or has stopped waiting —, a copy to the clipboard or a notification is not repeated, the
 /// view protocol's frames are not answered, and a command that started or ended then raises no
-/// edge for the tab to show and ends no program's view (the restart a program is offered before
-/// the past is read is for the program in front now). The bytes after are the program's now, in
-/// every way.
+/// edge for the tab to show, is no end the tab counts as news ([`Activity::finished`]) and ends no
+/// program's view (the restart a program is offered before the past is read is for the program
+/// in front now). What the past leaves is state all the same — the screen, the blocks, the phase,
+/// what a program reported, and the screen it left is told ([`Wake::screen_changed`]). The bytes
+/// after are the program's now, in every way.
 ///
 /// The feeder (the owner of the stream's other end, which knows from the server how far the
 /// questions were answered) writes the position **before** the bytes it covers, and closes the
@@ -5487,9 +5516,12 @@ pub struct Session {
     ///
     /// **It means "the state in the last frame"**, not "right now" — and this is
     /// not a deficiency, it is what is wanted: its consumer must keep the grid
-    /// height consistent with that frame's `content_rows`. It cannot stay stale,
-    /// because the `?1049h`/`l` bytes produce a `Wakeup` like every read round
-    /// (`alacritty_terminal`'s `pty_read`) and a content frame follows.
+    /// height consistent with that frame's `content_rows`. It does not stay stale
+    /// while the pane draws, because the `?1049h`/`l` bytes produce a `Wakeup`
+    /// like every read round (`alacritty_terminal`'s `pty_read`) and a content
+    /// frame follows; a pane that draws none (a tab not on screen, a page) keeps
+    /// the old value, which is why "right now" is kept apart
+    /// ([`AdapterInner::on_alternate`]).
     alt_screen: AtomicBool,
     /// Whether the dock owns the caret — the state **in the last frame**
     /// ([`Cursor::caret_in_dock`]), the value [`Session::frame`] publishes.
@@ -6109,10 +6141,16 @@ impl Session {
                 bytes,
             );
         }
-        // The screen the replay left, published at birth rather than left to
-        // the first content frame, because a tab in the background draws none
-        // and its ring reads this ([`Session::alt_screen`]).
+        // The screen the replay left: the first value of both screens the
+        // session publishes — the one the stream left, which the wrapper keeps
+        // from here on ([`Session::on_alternate_screen`]; the replay above has
+        // no sink to tell it), and the frame's, which the content frames write
+        // ([`Session::alt_screen`]).
         let alt_at_birth = term.lock().mode().contains(TermMode::ALT_SCREEN);
+        adapter
+            .0
+            .on_alternate
+            .store(alt_at_birth, Ordering::Release);
 
         let mut event_loop = EventLoop::new(
             Arc::clone(&term),
@@ -6516,6 +6554,15 @@ impl Session {
         // anchor collection would not suffice, the anchor-less window's fallback
         // (below) would paint the whole screen.
         let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
+        // The screen kept beside `Term` for whoever asks without a frame
+        // ([`Session::on_alternate_screen`]) is `Term`'s own under this lock: every
+        // move is said while the lock is held. A way to move the screen that does
+        // not say so is caught here, by every test that draws a frame.
+        debug_assert_eq!(
+            self.adapter.0.on_alternate.load(Ordering::Acquire),
+            alt_screen,
+            "the screen was moved without telling the session"
+        );
         // The flag passes to the boundary's other side **from here** too
         // ([`Session::alt_screen`]): we already have the lock and the value read is
         // exactly the value consistent with this frame's `content_rows`. A second
@@ -9223,7 +9270,10 @@ impl Session {
             (shell.history_cut(), shell.saved_stripes())
         };
         let mut term = self.term.lock();
-        history_of(&mut term, cut, &stripes)
+        let history = history_of(&mut term, cut, &stripes);
+        // `history_of` left the alternate screen for good; the screen kept beside `Term` says so.
+        graphics::Sink::screen_moved(&self.adapter, false);
+        history
     }
 }
 
@@ -10224,10 +10274,11 @@ impl Session {
     ///
     pub fn activity(&self) -> Activity {
         let log = lock(&self.shell);
+        let results = log.results();
         Activity {
             running: log.running_for(),
-            finished: log.ends.ok.wrapping_add(log.program.done()),
-            failed: log.ends.failed.wrapping_add(log.program.failed()),
+            finished: results.ok,
+            failed: results.failed,
             program: log.program.activity(Instant::now()),
         }
     }
@@ -10503,11 +10554,15 @@ impl Session {
         !fresh.local.ids.is_empty() || fresh.remote.is_some_and(|(_, walk)| !walk.ids.is_empty())
     }
 
-    /// Whether a program holds the alternate screen **now**, read from `Term` itself rather than
-    /// from what the last frame published ([`Self::alt_screen`]): a tab that is not on screen
-    /// draws no frames, and the palette lists the commands of all of them.
+    /// Whether a program holds the alternate screen **now**: the screen the stream left, which
+    /// the stream's wrapper says at every move while it holds the terminal
+    /// ([`graphics::Sink::screen_moved`]), so no `Term` lock is taken and no frame is needed —
+    /// a tab that is not on screen draws none, a pane that shows a page draws the page, and
+    /// the tab's ring, the palette's lists and the menus ask about every pane. Not what the
+    /// last frame drew ([`Self::alt_screen`]), which is the frame's geometry. A move is told
+    /// ([`Wake::screen_changed`]).
     pub fn on_alternate_screen(&self) -> bool {
-        self.term.lock().mode().contains(TermMode::ALT_SCREEN)
+        self.adapter.0.on_alternate.load(Ordering::Acquire)
     }
 
     /// Whether the terminal has shown nothing yet: no row has left for the history and every
@@ -11426,6 +11481,13 @@ impl Session {
     /// and changing the window geometry (the drawable's size, the grid, the
     /// `DisplayLink` layout) while a frame is being drawn would undercut exactly
     /// that frame; the call is left to the next main-queue round (`bt-shell`).
+    ///
+    /// **Not what the program in the pane does**: a pane draws no frame while its
+    /// tab is not on screen or while it shows a page, so this can stay what it
+    /// was for hours — a terminal shown again after bateri started is born on the
+    /// main screen here whatever its past left. Whoever asks whether a program
+    /// holds the whole screen (the tab's ring, the palette, the menus) reads
+    /// [`Self::on_alternate_screen`].
     pub fn alt_screen(&self) -> bool {
         self.alt_screen.load(Ordering::Relaxed)
     }
@@ -14330,6 +14392,8 @@ mod tests {
         remote_edges: u32,
         /// How many times [`Wake::program_status_changed`] came.
         statuses: u32,
+        /// How many times [`Wake::screen_changed`] came.
+        screens: u32,
         /// How many times [`Wake::notification`] came.
         notes: u32,
         /// How many times [`Wake::view_changed`] came.
@@ -14469,6 +14533,11 @@ mod tests {
 
         fn program_status_changed(&self) {
             self.state.lock().unwrap().statuses += 1;
+            self.cond.notify_all();
+        }
+
+        fn screen_changed(&self) {
+            self.state.lock().unwrap().screens += 1;
             self.cond.notify_all();
         }
 
@@ -15663,6 +15732,128 @@ mod tests {
         assert!(terminal.session.replaying(), "not until the feeder says so");
         past.close();
         assert!(!terminal.session.replaying());
+    }
+
+    /// The screen the terminal is on is the stream's, with no frame drawn: a tab that is not on
+    /// screen draws none, and its ring asks. Each move is told once and the value is `Term`'s
+    /// own — a program's `?1049h`/`l` and a reset that leaves the alternate screen alike.
+    #[test]
+    fn the_screen_the_terminal_is_on_follows_the_stream_and_each_move_is_told_with_no_frame() {
+        use std::io::Write as _;
+        let mut terminal = streamed();
+        assert!(
+            !terminal.session.on_alternate_screen(),
+            "born on the main one"
+        );
+        let settle = |terminal: &Streamed, on: bool, told: u32, what: &str| {
+            wait_until(what, Duration::from_secs(8), || {
+                terminal.session.on_alternate_screen() == on
+                    && terminal.wake.state.lock().unwrap().screens == told
+            });
+            let term = terminal
+                .session
+                .term
+                .lock()
+                .mode()
+                .contains(TermMode::ALT_SCREEN);
+            assert_eq!(term, on, "{what}: the value kept is `Term`'s");
+        };
+        terminal
+            .terminal
+            .write_all(b"\x1b[?1049h")
+            .expect("written");
+        settle(&terminal, true, 1, "a program took the screen");
+        // Taking it again is no move; giving it back is.
+        terminal
+            .terminal
+            .write_all(b"\x1b[?1049h\x1b[?1049l")
+            .expect("written");
+        settle(&terminal, false, 2, "the program gave the screen back");
+        // A reset leaves the alternate screen.
+        terminal
+            .terminal
+            .write_all(b"\x1b[?1049h\x1bc")
+            .expect("written");
+        settle(&terminal, false, 4, "a reset left the screen");
+        assert!(
+            !terminal.session.alt_screen(),
+            "no frame was drawn: the frame's screen is another value"
+        );
+    }
+
+    /// A terminal shown again whose past ends on a full-screen program is on the alternate
+    /// screen once the past is parsed, with no frame drawn — though the move is in the very read
+    /// that ends the past and nothing live follows it. The move is told even so: the owner
+    /// reads the state once the past seems read ([`Session::replaying`]), and the past seems read
+    /// as soon as its last read is taken, before it is parsed.
+    #[test]
+    fn a_terminal_shown_again_is_on_the_screen_its_past_left_and_says_so_with_no_frame() {
+        use std::io::Write as _;
+        let past = Silence::new();
+        let mut terminal = streamed_over(Some(Arc::clone(&past)));
+        let bytes = b"$ claude\r\n\x1b[?1049h\x1b[Hthe program's own screen";
+        past.extend(bytes.len() as u64);
+        past.close();
+        terminal.terminal.write_all(bytes).expect("written");
+        wait_until("the screen the past left", Duration::from_secs(8), || {
+            terminal.session.on_alternate_screen()
+        });
+        wait_until("the move told", Duration::from_secs(8), || {
+            terminal.wake.state.lock().unwrap().screens == 1
+        });
+        assert!(!terminal.session.replaying());
+        assert!(!terminal.session.alt_screen(), "no frame was drawn");
+    }
+
+    /// What ended in the past of a terminal shown again — a command's `D`, a program's `done`
+    /// and `error` — ended before this bateri was there: the tab must not mark it finished as if
+    /// it had ended while the tab was not looked at. It is state all the same (the blocks keep
+    /// their ends), and what ends after the past is news as ever.
+    #[test]
+    fn what_ended_in_the_past_of_a_terminal_shown_again_is_no_news_and_what_ends_after_is() {
+        use std::io::Write as _;
+        let block = |n: u32, code: u32| {
+            format!(
+                "\x1b]133;A;bt_block={n}\x07\x1b]8;;bateri://block/{n}\x07$ step{n}\
+                 \x1b]8;;\x07\x1b]133;C\x07\r\n\x1b]133;D;{code};bt_block={n}\x07"
+            )
+        };
+        let past = Silence::new();
+        let mut terminal = streamed_over(Some(Arc::clone(&past)));
+        let before = format!(
+            "{}{}\x1b]7501;state=done\x1b\\\x1b]7501;state=error:id=build\x1b\\past_read",
+            block(1, 0),
+            block(2, 1),
+        );
+        past.extend(before.len() as u64);
+        past.close();
+        terminal
+            .terminal
+            .write_all(before.as_bytes())
+            .expect("written");
+        wait_text(&terminal.session, "past_read");
+        {
+            let log = lock(&terminal.session.shell);
+            assert_eq!(
+                (log.ends, log.program.done(), log.program.failed()),
+                (crate::shell::Ends { ok: 1, failed: 1 }, 1, 1),
+                "the past's ends are counted, as state"
+            );
+        }
+        let activity = terminal.session.activity();
+        assert_eq!(
+            (activity.finished, activity.failed),
+            (0, 0),
+            "and none of them is news"
+        );
+        terminal
+            .terminal
+            .write_all(block(3, 0).as_bytes())
+            .expect("written");
+        wait_until("the live end", Duration::from_secs(8), || {
+            terminal.session.activity().finished == 1
+        });
+        assert_eq!(terminal.session.activity().failed, 0);
     }
 
     #[test]

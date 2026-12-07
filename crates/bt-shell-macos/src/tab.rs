@@ -2206,8 +2206,8 @@ impl TerminalTab {
     /// screen counts as running none (`tabs::ring_running`): a full-screen
     /// program gets no ring. The ring's turn and the bar's clock come
     /// from it; the summary card reads the pane itself. A leaf lock and an
-    /// atomic per pane, no `Term` — the screen is the one the pane last
-    /// drew (`Session::alt_screen`).
+    /// atomic per pane, no `Term` — the screen is the one the terminal is on
+    /// now ([`pane_running`]).
     pub(crate) fn running_for(&self) -> Option<Duration> {
         pane_running(&self.focused_pane())
             .or_else(|| self.panes().iter().find_map(|pane| pane_running(pane)))
@@ -2896,12 +2896,19 @@ impl TerminalTab {
 
 /// How long the command running in `pane` has run; `None` when it runs none. A pane on the
 /// alternate screen counts as running none (`tabs::ring_running`): a full-screen program gets no
-/// ring. A leaf lock and an atomic, no `Term` — the screen is the one the pane last drew
-/// (`Session::alt_screen`). The ring, the chip's indicator and the capsule's status all read it.
+/// ring. A leaf lock and an atomic, no `Term` — the screen is the one the terminal is on now
+/// (`Session::on_alternate_screen`), not the one the pane last drew: a tab not on screen and a
+/// pane that shows a page draw none, and a terminal shown again after bateri started would turn
+/// its ring until it was looked at — or for good under a page. A move is told
+/// (`Wake::screen_changed`). The ring, the chip's indicator and the capsule's status all read it.
 fn pane_running(pane: &TerminalPane) -> Option<Duration> {
     let session = pane.session()?;
     let activity = session.activity();
-    tabs::ring_running(activity.running, activity.program, session.alt_screen())
+    tabs::ring_running(
+        activity.running,
+        activity.program,
+        session.on_alternate_screen(),
+    )
 }
 
 /// A program in `pane` reported itself blocked on the user (`OSC 7501`: a permission, a

@@ -836,8 +836,11 @@ struct Core {
     /// act on a stale value.
     ///
     /// `None` only where nobody listens (the tests' links): the shell sets
-    /// it up in every pane, since a transition moves the tab's running ring
-    /// as well as the dock.
+    /// it up in every pane, since a transition moves the dock. Not the tab's
+    /// running ring, which reads the screen the terminal is on rather than
+    /// the drawn one (`bt_core::Session::on_alternate_screen`): a link that
+    /// draws nothing — its tab off screen, a page over the grid — never gets
+    /// here.
     alt_screen_changed: Option<Box<dyn Fn()>>,
     /// Told when the published block marks changed
     /// ([`DisplayLink::on_marks_published`]) — the pointer's targets moved

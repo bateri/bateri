@@ -26,6 +26,7 @@ of every installed copy. A version without a section is not released.
 
 - **`bateri ls` lists a floating pane under its tab.** It used to show it as belonging to no tab.
 - **Server panes show their terminals again after an update.** Since 0.34 a pane that showed a server's terminal could come back as the shell on your Mac, while the programs on the server kept running out of sight.
+- **Tabs no longer look busy after bateri restarts.** A tab running a full-screen program, such as Claude Code or a program that shows its own screen, kept its running ring until you opened it, and some kept it for good. Commands that finished while bateri was closed no longer mark their tab as finished.
 
 ## [0.35.0] - 2026-12-02
 

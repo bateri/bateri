@@ -268,6 +268,26 @@ pub trait Wake: Send + Sync + 'static {
     /// above apply. The implementor posts **at most one** job to its queue.
     fn program_status_changed(&self);
 
+    /// The terminal moved to or from the alternate screen
+    /// ([`crate::Session::on_alternate_screen`]): a full-screen program took the
+    /// screen or gave it back, or a reset did. The receiver reads the tab's ring
+    /// again — a full-screen program gets none.
+    ///
+    /// **Not the frame's screen** ([`crate::Session::alt_screen`]): this comes
+    /// from the stream as it is parsed, so a pane that draws no frame — a tab
+    /// that is not on screen, a pane that shows a page — hears it too.
+    ///
+    /// **Edge-triggered and payload-free** (the precedent is
+    /// [`Wake::program_status_changed`]): once per move, and the receiver reads
+    /// the screen itself, so two moves chasing each other cannot act on a stale
+    /// value. **Told in the past of a terminal shown again too**
+    /// ([`crate::Silence`]): a move is state, not news, and the owner that read
+    /// the state once the past seemed read may have read it before the last read
+    /// of the past was parsed. It arrives on the reader thread **while the `Term`
+    /// lock is held**; the three prohibitions above apply. The implementor posts
+    /// **at most one** job to its queue.
+    fn screen_changed(&self);
+
     /// A program asked for a notification (`OSC 9 ; text` or `OSC 777 ;
     /// notify ; …`): the receiver takes them with
     /// [`crate::Session::take_notifications`].

@@ -1986,6 +1986,13 @@ impl Wake for ShellWake {
         self.announce_activity();
     }
 
+    fn screen_changed(&self) {
+        // Reader thread, under the `Term` lock, lock-free: a program took the
+        // whole screen or gave it back — the tab's ring hears it (a full-screen
+        // program gets none), whether or not the pane draws.
+        self.announce_activity();
+    }
+
     fn remote_up(&self) {
         // Reader thread, lock-free: `command_started`'s gate (a timed run
         // learns nothing) and `title_changed`'s at-most-one job.
@@ -2950,7 +2957,7 @@ define_class!(
                 false
             } else if action.is_some_and(is_scrollback_action) {
                 self.session()
-                    .is_some_and(|session| !session.alt_screen())
+                    .is_some_and(|session| !session.on_alternate_screen())
             } else if action == Some(sel!(findNextMatch:)) || action == Some(sel!(findPreviousMatch:)) {
                 self.has_query()
             } else if action == Some(sel!(useSelectionForFind:)) {
@@ -4914,8 +4921,9 @@ impl TerminalPane {
         Wake::command_started(&*self.ivars().wake);
     }
 
-    /// The alternate screen changed: the tab's ring is read again and the
-    /// dock goes away or comes back.
+    /// The screen the last frame drew changed: the dock goes away or comes
+    /// back. Not the tab's ring — it reads the screen the terminal is on, which
+    /// moves without a frame and says so itself (`Wake::screen_changed`).
     ///
     /// The sender is the frame path's notifier ([`alt_screen_notifier`]) and
     /// this method runs **on the next main-queue turn** — so as not to pull
@@ -4930,11 +4938,6 @@ impl TerminalPane {
         let Some(session) = self.ivars().session.get() else {
             return;
         };
-        // Before the dock's gate: a full-screen program gets no ring
-        // (`tabs::ring_running`) whether or not the window has a dock to give
-        // back. Reading again is idempotent — the ended commands' counts it
-        // also reads only mark what is new.
-        self.host().activity_changed(self.ivars().id);
         let wanted = grid::dock_rows_for(
             session.alt_screen(),
             session.remote_mark().is_some(),

@@ -466,6 +466,7 @@ mod tests {
         fn blocks_changed(&self) {}
         fn unseen_changed(&self) {}
         fn program_status_changed(&self) {}
+        fn screen_changed(&self) {}
         fn notification(&self) {}
     }
 

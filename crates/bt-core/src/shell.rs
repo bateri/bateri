@@ -2885,6 +2885,11 @@ pub(crate) struct ShellLog {
     /// marks, not in them: a program reports whether or not the shell has
     /// integration, and the shell's next prompt ends what it reported.
     pub(crate) program: ProgramStatus,
+    /// The ends ([`Self::ended`]) counted by the last event of the past of a terminal shown again
+    /// ([`crate::Silence`], [`Self::apply_past_scan`]): they ended before this bateri was there,
+    /// and a tab would mark them finished as if they had ended while it was not looked at.
+    /// [`Self::results`] counts from here.
+    seen_in_past: Ends,
     /// The notifications programs asked for, until the host takes them
     /// ([`crate::Session::take_notifications`]).
     pub(crate) notes: Pending,
@@ -3195,6 +3200,7 @@ impl ShellLog {
             end_since: None,
             ends: Ends::default(),
             program: ProgramStatus::default(),
+            seen_in_past: Ends::default(),
             notes: Pending::default(),
             environment: EnvironmentRequest::default(),
         }
@@ -3457,6 +3463,38 @@ impl ShellLog {
                 true
             }
         }
+    }
+
+    /// Every end counted: the commands' (the shell's identified `D`s and our remote shell's) and
+    /// the programs' results (a record entering `done` or `error`).
+    fn ended(&self) -> Ends {
+        Ends {
+            ok: self.ends.ok.wrapping_add(self.program.done()),
+            failed: self.ends.failed.wrapping_add(self.program.failed()),
+        }
+    }
+
+    /// The ends a tab may show as news ([`crate::Session::activity`]): those counted since the
+    /// past of a terminal shown again — all of them for a terminal with no past. Counts only
+    /// grow.
+    pub(crate) fn results(&self) -> Ends {
+        let (all, seen) = (self.ended(), self.seen_in_past);
+        Ends {
+            ok: all.ok.wrapping_sub(seen.ok),
+            failed: all.failed.wrapping_sub(seen.failed),
+        }
+    }
+
+    /// [`Self::apply_scan_answering`] for an event of the past of a terminal shown again
+    /// ([`crate::Silence`]): it builds the state as any event does — the blocks, the phase, the
+    /// records — and what it ends ended before this bateri was there and is no news, so it is
+    /// taken as seen **in the same turn**. A count that moved and came back between two turns
+    /// of this lock would mark the tab finished: a reader of [`Self::results`] runs on another
+    /// thread while the past is scanned (a program's report in it is told).
+    pub(crate) fn apply_past_scan(&mut self, event: ScanEvent<'_>, answers: u64) -> ScanOutcome {
+        let outcome = self.apply_scan_answering(event, answers);
+        self.seen_in_past = self.ended();
+        outcome
     }
 
     /// Applies the event the scanner extracted to the right arm.
@@ -10302,6 +10340,47 @@ mod tests {
         );
         assert_eq!(log.last_block(), Some(BlockKey::Local(5)));
         assert_eq!(log.ends, Ends { ok: 2, failed: 1 });
+    }
+
+    /// What the past of a terminal shown again ends — commands' `D`s, a program's `done` and
+    /// `error` — is taken as seen in the very turn that counts it: a reader of the results
+    /// between two of its events (the tab, on the main thread, while the past is scanned) never
+    /// sees an end. They are counted all the same, and what ends after the past is news.
+    #[test]
+    fn the_past_ends_nothing_a_reader_can_see_even_between_its_events() {
+        let mut log = ShellLog::new(BLOCK_LOG_FLOOR);
+        let mut scanner = Scanner::new();
+        let past: &[u8] = b"\x1b]133;A;bt_block=1\x07$ a\x1b]133;C\x07\r\n\
+            \x1b]133;D;0;bt_block=1\x07\x1b]133;A;bt_block=2\x07$ b\x1b]133;C\x07\r\n\
+            \x1b]133;D;1;bt_block=2\x07\x1b]7501;state=done\x1b\\\
+            \x1b]7501;state=error:id=build\x1b\\";
+        let mut events = 0;
+        scanner.feed(past, |event| {
+            log.apply_past_scan(event, 0);
+            events += 1;
+            assert_eq!(
+                log.results(),
+                Ends::default(),
+                "after the past's event {events}"
+            );
+        });
+        assert!(events >= 8, "every mark and report was an event: {events}");
+        assert_eq!(
+            log.ended(),
+            Ends { ok: 2, failed: 2 },
+            "the past's ends are counted, as state"
+        );
+        scanner.feed(
+            b"\x1b]133;A;bt_block=3\x07$ c\x1b]133;C\x07\r\n\x1b]133;D;0;bt_block=3\x07",
+            |event| {
+                log.apply_scan_answering(event, 0);
+            },
+        );
+        assert_eq!(
+            log.results(),
+            Ends { ok: 1, failed: 0 },
+            "a live end is news"
+        );
     }
 
     /// The buffer's ceiling takes the longest representable text.
