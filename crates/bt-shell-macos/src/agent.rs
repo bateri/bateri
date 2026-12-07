@@ -1227,16 +1227,23 @@ fn arm_events_refresh() {
 /// Asks each server a reader is on for its terminals (and who opened which): what came is in the
 /// cache and tells the readers by itself ([`scene_moved`]); the openers are kept for the scenes.
 fn refresh_events() {
-    let mut accounts: Vec<String> = state(|state| {
+    let readers: Vec<(String, CommandLevel)> = state(|state| {
         state
             .events
             .iter()
-            .map(|subscriber| subscriber.server.account.clone())
+            .map(|subscriber| (subscriber.server.account.clone(), subscriber.server.level))
             .collect()
     });
-    accounts.sort();
-    accounts.dedup();
-    for account in accounts {
+    let machines: Vec<String> = hold_service::machines()
+        .into_iter()
+        .map(|machine| machine.account)
+        .collect();
+    let readers: Vec<(&str, CommandLevel)> = readers
+        .iter()
+        .map(|(account, level)| (account.as_str(), *level))
+        .collect();
+    let machines: Vec<&str> = machines.iter().map(String::as_str).collect();
+    for account in events::accounts_to_refresh(&readers, &machines) {
         let own = account.clone();
         hold_service::survey(&account, move |survey| {
             DispatchQueue::main().exec_async(move || {

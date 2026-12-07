@@ -1489,3 +1489,31 @@ fn the_line_that_ends_a_stream_is_one_line_of_the_format_the_reader_asked_for() 
         "{hostile:?}"
     );
 }
+
+#[test]
+fn a_reader_that_sees_every_machine_has_every_accounts_list_asked_for() {
+    use crate::agent::level::CommandLevel::{Full, Own, Screen};
+    let machines = ["me@rasp:22", "local"];
+    // `full` lists the other machines' terminals: their servers are asked, not only the reader's own.
+    assert_eq!(
+        accounts_to_refresh(&[("local", Full)], &machines),
+        ["local", "me@rasp:22"]
+    );
+    // What a level does not list is not asked for.
+    for level in [Own, Screen] {
+        assert_eq!(
+            accounts_to_refresh(&[("local", level)], &machines),
+            ["local"]
+        );
+    }
+    // A reader on a server that sees every machine is the reason for all of them; the rest of the
+    // readers add only their own.
+    assert_eq!(
+        accounts_to_refresh(
+            &[("a@b:22", Own), ("local", Full), ("a@b:22", Own)],
+            &machines
+        ),
+        ["a@b:22", "local", "me@rasp:22"]
+    );
+    assert!(accounts_to_refresh(&[], &machines).is_empty());
+}

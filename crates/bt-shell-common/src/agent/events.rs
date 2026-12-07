@@ -1129,5 +1129,29 @@ pub fn farewell(format: Format, reason: &str, now: u64) -> String {
     }
 }
 
+/// The accounts the readers' refresh asks for their terminals: each reader's own server, and, for
+/// a reader whose level reaches the other machines ([`super::level::lists_machines`]), every
+/// other account `machines` names too: the list of what those machines run is part of what such a
+/// reader is told, and a terminal a program starts on one of them is learned only by asking it.
+/// Sorted and without repeats.
+pub fn accounts_to_refresh(
+    readers: &[(&str, super::level::CommandLevel)],
+    machines: &[&str],
+) -> Vec<String> {
+    let mut accounts: Vec<String> = readers
+        .iter()
+        .map(|(account, _)| (*account).to_owned())
+        .collect();
+    if readers
+        .iter()
+        .any(|(_, level)| super::level::lists_machines(*level))
+    {
+        accounts.extend(machines.iter().map(|account| (*account).to_owned()));
+    }
+    accounts.sort();
+    accounts.dedup();
+    accounts
+}
+
 #[cfg(test)]
 mod tests;

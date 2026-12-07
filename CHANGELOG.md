@@ -26,6 +26,7 @@ of every installed copy. A version without a section is not released.
 
 ### Fixed
 
+- **`bateri events` hears of a terminal started on another machine.** At the `full` level a terminal a program starts on a server (`kablo new` there, or an agent's `bateri tab`) was told only when something else made bateri ask that server; the server's list is now asked every ten seconds while `bateri events` is open.
 - **`bateri ls` puts a floating pane in its tab.** A terminal shown only in a floating pane was listed as in no tab (`placed: "list"`, `tab: null`); it now names its window and tab like any other pane, and `bateri events` tells it the same.
 - **Server panes show their terminals again after an update.** Since 0.34 a pane that showed a server's terminal could come back as the shell on your Mac, while the programs on the server kept running out of sight.
 
