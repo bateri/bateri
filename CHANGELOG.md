@@ -15,6 +15,7 @@ of every installed copy. A version without a section is not released.
 ### Added
 
 - **`bateri ls` says what the program in a pane is doing.** A `STATUS` column (`working`, `blocked`, `done`, `error`, `idle`) and, with `--json`, the program's records, its title and its last reply.
+- **`bateri events` tells you what changes in bateri**, one line each (`--json` for a program): the windows, tabs and panes, what a program in a terminal reports (working, waiting for you, done), bells, notifications, commands that end, and where the keyboard goes. A program reads this instead of asking `bateri ls` again and again.
 - **`bateri ls` at the `full` level lists the terminals of your other machines**, each by its address such as `p1@rasp`, with what runs in it and where.
 
 ### Changed

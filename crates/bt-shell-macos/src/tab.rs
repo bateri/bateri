@@ -288,6 +288,7 @@ impl PaneHost for TabHost {
 
     fn view_changed(&self, pane: &bt_core::PaneUuid, open: bool, program: Option<&str>) {
         crate::hold_service::view_changed(pane, open, program);
+        crate::agent::scene_moved();
     }
 
     fn view_mark(
@@ -423,6 +424,10 @@ impl PaneHost for TabHost {
         if let Some(window) = self.tab().and_then(|tab| tab.window()) {
             window.refresh_bar();
         }
+    }
+
+    fn scene_moved(&self) {
+        crate::agent::scene_moved();
     }
 
     fn notify(&self, _pane: u64, title: &str, body: &str) {

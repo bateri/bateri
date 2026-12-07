@@ -25,7 +25,7 @@ use bt_core::PaneUuid;
 use bt_shell_common::kablo::install::Bundle;
 use bt_shell_common::kablo::ledger::{Ledger, ViewMark, WaitCause};
 use bt_shell_common::kablo::local;
-use bt_shell_common::kablo::roster::Background;
+use bt_shell_common::kablo::roster::{Background, Known};
 use bt_shell_common::kablo::service::{
     Answer, Backend, LocalAsk, Machine, PaneFound, PaneLink, Peer, QUIT_END_WAIT, Screen, Service,
     Setup, Shown, Survey,
@@ -339,6 +339,15 @@ pub(crate) fn machines() -> Vec<Machine> {
     SERVICE.get().map(Service::machines).unwrap_or_default()
 }
 
+/// What the service knows of the terminals of `account`, read without waiting for the server
+/// ([`Service::known`]). None in a process without the service.
+pub(crate) fn known(account: &str) -> Vec<Known> {
+    SERVICE
+        .get()
+        .map(|service| service.known(account))
+        .unwrap_or_default()
+}
+
 /// The terminals the server of `account` keeps that no pane of this Mac shows and no other Mac has
 /// open, the last to write first: the server's card lists them ([`Service::background`]). Read without waiting.
 pub(crate) fn background(account: &str) -> Vec<Background> {
@@ -614,6 +623,12 @@ fn background_changed(_account: &str) {
             app.background_changed();
         }
     });
+}
+
+/// What the cache knows of a server's terminals is not what it was: the readers of the event stream
+/// are told what moved, on the main queue where the windows are.
+fn known_changed(_account: &str) {
+    DispatchQueue::main().exec_async(crate::agent::scene_moved);
 }
 
 /// The folder of a server's account is made ([`Backend::stage_ready`]): on the main queue, the
@@ -911,6 +926,7 @@ pub(crate) fn serve(
         program: Box::new(program_changed),
         kept: Box::new(records_kept),
         listed: Box::new(background_changed),
+        watched: Box::new(known_changed),
         staged: Box::new(stage_ready),
         mail: Some(Box::new(crate::agent::letter)),
         notes: Some(Box::new(crate::agent::notes)),

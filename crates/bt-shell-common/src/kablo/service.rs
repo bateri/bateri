@@ -735,6 +735,12 @@ pub trait Backend: Send + Sync + 'static {
     /// the background. Called on the service's thread; the application hops to its own.
     fn background_changed(&self, _account: &str) {}
 
+    /// What the cache knows of an account's terminals ([`Service::known`]) is not what it was:
+    /// a terminal came, went, or says another thing of itself or of the program in it, whether a
+    /// pane shows it or not. What changes at every read (`output_at`) of a list is told too, as it
+    /// is part of it. Called on the service's thread; the application hops to its own.
+    fn known_changed(&self, _account: &str) {}
+
     /// Whether the application takes what the programs on a server say to it
     /// (`kablo app`): asked when an account's client is made, so that the bridge is
     /// told to give it tickets, and again for each ticket (a `false` then declines
@@ -881,6 +887,12 @@ const PICTURE_WAIT: Duration = Duration::from_secs(10);
 /// on. Far above any request of a few lines.
 pub const LETTER_LIMIT: usize = 256 * 1024;
 
+/// The most a conversation may have said that the program has not taken yet ([`Letter::say`]),
+/// in bytes. A program that does not read what the application writes to it for as long as this
+/// has what it has not read dropped and is told so in one line: what is kept for it does not grow
+/// with its patience.
+pub const SAY_BACKLOG: usize = 1024 * 1024;
+
 /// What a program on a server said to the application, all of it, and the way to
 /// answer.
 pub struct Letter {
@@ -934,6 +946,11 @@ impl Gone {
         }
     }
 
+    /// Whether the conversation is over already.
+    pub fn is_over(&self) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).over
+    }
+
     /// The conversation is over: what waited for that runs.
     pub fn end(&self) {
         let then = {
@@ -953,6 +970,20 @@ impl Letter {
         self.gone.clone()
     }
 
+    /// Says `bytes` to the program and goes on: the conversation stays open for what is said
+    /// next, until [`Letter::answer`] ends it, the program hangs up ([`Letter::gone`]) or the
+    /// letter is let go of. What the program has not taken yet is bounded by [`SAY_BACKLOG`]: said
+    /// past it, `farewell` is said instead of `bytes` and the conversation ends, which
+    /// [`Letter::gone`] tells.
+    pub fn say(&self, bytes: Vec<u8>, farewell: Vec<u8>) {
+        let _ = self.tx.send(Msg::Say {
+            account: self.account.clone(),
+            talk: self.talk,
+            bytes,
+            farewell,
+        });
+    }
+
     /// Says `bytes` to the program and ends the conversation. Nothing happens
     /// when the connection to the server went meanwhile: the program saw that.
     pub fn answer(mut self, bytes: Vec<u8>) {
@@ -970,7 +1001,9 @@ impl Letter {
 
 impl Drop for Letter {
     fn drop(&mut self) {
-        if !self.answered {
+        // A conversation that is over (the program went, or the backlog ended it) has nothing
+        // to hang up, and a farewell that was said must not be cut off by a hang up.
+        if !self.answered && !self.gone.is_over() {
             let _ = self.tx.send(Msg::Hang {
                 account: self.account.clone(),
                 talk: self.talk,
@@ -1270,6 +1303,13 @@ enum Msg {
         account: String,
         talk: Talk,
         bytes: Vec<u8>,
+    },
+    /// The application says a part of what it has to say to a [`Letter`]'s program.
+    Say {
+        account: String,
+        talk: Talk,
+        bytes: Vec<u8>,
+        farewell: Vec<u8>,
     },
     /// The application let go of a [`Letter`] unanswered.
     Hang {
@@ -3242,6 +3282,40 @@ impl Core {
                 }
                 self.conversation_over(&account, talk);
             }
+            Msg::Say {
+                account,
+                talk,
+                bytes,
+                farewell,
+            } => {
+                let backlog = self
+                    .hub
+                    .client_mut(&account)
+                    .and_then(|client| client.unsent(talk));
+                match backlog {
+                    // The conversation is not on (it went, it was ended, or the account is gone
+                    // and took its streams with it): what waits for its end is told.
+                    None => self.conversation_over(&account, talk),
+                    Some(unsent) if unsent.saturating_add(bytes.len()) > SAY_BACKLOG => {
+                        // What the program has not taken is dropped for the farewell, which is
+                        // set apart by a line of its own in case what went ended in the middle
+                        // of one: the program holds no more of it than the window.
+                        if let Some(client) = self.hub.client_mut(&account) {
+                            client.drop_unsent(talk);
+                            let mut line = b"\n".to_vec();
+                            line.extend_from_slice(&farewell);
+                            client.say(talk, &line);
+                            client.finish(talk);
+                        }
+                        self.conversation_over(&account, talk);
+                    }
+                    Some(_) => {
+                        if let Some(client) = self.hub.client_mut(&account) {
+                            client.say(talk, &bytes);
+                        }
+                    }
+                }
+            }
             Msg::Hang { account, talk } => {
                 if let Some(client) = self.hub.client_mut(&account) {
                     client.hang_up(talk);
@@ -4034,7 +4108,7 @@ impl Core {
             }
         }
         *self.exited.lock().unwrap_or_else(|e| e.into_inner()) = exited;
-        *self.known.lock().unwrap_or_else(|e| e.into_inner()) = self
+        let machines: BTreeMap<String, Machine> = self
             .roster
             .iter()
             .filter_map(|(account, roster)| {
@@ -4049,6 +4123,20 @@ impl Core {
                 ))
             })
             .collect();
+        let before_known = std::mem::replace(
+            &mut *self.known.lock().unwrap_or_else(|e| e.into_inner()),
+            machines.clone(),
+        );
+        // Told after the lock is let go of, once per account whose terminals are not what they were.
+        for account in before_known
+            .keys()
+            .chain(machines.keys())
+            .collect::<BTreeSet<_>>()
+        {
+            if before_known.get(account) != machines.get(account) {
+                self.shared.backend.known_changed(account);
+            }
+        }
         let before = std::mem::replace(
             &mut *self.background.lock().unwrap_or_else(|e| e.into_inner()),
             background.clone(),

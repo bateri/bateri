@@ -3431,6 +3431,8 @@ impl AppDelegate {
     /// ([`AppDelegate::save_layout_later`]).
     pub(crate) fn layout_changed(&self) {
         self.save_layout_later();
+        // The readers of `bateri events` are told what moved.
+        crate::agent::scene_moved();
         // What a layout edge moves under a still pointer sends no mouse event: the headers ask.
         self.settle_heads_later();
     }
@@ -7092,6 +7094,9 @@ impl AppDelegate {
         if old.commands_level != new.commands_level {
             crate::hold_service::rewrite_files(bt_shell_common::kablo::local::ACCOUNT);
         }
+        // What a level lets a program see is what `bateri events` tells it: a reader is told at the
+        // level of now, and a machine whose commands are off ends its readers' streams.
+        crate::agent::scene_moved();
         // The agents' hooks and skills are files too, on every machine: one that was turned on or
         // off (an agent's last reply, the `bateri` command's skill) is written or taken away on
         // this Mac and each server known.

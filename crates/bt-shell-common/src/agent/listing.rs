@@ -111,7 +111,7 @@ impl Tab {
 
     /// Whether card `index` is in view of the tab: over a zoom of the flat area every card is,
     /// and with a card filling the tab only that one — the others are behind it.
-    fn card_in_view(&self, index: usize) -> bool {
+    pub(super) fn card_in_view(&self, index: usize) -> bool {
         self.filling_card().is_none_or(|filling| filling == index)
     }
 }
@@ -154,7 +154,7 @@ impl Node {
 
     /// The same tree with every side that is other machines throughout folded into one node:
     /// what is drawn, whoever built the tree.
-    fn folded(&self) -> Node {
+    pub(super) fn folded(&self) -> Node {
         match self {
             Node::Pane(pane) => Node::Pane(pane.clone()),
             Node::Split {
@@ -219,7 +219,7 @@ pub struct Tab {
 
 impl Tab {
     /// Nothing in it is a terminal of this server.
-    fn elsewhere(&self) -> bool {
+    pub(super) fn elsewhere(&self) -> bool {
         let none = Node::Pane(Pane::Elsewhere);
         self.tree.folded() == none && self.cards.iter().all(|card| card.tree.folded() == none)
     }
@@ -236,20 +236,20 @@ pub struct Card {
 
 /// Which layer of its tab a pane is in: the flat area (both false), a shown card, or a capsule.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Layer {
-    floating: bool,
-    minimized: bool,
+pub(super) struct Layer {
+    pub(super) floating: bool,
+    pub(super) minimized: bool,
 }
 
 impl Layer {
     /// The flat area.
-    const FLAT: Layer = Layer {
+    pub(super) const FLAT: Layer = Layer {
         floating: false,
         minimized: false,
     };
 
     /// The layer of a card's panes.
-    fn of(card: &Card) -> Layer {
+    pub(super) fn of(card: &Card) -> Layer {
         Layer {
             floating: true,
             minimized: card.minimized,
@@ -403,7 +403,7 @@ fn elapsed(now: u64, then: u64) -> Duration {
 
 /// Text from the server for a person to read: lossy, a control character shown as `?` (kablo's
 /// own rule) so that nothing in it moves the reader's terminal.
-fn printable(text: &str) -> String {
+pub(super) fn printable(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()
@@ -486,7 +486,7 @@ impl Doing {
 }
 
 /// kablo's word for a state.
-fn state_name(state: State) -> String {
+pub(super) fn state_name(state: State) -> String {
     match state {
         State::RUNNING => "running".to_owned(),
         State::ENDED => "ended".to_owned(),
@@ -542,7 +542,7 @@ impl Scene {
     }
 
     /// Where the terminal of a row is on screen: its window and tab, whichever machine it is on.
-    fn place_of(&self, row: &Row) -> Option<(&Window, &Tab)> {
+    pub(super) fn place_of(&self, row: &Row) -> Option<(&Window, &Tab)> {
         let Some(machine) = row.machine.as_deref() else {
             return self.tab_of(row.status.id.as_str());
         };
@@ -1004,7 +1004,7 @@ impl Scene {
 // ─── The layout, as text ─────────────────────────────────────────────────
 
 /// A name a command takes: the kind's letter and the number (`t3`).
-fn named(kind: IdKind, number: u64) -> String {
+pub(super) fn named(kind: IdKind, number: u64) -> String {
     format!("{}{number}", kind.prefix())
 }
 
@@ -1073,7 +1073,7 @@ fn remote_field(machine: &str, name: Option<&str>) -> String {
 }
 
 /// The group a tab is in, if the window has it.
-fn group_of<'a>(window: &'a Window, tab: &Tab) -> Option<&'a Group> {
+pub(super) fn group_of<'a>(window: &'a Window, tab: &Tab) -> Option<&'a Group> {
     let number = tab.group?;
     window.groups.iter().find(|group| group.id == number)
 }
@@ -1317,7 +1317,7 @@ pub(super) fn json_optional(out: &mut String, text: Option<&str>) {
     }
 }
 
-fn json_number(out: &mut String, number: Option<u64>) {
+pub(super) fn json_number(out: &mut String, number: Option<u64>) {
     match number {
         Some(number) => {
             let _ = write!(out, "{number}");
@@ -1381,14 +1381,14 @@ pub(super) fn json_records(out: &mut String, records: Option<&[StatusRecord]>) {
 }
 
 /// A share as a short decimal: `0.5`, `0.333`.
-fn json_ratio(out: &mut String, ratio: f64) {
+pub(super) fn json_ratio(out: &mut String, ratio: f64) {
     let text = format!("{:.3}", ratio.clamp(0.0, 1.0));
     // `0.500` is `0.5`, `1.000` is `1` and `0.000` is `0`.
     out.push_str(text.trim_end_matches('0').trim_end_matches('.'));
 }
 
 /// A name as a JSON string, or `null` for nothing: `"t3"`.
-fn json_id(out: &mut String, id: Option<(IdKind, u64)>) {
+pub(super) fn json_id(out: &mut String, id: Option<(IdKind, u64)>) {
     match id {
         Some((kind, number)) => json_string(out, &named(kind, number)),
         None => out.push_str("null"),
@@ -1397,7 +1397,7 @@ fn json_id(out: &mut String, id: Option<(IdKind, u64)>) {
 
 /// The keys that name a terminal of this server: `id` for an agent's pane, else `name`; the
 /// other is `null`, so the keys are always both there, and `machine` is `null` for it.
-fn json_pane_name(out: &mut String, terminal: &str) {
+pub(super) fn json_pane_name(out: &mut String, terminal: &str) {
     out.push_str("\"id\":");
     match Terminal::parse(terminal) {
         Some(pane) => {
@@ -1413,7 +1413,7 @@ fn json_pane_name(out: &mut String, terminal: &str) {
 }
 
 /// The same keys for a pane of another machine: `id` is the address (`p9@prod`).
-fn json_remote_name(out: &mut String, machine: &str, name: Option<&str>) {
+pub(super) fn json_remote_name(out: &mut String, machine: &str, name: Option<&str>) {
     out.push_str("\"id\":");
     let pane = name.and_then(Terminal::parse);
     match pane {

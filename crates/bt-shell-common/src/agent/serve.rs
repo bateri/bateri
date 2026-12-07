@@ -139,6 +139,9 @@ pub enum Answer {
     Wait(Reply, Box<Waiting>),
     /// `ls`: the shell builds the text from the windows as they are and what the server says.
     List(Format),
+    /// `bateri events`: the scene as `ls` tells it, and after it what changes, until the
+    /// command or the app ends it.
+    Events(Format),
     /// `close` of a terminal of this server: the shell closes it and answers (the level has been
     /// judged: it is not `off`, and a terminal of this server is the server's own).
     Close(Anchor),
@@ -285,12 +288,9 @@ pub fn serve(server: &Server, from: Option<&str>, text: &str, shell: &mut dyn Sh
                 server.host_name().unwrap_or("a server")
             ),
         ))),
-        // Until the app writes the stream, it answers as one that does not know the verb: the
-        // command tells the person to update bateri for exactly that answer.
-        Ok(Request::Events(_)) => Answer::Reply(Reply::Failed(Failure::new(
-            Kind::Usage,
-            "events: this version of bateri has no event stream".to_owned(),
-        ))),
+        // What the stream says is what `ls` says at the same level, read again at each moment
+        // the scene may have changed: the level only decides what the scene has.
+        Ok(Request::Events(format)) => Answer::Events(format),
     }
 }
 
@@ -1385,6 +1385,14 @@ mod tests {
             Answer::List(Format::Json)
         );
         assert_eq!(
+            serve(&server(), None, "bateri 2\nevents\n", &mut app),
+            Answer::Events(Format::Text)
+        );
+        assert_eq!(
+            serve(&server(), None, "bateri 2\nevents\nformat json\n", &mut app),
+            Answer::Events(Format::Json)
+        );
+        assert_eq!(
             serve(&server(), None, "bateri 2\nclose\nterminal p3\n", &mut app),
             Answer::Close(Anchor::of(Terminal(3)))
         );
@@ -1472,6 +1480,7 @@ mod tests {
         for text in [
             place_text("anchor p4\n"),
             "bateri 2\nls\n".to_owned(),
+            "bateri 2\nevents\n".to_owned(),
             "bateri 2\nclose\nterminal p7\n".to_owned(),
             "bateri 2\nnotify\ntext hi\n".to_owned(),
             "bateri 2\nmessage\ntext hi\n".to_owned(),

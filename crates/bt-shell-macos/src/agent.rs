@@ -66,12 +66,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bt_core::CommandLevel;
 use bt_core::PaneUuid;
 use bt_shell_common::agent::arrange::{self as rule, Go};
+use bt_shell_common::agent::events;
 use bt_shell_common::agent::level::{self, Panes};
 use bt_shell_common::agent::listing::{self, Card, Marks, Node, Pane, Scene, Tab, Window};
 use bt_shell_common::agent::message::{
     self, Failure, Format, Kind, Place, Placed, Relayed, Reply, WindowHome,
 };
-use bt_shell_common::agent::notes::Note;
+use bt_shell_common::agent::notes::{Note, Record};
 use bt_shell_common::agent::place::{Ask, Landed, Landing, Spot};
 use bt_shell_common::agent::ready::{self, Ready};
 use bt_shell_common::agent::serve::{self, Answer, Placing, Server, Shell};
@@ -116,7 +117,33 @@ struct State {
     views: Vec<Pending>,
     /// Whether the clock that looks at them again is set.
     looking: bool,
+    /// The readers of `bateri events`, each with the scene it was last told.
+    events: Vec<Subscriber>,
+    /// Whether the scene is to be read again for them once the burst of changes settles.
+    events_due: bool,
+    /// Whether the clock that asks their servers for the terminals again is set.
+    events_ticking: bool,
 }
+
+/// A reader of `bateri events`: the conversation kept open, and what it was told last.
+struct Subscriber {
+    letter: Letter,
+    /// The server the command runs on; its level is read again at each publication.
+    server: Server,
+    from: Option<String>,
+    stream: events::Stream,
+    /// Who opened which of the server's terminals, as the last survey read it.
+    opened: Vec<(Terminal, Record)>,
+}
+
+/// How long the changes that come together are waited for before the scene is read again for the
+/// readers of the event stream: the tab, the layout and the server's word of a thing that
+/// happened arrive one after the other.
+const EVENTS_SETTLE: Duration = Duration::from_millis(40);
+
+/// How often the servers of the readers of the event stream are asked for their terminals again
+/// while there are any: a terminal that the server starts without the app does not tell the app.
+const EVENTS_REFRESH: Duration = Duration::from_secs(10);
 
 /// How long a pane just made stands in for the service's word that it shows its terminal.
 const MADE_FOR: Duration = Duration::from_secs(30);
@@ -273,6 +300,7 @@ fn take(app: &AppDelegate, mut letter: Letter) {
             letter.answer(reply.encode().into_bytes());
         }
         Answer::List(format) => list(letter, server, from, format),
+        Answer::Events(format) => events(letter, server, from, format),
         Answer::Close(target) => match close_target(app, &server, target) {
             Ok((server, target)) => close(letter, server, target),
             Err(failure) => letter.answer(Reply::Failed(failure).encode().into_bytes()),
@@ -969,9 +997,36 @@ fn listed(
         );
         return;
     }
-    // The rows are read from what the cache took of the list, as the event stream reads them: what
-    // `ls` sees is what `events` says.
-    let statuses: Vec<_> = survey.known.iter().map(Known::status).collect();
+    let scene = scene_of(app, server, from, &survey.known, &survey.records);
+    let now = epoch_seconds();
+    let mut text = match format {
+        Format::Text => scene.text(now),
+        Format::Json => scene.json(),
+    };
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    letter.answer(Reply::Text(text).encode().into_bytes());
+}
+
+fn epoch_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// What `ls` and `events` tell: the windows as they are, the terminals of the server as the cache
+/// took them (`known`) with who opened which (`records`) and what the panes say of them, and at
+/// the level of `server` the terminals of the other machines. The one builder of both, so that
+/// what `ls` sees is what `events` says.
+fn scene_of(
+    app: &AppDelegate,
+    server: &Server,
+    from: Option<&str>,
+    known: &[Known],
+    records: &[(Terminal, Record)],
+) -> Scene {
+    let statuses: Vec<_> = known.iter().map(Known::status).collect();
     let (windows, typing) = windows_of(app, &server.account, server.level);
     // The numbers the keyboard came to the panes by: the one with the largest has it now, and a
     // pane's place in the order is how many of the listed panes came after it. A pane of another
@@ -992,29 +1047,214 @@ fn listed(
     let mut rows = state(|state| {
         listing::rows(
             statuses,
-            &survey.records,
+            records,
             &|terminal| state.waiting.waits(&server.account, terminal),
             &|terminal| marks_of(app, &server.account, terminal, &orders, holder_hidden),
         )
     });
     rows.extend(machine_rows(app, &server.account, server.level));
-    let scene = Scene {
+    Scene {
         caller: from.map(str::to_owned),
         typing,
         windows: Some(windows),
         terminals: rows,
-    };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let mut text = match format {
-        Format::Text => scene.text(now),
-        Format::Json => scene.json(),
-    };
-    if !text.ends_with('\n') {
-        text.push('\n');
     }
-    letter.answer(Reply::Text(text).encode().into_bytes());
+}
+
+// ─── events ──────────────────────────────────────────────────────────────
+
+/// `bateri events`: the server is asked for its terminals now, as `ls` does, and the reader is
+/// told the scene and then, as the scene moves, what moved.
+fn events(letter: Letter, server: Server, from: Option<String>, format: Format) {
+    let account = server.account.clone();
+    hold_service::survey(&account, move |survey| {
+        DispatchQueue::main().exec_async(move || {
+            // audit: a block running on the main queue is on the main thread by definition.
+            let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
+            match app::delegate(mtm) {
+                Some(app) => subscribe(&app, letter, server, from, format, survey),
+                None => letter.hang_up(),
+            }
+        });
+    });
+}
+
+fn subscribe(
+    app: &AppDelegate,
+    letter: Letter,
+    mut server: Server,
+    from: Option<String>,
+    format: Format,
+    survey: Survey,
+) {
+    if survey.terminals.is_none() {
+        refuse(
+            letter,
+            Kind::Failed,
+            "the server did not give its terminals in time",
+        );
+        return;
+    }
+    // The level of this moment, not of the one the request was asked at.
+    server.level = command_level(app, &server.account, &server.host);
+    if server.level == CommandLevel::Off {
+        let why = level::refusal(server.level, level::Why::Off, server.host_name());
+        refuse(letter, Kind::Refused, &why);
+        return;
+    }
+    let now = epoch_seconds();
+    let scene = scene_of(
+        app,
+        &server,
+        from.as_deref(),
+        &survey.known,
+        &survey.records,
+    );
+    let (stream, first) = events::Stream::open(format, &scene, now);
+    let farewell = stream.farewell(SLOW_READER, now);
+    letter.say(
+        Reply::Text(first).encode().into_bytes(),
+        farewell.into_bytes(),
+    );
+    // A reader that goes (the command ended, the connection went) is let go of on the main queue.
+    letter.gone().when_over(|| {
+        DispatchQueue::main().exec_async(|| {
+            state(|state| {
+                state
+                    .events
+                    .retain(|subscriber| !subscriber.letter.gone().is_over());
+            });
+        });
+    });
+    state(|state| {
+        state.events.push(Subscriber {
+            letter,
+            server,
+            from,
+            stream,
+            opened: survey.records,
+        });
+    });
+    arm_events_refresh();
+}
+
+/// What the reader that does not take what it is told is told when it is let go of.
+const SLOW_READER: &str = "the app stopped the stream: it was not read as fast as it was written";
+
+/// The scene may be another now: a layout edge, the keyboard, a view, what a server said of a
+/// terminal, what an agent said. Cheap while nobody reads the stream; for those who do, the scene
+/// is read again once the changes that come together have, and what moved is told.
+pub(crate) fn scene_moved() {
+    let arm = STATE.with(|state| match state.try_borrow_mut() {
+        Ok(mut state) => {
+            !state.events.is_empty() && !std::mem::replace(&mut state.events_due, true)
+        }
+        // Said from inside an edit of the state: the main queue says it again a moment later.
+        Err(_) => {
+            DispatchQueue::main().exec_async(scene_moved);
+            false
+        }
+    });
+    if arm {
+        crate::arrange::after(EVENTS_SETTLE, |app| {
+            state(|state| state.events_due = false);
+            publish_events(app);
+        });
+    }
+}
+
+/// Tells each reader what moved since it was last told, at the level its server has now: a server
+/// whose commands were turned off closes its readers' streams with the reason.
+fn publish_events(app: &AppDelegate) {
+    let subscribers = state(|state| std::mem::take(&mut state.events));
+    let now = epoch_seconds();
+    let mut kept = Vec::new();
+    for mut subscriber in subscribers {
+        if subscriber.letter.gone().is_over() {
+            continue;
+        }
+        let account = subscriber.server.account.clone();
+        subscriber.server.level = command_level(app, &account, &subscriber.server.host);
+        if subscriber.server.level == CommandLevel::Off {
+            let why = level::refusal(
+                subscriber.server.level,
+                level::Why::Off,
+                subscriber.server.host_name(),
+            );
+            let line = subscriber.stream.farewell(&why, now);
+            subscriber.letter.answer(line.into_bytes());
+            continue;
+        }
+        let known = hold_service::known(&account);
+        let scene = scene_of(
+            app,
+            &subscriber.server,
+            subscriber.from.as_deref(),
+            &known,
+            &subscriber.opened,
+        );
+        let lines = subscriber.stream.moved(&scene, now);
+        if !lines.is_empty() {
+            let farewell = subscriber.stream.farewell(SLOW_READER, now);
+            subscriber
+                .letter
+                .say(lines.into_bytes(), farewell.into_bytes());
+        }
+        kept.push(subscriber);
+    }
+    state(|state| {
+        // A reader that came while these were being told is behind them.
+        kept.append(&mut state.events);
+        state.events = kept;
+    });
+}
+
+/// Sets the clock that asks the readers' servers for their terminals again, if it is not set and
+/// there are readers: the app is told of what the terminals it shows do, and of a terminal a
+/// program on a server starts only by asking.
+fn arm_events_refresh() {
+    let arm = state(|state| {
+        !state.events.is_empty() && !std::mem::replace(&mut state.events_ticking, true)
+    });
+    if arm {
+        crate::arrange::after(EVENTS_REFRESH, |_| {
+            state(|state| state.events_ticking = false);
+            refresh_events();
+        });
+    }
+}
+
+/// Asks each server a reader is on for its terminals (and who opened which): what came is in the
+/// cache and tells the readers by itself ([`scene_moved`]); the openers are kept for the scenes.
+fn refresh_events() {
+    let mut accounts: Vec<String> = state(|state| {
+        state
+            .events
+            .iter()
+            .map(|subscriber| subscriber.server.account.clone())
+            .collect()
+    });
+    accounts.sort();
+    accounts.dedup();
+    for account in accounts {
+        let own = account.clone();
+        hold_service::survey(&account, move |survey| {
+            DispatchQueue::main().exec_async(move || {
+                if survey.terminals.is_none() {
+                    return;
+                }
+                state(|state| {
+                    for subscriber in &mut state.events {
+                        if subscriber.server.account == own {
+                            subscriber.opened.clone_from(&survey.records);
+                        }
+                    }
+                });
+                scene_moved();
+            });
+        });
+    }
+    arm_events_refresh();
 }
 
 /// The rows of the terminals of every other machine this Mac has an account on, when the level
@@ -1617,6 +1857,7 @@ fn message(app: &AppDelegate, letter: Letter, server: &Server, from: Option<&str
     {
         // The tab's row reads the report again.
         tab.activity_changed();
+        scene_moved();
     }
     letter.answer(Reply::Done.encode().into_bytes());
 }

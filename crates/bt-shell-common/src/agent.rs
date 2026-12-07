@@ -33,6 +33,7 @@
 
 pub mod arrange;
 pub mod browser;
+pub mod events;
 pub mod level;
 pub mod listing;
 pub mod message;

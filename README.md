@@ -211,6 +211,7 @@ bateri tab --new-group api --label web           # in a group made for it; also 
 bateri window -- make watch                      # in a window of its own; the keyboard stays where it was
 bateri split -- zsh                              # a shell named alone is a shell: its dock, and bateri in it (also fish, bash 4.4+)
 bateri ls [--json]                               # windows, groups, tabs, splits, and the server's panes
+bateri events [--json]                           # the scene as ls says it, then a line for each change, until you stop it
 bateri send p9 'q'                               # type into a pane (kablo's send)
 bateri send-key p9 enter
 bateri capture p9                                # what is on its screen
@@ -236,6 +237,23 @@ bateri hotkey [show|hide|toggle|pin|unpin]       # the hotkey window of this com
 bateri split -S prod -- make test                # a terminal on the server prod (full level only); prints p9@prod
 bateri send p9@prod 'q'                          # capture, send-key and wait reach it the same way
 ```
+
+**What changes.** `bateri events --json` writes one line per change and does not end: the first is the
+scene (what `bateri ls --json` says, with `"type":"scene"`), and after it a line for each window, tab,
+layout, pane, terminal or program record that changes, a bell, a notification, a command that ends or
+starts, and where the keyboard went. Each is an object with `type`, `at` (seconds since the Unix epoch) and
+what changed, whole: `{"type":"program_status_changed","at":1765100000,"pane":"p4","id":"","state":"blocked","msg":"Allow?",…}`.
+A program's own status (`working`, `blocked`, `done`, `idle`, `error`) is in `status` in `ls`, in
+`terminal_started` and in `program_status_changed` here, and `null` means bateri does not know yet, which is
+not the same as none (`program_status_cleared` says the program has none). The windows, tabs, layouts, panes
+and terminals are the ones `bateri ls` lists at your level: `own` and `screen` see the terminals of this
+machine (and, at `screen`, the addresses of the panes of the others in the layout), `full` sees the
+terminals of your other machines too. For those terminals the stream also says what `ls` does not: a
+bell, a notification with its words, and a command that starts or ends with its exit code. A reader skips
+the types and keys it does not know. Without `--json` the first block is what `bateri ls` writes and each
+change is one line a person reads. The command ends with 69 when bateri is not running; when it stops
+reading for long enough, or the machine's commands are turned off, the app ends the stream with a `closed`
+line.
 
 **A program's view.** A pane that shows a view a program draws (`bateri ls` says `(view)` after its
 program) is read with `bateri view p9`: one line to each button, link, field and box that scrolls, with a

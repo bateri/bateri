@@ -132,6 +132,9 @@ pub struct SshBackend {
     /// The terminals an account keeps in the background are not what they were
     /// ([`Backend::background_changed`]).
     pub listed: BackgroundNews,
+    /// What an account's terminals are known to be is not what it was
+    /// ([`Backend::known_changed`]).
+    pub watched: BackgroundNews,
     /// The folder a server's account offers its programs is made ([`Backend::stage_ready`]).
     pub staged: BackgroundNews,
     /// The application takes what the programs on a server say to it: `Some` makes the
@@ -899,6 +902,10 @@ impl Backend for SshBackend {
 
     fn background_changed(&self, account: &str) {
         (self.listed)(account);
+    }
+
+    fn known_changed(&self, account: &str) {
+        (self.watched)(account);
     }
 
     fn takes_mail(&self) -> bool {

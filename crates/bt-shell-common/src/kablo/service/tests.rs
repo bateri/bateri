@@ -183,6 +183,8 @@ struct Fake {
     slow_open_millis: AtomicU64,
     /// What a pane was told the relay kept of its program's records ([`Backend::records_kept`]).
     kept: Mutex<Vec<(PaneUuid, Vec<kablo_proto::v1::StatusRecord>)>>,
+    /// The accounts whose known terminals changed, in order ([`Backend::known_changed`]).
+    known_told: Mutex<Vec<String>>,
 }
 
 impl Fake {
@@ -235,6 +237,7 @@ impl Fake {
             lines: Mutex::new(Vec::new()),
             slow_open_millis: AtomicU64::new(0),
             kept: Mutex::new(Vec::new()),
+            known_told: Mutex::new(Vec::new()),
         })
     }
 
@@ -606,6 +609,13 @@ impl Backend for Fake {
 
     fn program_changed(&self, pane: &PaneUuid) {
         self.fronted.lock().expect("lock").push(pane.clone());
+    }
+
+    fn known_changed(&self, account: &str) {
+        self.known_told
+            .lock()
+            .expect("lock")
+            .push(account.to_owned());
     }
 
     fn records_kept(&self, pane: &PaneUuid, records: &[kablo_proto::v1::StatusRecord], _: u64) {
@@ -5062,6 +5072,83 @@ fn the_conversation_of_a_letter_is_over_when_the_program_hangs_up_on_it() {
 }
 
 #[test]
+fn a_letter_says_a_part_at_a_time_and_the_conversation_stays_open_until_it_is_answered() {
+    let (rig, _holder, _terminal) = mail_rig("letter-say");
+    let stream = program_opens(&rig, None);
+    rig.world.bridge().sender_data(stream, b"events\n");
+    rig.world.bridge().sender_eof(stream);
+    let letter = rig.world.letter();
+    letter.say(b"one\n".to_vec(), b"bye\n".to_vec());
+    until("the first part", || {
+        rig.world.bridge().said_to_sender(stream) == b"one\n"
+    });
+    letter.say(b"two\n".to_vec(), b"bye\n".to_vec());
+    until("the second part", || {
+        rig.world.bridge().said_to_sender(stream) == b"one\ntwo\n"
+    });
+    assert!(
+        !rig.world.bridge().app_finished(stream),
+        "nothing ended the conversation"
+    );
+    assert!(!letter.gone().is_over());
+    letter.answer(b"three\n".to_vec());
+    until("the end", || {
+        rig.world.bridge().said_to_sender(stream) == b"one\ntwo\nthree\n"
+            && rig.world.bridge().app_finished(stream)
+    });
+    assert_eq!(rig.world.bridge().breaches(), 0);
+}
+
+#[test]
+fn what_is_said_past_the_backlog_is_a_farewell_and_the_end_of_the_conversation() {
+    let (rig, _holder, _terminal) = mail_rig("letter-backlog");
+    let stream = program_opens(&rig, None);
+    rig.world.bridge().sender_eof(stream);
+    let letter = rig.world.letter();
+    let (over, hears) = std::sync::mpsc::channel();
+    letter.gone().when_over(move || {
+        let _ = over.send(());
+    });
+    letter.say(b"before\n".to_vec(), b"too slow\n".to_vec());
+    until("what went before", || {
+        rig.world.bridge().said_to_sender(stream) == b"before\n"
+    });
+    letter.say(vec![b'x'; SAY_BACKLOG + 1], b"too slow\n".to_vec());
+    hears
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the conversation is over");
+    // What the program has not taken is not said: the farewell is, on a line of its own.
+    until("the farewell is all it was told after that", || {
+        rig.world.bridge().said_to_sender(stream) == b"before\n\ntoo slow\n"
+            && rig.world.bridge().app_finished(stream)
+    });
+    // Let go of after that, the letter hangs up on nothing: the farewell is not cut off.
+    drop(letter);
+    assert!(!rig.world.bridge().app_closed(stream));
+    assert_eq!(rig.world.bridge().breaches(), 0);
+}
+
+#[test]
+fn a_letter_that_is_said_to_after_the_program_hung_up_says_nothing_and_leaves_no_hang_up() {
+    let (rig, _holder, _terminal) = mail_rig("letter-say-gone");
+    let stream = program_opens(&rig, None);
+    rig.world.bridge().sender_eof(stream);
+    let letter = rig.world.letter();
+    let (over, hears) = std::sync::mpsc::channel();
+    letter.gone().when_over(move || {
+        let _ = over.send(());
+    });
+    rig.world.bridge().sender_close(stream);
+    hears
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the program is gone");
+    assert!(letter.gone().is_over());
+    letter.say(b"late\n".to_vec(), b"bye\n".to_vec());
+    drop(letter);
+    assert_eq!(rig.world.bridge().breaches(), 0);
+}
+
+#[test]
 fn the_conversation_of_a_letter_is_over_when_it_is_answered_or_given_up() {
     let (rig, _holder, _terminal) = mail_rig("letter-answered");
     let told = |letter: &Letter| {
@@ -9399,6 +9486,41 @@ fn the_records_of_a_terminal_nobody_shows_reach_the_cache_when_they_change() {
         .find(|known| known.terminal == agent)
         .expect("listed");
     assert_eq!(known.exit, Some(Exit::Code(4)));
+}
+
+/// What a terminal nobody shows says of its program is told to the application as it changes, and
+/// what stays the same is not told again.
+#[test]
+fn the_application_is_told_when_what_is_known_of_the_terminals_changes() {
+    let rig = Rig::new("known-told");
+    let _holder = Holder::new(&rig.socket(), "b-1");
+    rig.terminals(1);
+    let agent = rig.world.bridge().add("agent-1", Size::default());
+    rig.service.refresh_background();
+    until("the agent is known", || {
+        rig.service
+            .known(ACCOUNT)
+            .iter()
+            .any(|known| known.terminal == agent)
+    });
+    let told = || rig.world.known_told.lock().expect("lock").len();
+    until("told of it", || told() > 0);
+    rig.world
+        .bridge()
+        .set_state(&agent, reporting("claude", Some(vec![working_record()])));
+    until("the records are known", || {
+        records_of(&rig, "agent-1") == Some(vec![working_record()])
+    });
+    let after = told();
+    assert!(after >= 2, "told of the change too: {after}");
+    assert!(
+        rig.world
+            .known_told
+            .lock()
+            .expect("lock")
+            .iter()
+            .all(|account| account == ACCOUNT)
+    );
 }
 
 /// A relay that does not keep the records says nothing of them, and the cache does not make them

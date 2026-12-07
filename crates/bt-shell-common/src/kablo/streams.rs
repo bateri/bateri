@@ -294,6 +294,16 @@ impl Client {
         self.streams.of(talk).map(|stream| stream.unsent.len())
     }
 
+    /// The owner takes back what it said that has not gone yet (past the window), for what it
+    /// has to say instead. What went is not taken back. `false` when the stream is not on.
+    pub fn drop_unsent(&mut self, talk: Talk) -> bool {
+        let Some(stream) = self.streams.of(talk) else {
+            return false;
+        };
+        stream.unsent.clear();
+        true
+    }
+
     /// The owner has nothing more to say: `eof` follows what was said. The stream is over
     /// ([`Over::Finished`]) when the server has said all it had too, if it is not a program's.
     /// `false` when it is not on.

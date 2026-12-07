@@ -840,6 +840,8 @@ define_class!(
             if let Some(app) = app::delegate(self.mtm()) {
                 app.settle_heads_later();
             }
+            // What is on screen is what `bateri events` tells of a pane.
+            crate::agent::scene_moved();
             // The big view's wake lapses with a window nobody sees and is set again with it.
             if visible && let Some(view) = self.ivars().root.overview() {
                 view.resume();

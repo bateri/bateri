@@ -177,6 +177,10 @@ pub trait PaneHost {
     /// that draws no such icon (the tests'); `activity_changed`'s is a command's or the
     /// screen's.
     fn program_changed(&self, _pane: u64) {}
+    /// What `bateri ls` says of the panes may be another now (the keyboard came to this pane, a
+    /// view came up or went down in it): the readers of `bateri events` are told what moved.
+    /// Nothing for an owner that has no such readers (the tests').
+    fn scene_moved(&self) {}
     /// The room of a card that hangs in the pane's corner ([`TerminalPane::set_corner_card`])
     /// changed: the pane's size, or the find panel taking the corner or leaving it
     /// ([`TerminalPane::corner_card_top`]). The card is as wide as the pane lets it be and its
@@ -7127,6 +7131,8 @@ impl TerminalPane {
     /// The pane's page came up or went down: the inspectors that look at it read it again.
     fn page_changed(&self) {
         crate::inspector::target_changed(self.mtm(), self.id());
+        // A view came up or went down: `bateri ls` says so, and so does `bateri events`.
+        self.host().scene_moved();
     }
 
     /// What View ▸ Inspect Page is asked of this pane, as the key or the menu asks it.
@@ -7574,6 +7580,7 @@ impl TerminalPane {
     fn note_keyboard_came(&self) {
         let next = KEYBOARD_ORDER.fetch_add(1, Ordering::Relaxed) + 1;
         self.ivars().keyboard_order.set(next);
+        self.host().scene_moved();
     }
 
     /// Where the keyboard has been in this pane, among the app's panes: the number it had the

@@ -132,6 +132,7 @@ impl World {
             program: Box::new(|_| ()),
             kept: Box::new(|_, _, _| ()),
             listed: Box::new(|_| ()),
+            watched: Box::new(|_| ()),
             staged: Box::new(|_| ()),
             mail: None,
             notes: None,
