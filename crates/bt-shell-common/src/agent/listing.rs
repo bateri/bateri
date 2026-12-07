@@ -19,7 +19,7 @@
 //! `name:"t9"` instead: it cannot be written to a command.
 //!
 //! Then **what they are**: one table row per terminal the server has (`ID TAB LABEL PROGRAM STATE
-//! AGE QUIET SIZE OPENED BY DIRECTORY`), every column of it from the server's own statement
+//! STATUS AGE QUIET SIZE OPENED BY DIRECTORY`), every column of it from the server's own statement
 //! ([`kablo_proto::v1::Status`]) so that it reads the same with the bateri app away; `TAB` is the id of
 //! its tab. A terminal in no tab says `none` there (it is in the list of what runs in the
 //! background) and one whose pane is waiting for the bateri app says `waiting`.
@@ -31,6 +31,18 @@
 //! id (what is not shown is not named). A tab has a label here only when the user or an agent
 //! gave it one, and a title only when it comes from a terminal of this server (the one that builds
 //! a [`Tab`] decides; this prints what it is given).
+//!
+//! **What a level that reaches other machines is told besides.** At `full` the table has a row for
+//! each terminal of every other machine too, by its address (`p1@rasp`; [`Row::machine`]): the
+//! level reads those panes already (`capture`), so what `ls` says of them is no more than that.
+//! At `screen` the tree names such a pane by its address and the table has no row for it.
+//!
+//! **What the program says of itself.** `STATUS` is the state of the program's own record (the
+//! one with no id; `working`, `blocked`, `done`, `error`, `idle`); `-` where there is none or the
+//! terminal is not running, `unknown` where the server cannot say (a relay from before the
+//! records, or one that took the terminal over and has heard nothing since). The JSON says all
+//! the records, `null` for "not known" and `[]` for "there are none" ([`json_records`]), the title
+//! the program set (`title`) and the agent's last reply (`reply`).
 //!
 //! **Where the words come from.** What a terminal is doing is one reading of the server's times
 //! ([`crate::kablo::roster::activity_at`], the card's own), `idle` only for a shell waiting for
@@ -50,7 +62,7 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use bt_core::running_counter;
-use kablo_proto::v1::{Exit, State, Status};
+use kablo_proto::v1::{Exit, State, Status, StatusRecord};
 
 use super::Terminal;
 use super::notes::Record;
@@ -151,6 +163,21 @@ impl Node {
                 first,
                 second,
             } => Node::split(*axis, *ratio, first.folded(), second.folded()),
+        }
+    }
+
+    /// The panes of other machines that are terminals known by name, as `(machine, name)`.
+    fn remotes<'a>(&'a self, into: &mut Vec<(&'a str, &'a str)>) {
+        match self {
+            Node::Pane(Pane::Remote {
+                machine,
+                name: Some(name),
+            }) => into.push((machine, name)),
+            Node::Pane(_) => {}
+            Node::Split { first, second, .. } => {
+                first.remotes(into);
+                second.remotes(into);
+            }
         }
     }
 
@@ -260,6 +287,9 @@ pub struct Window {
 pub struct Row {
     /// What the server says of it.
     pub status: Status,
+    /// The machine it is on, when that is not this server (`rasp`; this computer is `local`): only
+    /// a level that reaches other machines is given such rows ([`super::level::lists_machines`]).
+    pub machine: Option<String>,
     /// The terminal that opened it, when one did.
     pub opened_by: Option<String>,
     /// Its pane waits for the bateri app: it was opened while the bateri app was away.
@@ -289,10 +319,13 @@ impl ViewKind {
 
 /// What `ls` tells of a terminal's pane that the server cannot: the view it shows, and in what order the
 /// keyboard has been in it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Marks {
     /// The view the pane shows, where it shows one.
     pub view: Option<ViewKind>,
+    /// The last thing an agent in the pane said (`bateri message`: its hook's reply), as the pane
+    /// keeps it.
+    pub reply: Option<String>,
     /// 1 for the pane that has the keyboard now, 2 for the listed pane that had it before, and so
     /// on, among the panes of this machine that have had it since the app began; none for a pane
     /// that has not. A pane the listing does not show takes no number: when it is the one that has
@@ -333,8 +366,28 @@ pub fn rows(
                 waiting: terminal.is_some_and(waits),
                 marks: terminal.map(marks).unwrap_or_default(),
                 opened_by,
+                machine: None,
                 status,
             }
+        })
+        .collect()
+}
+
+/// The rows of the terminals another machine has: each by its address, with nothing of the app's
+/// own to say of its pane but what `marks` gives (its view and its agent's reply).
+pub fn machine_rows(
+    machine: &str,
+    terminals: Vec<Status>,
+    marks: &dyn Fn(&str) -> Marks,
+) -> Vec<Row> {
+    terminals
+        .into_iter()
+        .map(|status| Row {
+            marks: marks(status.id.as_str()),
+            waiting: false,
+            opened_by: None,
+            machine: Some(machine.to_owned()),
+            status,
         })
         .collect()
 }
@@ -461,12 +514,13 @@ fn order(id: &str) -> (bool, u64, &str) {
     }
 }
 
-const COLUMNS: [&str; 10] = [
+const COLUMNS: [&str; 11] = [
     "ID",
     "TAB",
     "LABEL",
     "PROGRAM",
     "STATE",
+    "STATUS",
     "AGE",
     "QUIET",
     "SIZE",
@@ -487,11 +541,33 @@ impl Scene {
         })
     }
 
-    /// The label kablo has for a terminal, as a person set it.
-    fn label_of(&self, terminal: &str) -> Option<String> {
+    /// Where the terminal of a row is on screen: its window and tab, whichever machine it is on.
+    fn place_of(&self, row: &Row) -> Option<(&Window, &Tab)> {
+        let Some(machine) = row.machine.as_deref() else {
+            return self.tab_of(row.status.id.as_str());
+        };
+        let windows = self.windows.as_ref()?;
+        windows.iter().find_map(|window| {
+            window.tabs.iter().find_map(|tab| {
+                let mut found = Vec::new();
+                tab.tree.remotes(&mut found);
+                found
+                    .contains(&(machine, row.status.id.as_str()))
+                    .then_some((window, tab))
+            })
+        })
+    }
+
+    /// The row of a terminal of this server.
+    fn own_row(&self, terminal: &str) -> Option<&Row> {
         self.terminals
             .iter()
-            .find(|row| row.status.id.as_str() == terminal)
+            .find(|row| row.machine.is_none() && row.status.id.as_str() == terminal)
+    }
+
+    /// The label kablo has for a terminal, as a person set it.
+    fn label_of(&self, terminal: &str) -> Option<String> {
+        self.own_row(terminal)
             .and_then(|row| row.status.label.as_deref())
             .filter(|label| !label.is_empty())
             .map(printable)
@@ -499,14 +575,24 @@ impl Scene {
 
     /// Whether the terminal's pane has the keyboard now.
     fn is_focused(&self, terminal: &str) -> bool {
-        self.terminals
-            .iter()
-            .any(|row| row.status.id.as_str() == terminal && row.marks.focus_rank == Some(1))
+        self.own_row(terminal)
+            .is_some_and(|row| row.marks.focus_rank == Some(1))
     }
 
+    /// Whether the terminal's pane shows a view.
+    fn shows_view(&self, terminal: &str) -> bool {
+        self.own_row(terminal)
+            .is_some_and(|row| row.marks.view.is_some())
+    }
+
+    /// The rows in the order of the table: this server's, then each other machine's by its name;
+    /// in each, the agents' numbers in order, then any other name.
     fn rows(&self) -> Vec<&Row> {
         let mut rows: Vec<&Row> = self.terminals.iter().collect();
-        rows.sort_by(|a, b| order(a.status.id.as_str()).cmp(&order(b.status.id.as_str())));
+        rows.sort_by(|a, b| {
+            (a.machine.as_deref(), order(a.status.id.as_str()))
+                .cmp(&(b.machine.as_deref(), order(b.status.id.as_str())))
+        });
         rows
     }
 
@@ -549,6 +635,7 @@ impl Scene {
                     let notes = PaneNotes {
                         label: &|name| self.label_of(name),
                         focused: &|name| self.is_focused(name),
+                        view: &|name| self.shows_view(name),
                     };
                     write_window(&mut out, window, &notes);
                 }
@@ -565,21 +652,25 @@ impl Scene {
             out.push_str("No terminals.\n");
             return;
         }
-        let mut cells: Vec<[String; 10]> = vec![COLUMNS.map(str::to_owned)];
+        let mut cells: Vec<[String; 11]> = vec![COLUMNS.map(str::to_owned)];
         for row in rows {
             let status = &row.status;
-            let tab = match self.tab_of(status.id.as_str()) {
+            let tab = match self.place_of(row) {
                 Some((_, tab)) => named(IdKind::Tab, tab.id),
                 None if row.waiting => "waiting".to_owned(),
                 None if self.windows.is_none() => "-".to_owned(),
                 None => "none".to_owned(),
             };
             cells.push([
-                cell_name(status.id.as_str()),
+                match row.machine.as_deref() {
+                    Some(machine) => cell_remote(machine, status.id.as_str()),
+                    None => cell_name(status.id.as_str()),
+                },
                 tab,
                 or_dash(status.label.as_deref().map(printable)),
                 program_cell(status, row.marks.view),
                 Doing::of(status, now).text(),
+                status_cell(status),
                 since(now, status.started),
                 since(now, status.output_at),
                 format!("{}x{}", status.size.cols, status.size.rows),
@@ -587,7 +678,7 @@ impl Scene {
                 or_dash(status.cwd.as_deref().map(lossy)),
             ]);
         }
-        let mut widths = [0usize; 10];
+        let mut widths = [0usize; 11];
         for line in &cells {
             for (width, cell) in widths.iter_mut().zip(line) {
                 *width = (*width).max(cell.chars().count());
@@ -647,7 +738,10 @@ impl Scene {
         // The one reading of the times is the text's: `ls` says `now` only in words, and the
         // words are not in the data, so the data says what it is doing and when it began.
         out.push('{');
-        json_pane_name(out, status.id.as_str());
+        match row.machine.as_deref() {
+            Some(machine) => json_remote_name(out, machine, Some(status.id.as_str())),
+            None => json_pane_name(out, status.id.as_str()),
+        }
         out.push_str(",\"state\":");
         json_string(out, &state_name(status.state));
         out.push_str(",\"activity\":");
@@ -704,9 +798,18 @@ impl Scene {
         json_optional(out, row.opened_by.as_deref());
         out.push_str(",\"view\":");
         json_optional(out, row.marks.view.map(ViewKind::word));
+        out.push_str(",\"status\":");
+        json_records(out, records_of(status));
+        out.push_str(",\"title\":");
+        json_optional(
+            out,
+            status.activity.as_ref().and_then(|a| a.title.as_deref()),
+        );
+        out.push_str(",\"reply\":");
+        json_optional(out, row.marks.reply.as_deref());
         out.push_str(",\"focus_rank\":");
         json_number(out, row.marks.focus_rank.map(u64::from));
-        let (placed, at) = match self.tab_of(status.id.as_str()) {
+        let (placed, at) = match self.place_of(row) {
             Some(at) => ("tab", Some(at)),
             None if row.waiting => ("waiting", None),
             None if self.windows.is_none() => ("unknown", None),
@@ -914,6 +1017,39 @@ fn pane_field(terminal: &str) -> String {
     }
 }
 
+/// The records the server says of a terminal's program: `None` when it does not (a relay from
+/// before them, or one that has heard nothing since it took the terminal over), `Some` of nothing
+/// when there are none.
+pub(super) fn records_of(status: &Status) -> Option<&[StatusRecord]> {
+    status.activity.as_ref()?.records.as_deref()
+}
+
+/// What the table's `STATUS` says of a terminal: the state of the program's own record.
+fn status_cell(status: &Status) -> String {
+    if status.state != State::RUNNING {
+        return "-".to_owned();
+    }
+    match records_of(status) {
+        None => "unknown".to_owned(),
+        Some(records) => or_dash(
+            records
+                .iter()
+                .find(|record| record.id.is_empty())
+                .map(|record| printable(&record.state)),
+        ),
+    }
+}
+
+/// A terminal of another machine in the table's first column: `p1@rasp`, or the name and the
+/// machine where it has no number.
+fn cell_remote(machine: &str, terminal: &str) -> String {
+    let machine = printable(machine);
+    match Terminal::parse(terminal) {
+        Some(pane) => format!("{pane}@{machine}"),
+        None => format!("name:\"{}\" machine:\"{machine}\"", printable(terminal)),
+    }
+}
+
 /// A terminal in the table's first column: its id, or `name:"…"` when it has none.
 fn cell_name(terminal: &str) -> String {
     match Terminal::parse(terminal) {
@@ -946,6 +1082,8 @@ fn group_of<'a>(window: &'a Window, tab: &Tab) -> Option<&'a Group> {
 struct PaneNotes<'a> {
     label: &'a dyn Fn(&str) -> Option<String>,
     focused: &'a dyn Fn(&str) -> bool,
+    /// The pane shows a view: a page of the kit or a web view, not its terminal.
+    view: &'a dyn Fn(&str) -> bool,
 }
 
 /// The program of a terminal as the table says it: where its pane shows a view, `(view)` after it.
@@ -1121,6 +1259,9 @@ fn write_node(
             if (notes.focused)(name) {
                 out.push_str(" (focused)");
             }
+            if (notes.view)(name) {
+                out.push_str(" (view)");
+            }
             write_layer(out, layer);
             out.push('\n');
         }
@@ -1183,6 +1324,60 @@ fn json_number(out: &mut String, number: Option<u64>) {
         }
         None => out.push_str("null"),
     }
+}
+
+/// One record of what a program says of itself, by kablo's names (`list --json`'s): the
+/// fields the program gave, `since` and `updated_at` as seconds of the Unix epoch of the clock
+/// of the machine the terminal is on (`null` where the relay did not know them), and `owner`, the
+/// program in front that reported it.
+pub(super) fn json_record(out: &mut String, record: &StatusRecord) {
+    out.push_str("{\"state\":");
+    json_string(out, &record.state);
+    out.push_str(",\"kind\":");
+    json_optional(out, record.kind.as_deref());
+    out.push_str(",\"progress\":");
+    json_number(out, record.progress.map(u64::from));
+    out.push_str(",\"app\":");
+    json_optional(out, record.app.as_deref());
+    out.push_str(",\"effective_app\":");
+    json_optional(out, record.effective_app.as_deref());
+    out.push_str(",\"id\":");
+    json_string(out, &record.id);
+    out.push_str(",\"title\":");
+    json_optional(out, record.title.as_deref());
+    out.push_str(",\"msg\":");
+    json_optional(out, record.msg.as_deref());
+    out.push_str(",\"updated_at\":");
+    json_number(out, record.updated_at);
+    out.push_str(",\"since\":");
+    json_number(out, record.since);
+    out.push_str(",\"owner\":");
+    json_optional(
+        out,
+        record
+            .owner
+            .as_deref()
+            .map(String::from_utf8_lossy)
+            .as_deref(),
+    );
+    out.push('}');
+}
+
+/// The records of a terminal's program as a list: `null` where the server does not say
+/// ([`records_of`]), `[]` where it says there are none.
+pub(super) fn json_records(out: &mut String, records: Option<&[StatusRecord]>) {
+    let Some(records) = records else {
+        out.push_str("null");
+        return;
+    };
+    out.push('[');
+    for (i, record) in records.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        json_record(out, record);
+    }
+    out.push(']');
 }
 
 /// A share as a short decimal: `0.5`, `0.333`.

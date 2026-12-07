@@ -27,8 +27,8 @@ use bt_shell_common::kablo::ledger::{Ledger, ViewMark, WaitCause};
 use bt_shell_common::kablo::local;
 use bt_shell_common::kablo::roster::Background;
 use bt_shell_common::kablo::service::{
-    Answer, Backend, LocalAsk, PaneFound, PaneLink, Peer, QUIT_END_WAIT, Screen, Service, Setup,
-    Shown, Survey,
+    Answer, Backend, LocalAsk, Machine, PaneFound, PaneLink, Peer, QUIT_END_WAIT, Screen, Service,
+    Setup, Shown, Survey,
 };
 use bt_shell_common::kablo::ssh::SshBackend;
 use bt_shell_common::kablo::{SessionId, StatusRecord};
@@ -330,6 +330,13 @@ pub(crate) fn background_all() -> Vec<Background> {
         .get()
         .map(Service::background_all)
         .unwrap_or_default()
+}
+
+/// What the service knows of the terminals of every account it has a bridge for, running or not
+/// and shown by a pane or not ([`Service::machines`]), read without waiting for a server. None in
+/// a process without the service.
+pub(crate) fn machines() -> Vec<Machine> {
+    SERVICE.get().map(Service::machines).unwrap_or_default()
 }
 
 /// The terminals the server of `account` keeps that no pane of this Mac shows and no other Mac has

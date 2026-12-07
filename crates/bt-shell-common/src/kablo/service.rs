@@ -829,8 +829,26 @@ pub struct Survey {
     /// Every terminal the server has, as it said it just now; `None` when it could not be asked
     /// (no connection to it, or no answer in time).
     pub terminals: Option<Vec<Status>>,
+    /// The cache of the account at the moment the list came, in the order of the names: every
+    /// terminal the list has, taken in as the cache takes them (what the stream says of each
+    /// program is the server's word and cleaned of control characters), and the same the events
+    /// and the lists after it go on from. What `bateri ls` and `bateri events` write is read
+    /// from this, not from [`Survey::terminals`]. Empty when the list did not come.
+    pub known: Vec<Known>,
     /// Who opened which of them, as far as it could be read.
     pub records: Vec<(Terminal, Record)>,
+}
+
+/// What the service knows of the terminals of one machine this Mac has an account on, whether a
+/// pane shows them or not ([`Service::machines`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Machine {
+    /// The account (`user@host:port`; this Mac's own one is [`super::local::ACCOUNT`]).
+    pub account: String,
+    /// The server as the user typed it, for this Mac's own account the name of this computer.
+    pub host: String,
+    /// What the cache knows of each terminal, in the order of their names.
+    pub terminals: Vec<Known>,
 }
 
 /// The screen of a terminal no pane shows, as the server built it ([`Service::picture`]): the
@@ -1751,7 +1769,7 @@ pub struct Service {
     exited: Arc<Mutex<BTreeMap<String, Vec<SessionId>>>>,
     /// What each account's server said of every terminal it keeps, as the loop last wrote it
     /// ([`Service::known`]).
-    known: Arc<Mutex<BTreeMap<String, Vec<Known>>>>,
+    known: Arc<Mutex<BTreeMap<String, Machine>>>,
     /// Where the terminals that have to outlive this process are written down.
     ledger: Arc<Ledger>,
     /// The names panes of this Mac are to have for their terminals ([`Service::expect_name`]).
@@ -2019,8 +2037,19 @@ impl Service {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(account)
-            .cloned()
+            .map(|machine| machine.terminals.clone())
             .unwrap_or_default()
+    }
+
+    /// [`Service::known`] of every account the service has a bridge for, told by the server it
+    /// is on, in the order of the accounts' names.
+    pub fn machines(&self) -> Vec<Machine> {
+        self.known
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// [`Service::elsewhere`] of every account, the most recently written first.
@@ -2643,7 +2672,7 @@ struct Core {
     /// What [`Service::exited`] reads.
     exited: Arc<Mutex<BTreeMap<String, Vec<SessionId>>>>,
     /// What [`Service::known`] reads.
-    known: Arc<Mutex<BTreeMap<String, Vec<Known>>>>,
+    known: Arc<Mutex<BTreeMap<String, Machine>>>,
     /// The terminal each pane was last told the records of ([`Backend::records_kept`]): the first
     /// word of a terminal after its attach is the one that seeds, and no other.
     seeded: HashMap<PaneUuid, (String, SessionId)>,
@@ -2693,6 +2722,7 @@ struct Surveying {
     account: String,
     due: Instant,
     terminals: Option<Vec<Status>>,
+    known: Vec<Known>,
     records: Option<Vec<(Terminal, Record)>>,
     done: Box<dyn FnOnce(Survey) + Send>,
 }
@@ -3568,6 +3598,7 @@ impl Core {
             account,
             due: now + SURVEY_WAIT,
             terminals: None,
+            known: Vec::new(),
             records: None,
             done,
         });
@@ -3638,9 +3669,15 @@ impl Core {
 
     /// The server's list came: the surveys of the account that wait for it have it.
     fn listed_for_surveys(&mut self, account: &str, list: &[Status]) {
+        let known = self
+            .roster
+            .get(account)
+            .map(Roster::known)
+            .unwrap_or_default();
         for survey in &mut self.surveys {
             if survey.account == account && survey.terminals.is_none() {
                 survey.terminals = Some(list.to_vec());
+                survey.known = known.clone();
             }
         }
         self.finish_surveys(Instant::now());
@@ -3662,6 +3699,7 @@ impl Core {
         for survey in over {
             (survey.done)(Survey {
                 terminals: None,
+                known: Vec::new(),
                 records: survey.records.unwrap_or_default(),
             });
         }
@@ -3675,6 +3713,7 @@ impl Core {
             if whole || survey.due <= now {
                 (survey.done)(Survey {
                     terminals: survey.terminals,
+                    known: survey.known,
                     records: survey.records.unwrap_or_default(),
                 });
             } else {
@@ -3998,7 +4037,17 @@ impl Core {
         *self.known.lock().unwrap_or_else(|e| e.into_inner()) = self
             .roster
             .iter()
-            .map(|(account, roster)| (account.clone(), roster.known()))
+            .filter_map(|(account, roster)| {
+                let entry = self.accounts.get(account)?;
+                Some((
+                    account.clone(),
+                    Machine {
+                        account: account.clone(),
+                        host: entry.server.host.clone(),
+                        terminals: roster.known(),
+                    },
+                ))
+            })
             .collect();
         let before = std::mem::replace(
             &mut *self.background.lock().unwrap_or_else(|e| e.into_inner()),

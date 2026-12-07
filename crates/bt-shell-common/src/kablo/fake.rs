@@ -436,9 +436,31 @@ impl Bridge {
             return;
         };
         session.state = state.clone();
-        if (session.attached || session.watching) && self.age == Age::Current {
+        if self.age != Age::Current {
+            return;
+        }
+        if session.attached {
+            self.send(&Packet::about(id.clone(), Message::TerminalState(state)));
+        } else if session.watching {
+            let state = Self::told_to_a_watcher(session);
             self.send(&Packet::about(id.clone(), Message::TerminalState(state)));
         }
+    }
+
+    /// What a relay of today tells one that watches: the state with the stream's words in it,
+    /// the times and the label as the relay has them (a client that attaches is told the state
+    /// the test gave, and the rest by the attach).
+    fn told_to_a_watcher(session: &Session) -> TerminalState {
+        let mut state = session.state.clone();
+        if state.activity.is_none() {
+            state.activity = Some(kablo_proto::v1::Activity::default());
+        }
+        state.size = state.size.or(Some(session.size));
+        state.label = state.label.or_else(|| session.label.clone());
+        state.started = state.started.or(session.activity.started);
+        state.front_started = state.front_started.or(session.activity.front_started);
+        state.front_is_own = state.front_is_own.or(session.activity.front_is_own);
+        state
     }
 
     /// What the relay says of the terminal's times from now on (a relay from before
@@ -1138,7 +1160,7 @@ impl Bridge {
             Message::Watch if self.age == Age::Current => {
                 if let Some(session) = self.sessions.get_mut(&id) {
                     session.watching = true;
-                    let state = session.state.clone();
+                    let state = Self::told_to_a_watcher(session);
                     self.send(&Packet::about(id, Message::TerminalState(state)));
                 }
             }

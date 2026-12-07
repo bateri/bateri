@@ -517,11 +517,14 @@ fn a_terminal_nobody_attaches_is_told_when_it_is_watched_and_at_each_change() {
     rig.connect();
     assert!(rig.client.watch(&terminal));
     rig.pump();
-    // Told at once, so that what the later ones change is known.
+    // Told at once, so that what the later ones change is known: with the stream's words in it,
+    // as a relay of today tells a watcher, and nothing of them yet.
+    let first = states(&rig.take(), &terminal);
+    assert_eq!(first.len(), 1, "the state as it is");
+    assert_eq!(first[0].program, None);
     assert_eq!(
-        states(&rig.take(), &terminal),
-        [TerminalState::default()],
-        "the state as it is"
+        first[0].activity.as_ref().map(|said| said.records.clone()),
+        Some(None)
     );
     assert!(rig.client.is_watching(&terminal));
     assert!(!rig.client.is_attached(&terminal), "nothing was attached");
@@ -529,7 +532,10 @@ fn a_terminal_nobody_attaches_is_told_when_it_is_watched_and_at_each_change() {
     let working = saying("claude", vec![StatusRecord::new("", "working")]);
     rig.bridge.set_state(&terminal, working.clone());
     rig.pump();
-    assert_eq!(states(&rig.take(), &terminal), [working]);
+    let told = states(&rig.take(), &terminal);
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].program, working.program);
+    assert_eq!(told[0].activity, working.activity);
 
     // What the terminal's output alone does is not news, and a terminal nobody attached is given
     // no output.
@@ -582,10 +588,15 @@ fn a_watch_asked_before_the_connection_is_made_when_it_is_and_again_on_every_con
     rig.bridge.set_state(&terminal, working.clone());
     rig.take();
     rig.redial();
+    let told = states(&rig.take(), &terminal);
     assert_eq!(
-        states(&rig.take(), &terminal),
-        [working],
-        "the connection that is new says what the terminal is, though it changed while it was gone"
+        told.len(),
+        1,
+        "the connection that is new says what the terminal is"
+    );
+    assert_eq!(
+        told[0].activity, working.activity,
+        "though it changed while it was gone"
     );
 }
 

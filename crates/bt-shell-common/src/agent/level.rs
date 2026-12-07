@@ -119,6 +119,13 @@ pub const fn shown(level: CommandLevel, panes: Panes) -> bool {
     matches!(judge(level, Act::See, panes), Verdict::Allowed)
 }
 
+/// Whether `ls` gives a row for each terminal of the other machines (`p1@rasp`, with its program,
+/// its directory and what it says of itself): the level that reaches them, because it reads those
+/// panes already. A level that only sees them names their panes in the tree and nothing more.
+pub const fn lists_machines(level: CommandLevel) -> bool {
+    matches!(judge(level, Act::Reach, Panes::other(1)), Verdict::Allowed)
+}
+
 /// The one line a refusal says, for the host the command ran on: what is refused, the level it
 /// ran at and the setting that changes it. `host` is the server as the user typed it, or `None`
 /// for this computer.
@@ -258,6 +265,29 @@ mod tests {
             assert!(shown(level, OTHER), "{level:?}");
         }
         assert!(!shown(CommandLevel::Off, OWN));
+    }
+
+    #[test]
+    fn the_rows_of_other_machines_are_the_level_that_reaches_them() {
+        assert!(lists_machines(CommandLevel::Full));
+        for level in [CommandLevel::Off, CommandLevel::Own, CommandLevel::Screen] {
+            assert!(!lists_machines(level), "{level:?}");
+        }
+        // The level that lists their rows is the one that may read their panes, and sees them.
+        for level in [
+            CommandLevel::Off,
+            CommandLevel::Own,
+            CommandLevel::Screen,
+            CommandLevel::Full,
+        ] {
+            assert_eq!(
+                lists_machines(level),
+                judge(level, Act::Reach, OTHER) == Verdict::Allowed
+            );
+            if lists_machines(level) {
+                assert!(shown(level, OTHER), "{level:?}");
+            }
+        }
     }
 
     #[test]

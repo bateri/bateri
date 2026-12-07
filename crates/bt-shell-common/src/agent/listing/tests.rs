@@ -1,6 +1,6 @@
 use crate::agent::Anchor;
 use kablo_proto::SessionId;
-use kablo_proto::v1::{Exit, Size, State, Status};
+use kablo_proto::v1::{Activity, Exit, Size, State, Status, StatusRecord};
 
 use super::*;
 
@@ -19,9 +19,29 @@ fn status(id: &str, program: &str) -> Status {
     status
 }
 
+/// What the server says of a program that keeps `records` (`None`: it cannot say), with `title`
+/// as the title the program set.
+fn said(records: Option<Vec<StatusRecord>>, title: Option<&str>) -> Activity {
+    let mut said = Activity::default();
+    said.records = records;
+    said.title = title.map(str::to_owned);
+    said
+}
+
+/// A record with the fields a program that reports a state gives, as the relay times it.
+fn record(id: &str, state: &str, since: u64) -> StatusRecord {
+    let mut record = StatusRecord::new(id, state);
+    record.app = Some("claude-code".to_owned());
+    record.effective_app = Some("claude-code".to_owned());
+    record.updated_at = Some(since + 5);
+    record.since = Some(since);
+    record
+}
+
 fn row(status: Status) -> Row {
     Row {
         status,
+        machine: None,
         opened_by: None,
         waiting: false,
         marks: Marks::default(),
@@ -159,6 +179,8 @@ fn scene() -> Scene {
     shell.front_is_own = Some(true);
     shell.output_at = Some(NOW - 5);
     shell.cwd = Some(b"/home/ada/api".to_vec());
+    // The relay knows the program keeps no records: not the same as not knowing them.
+    shell.activity = Some(said(Some(Vec::new()), None));
 
     let mut htop = status("p7", "htop");
     htop.started = Some(NOW - 900);
@@ -166,6 +188,14 @@ fn scene() -> Scene {
     htop.front_started = Some(NOW - 125);
     htop.output_at = Some(NOW);
     htop.cwd = Some(b"/home/ada".to_vec());
+    let mut working = record("", "working", NOW - 125);
+    working.kind = Some("task".to_owned());
+    working.progress = Some(40);
+    working.title = Some("htop".to_owned());
+    htop.activity = Some(said(
+        Some(vec![working, record("lint", "done", NOW - 30)]),
+        Some("htop - ada"),
+    ));
 
     let mut ssh = status("p9", "ssh");
     ssh.secret = true;
@@ -197,6 +227,10 @@ fn scene() -> Scene {
     dev.front_is_own = Some(true);
     dev.output_at = Some(NOW - 1);
     dev.cwd = Some(b"/srv/app".to_vec());
+    let mut asking = record("", "blocked", NOW - 20);
+    asking.msg = Some("Allow `rm -rf build`?".to_owned());
+    asking.owner = Some(b"node".to_vec());
+    dev.activity = Some(said(Some(vec![asking]), None));
 
     // No pane has it: it is in the list of what runs in the background.
     let mut listed = status("p41", "zsh");
@@ -296,17 +330,17 @@ window id:w2 (hidden)
       pane name:\"b-0a1b\"
 window another machine
 
-ID             TAB   LABEL  PROGRAM  STATE            AGE      QUIET   SIZE    OPENED BY  DIRECTORY
-p4             t3    -      zsh      idle             1h 01m   5s      120x30  -          /home/ada/api
-p7             t3    -      htop     running 2m 05s   15m 00s  0s      120x30  -          /home/ada
-p9             t3    -      ssh      password prompt  12s      12s     120x30  -          -
-p12            t4    build  zsh      exited 1         6m 40s   5m 00s  120x30  p4         -
-p13            t4    -      make     signal 9         -        -       120x30  -          -
-p14            none  -      zsh      broken           -        -       120x30  -          -
-p15            t5    -      node     running          -        -       120x30  -          -
-p30            t9    -      node     running 1m 00s   1m 00s   1s      120x30  p4         /srv/app
-p41            none  -      zsh      idle             0s       0s      120x30  p4         -
-name:\"b-0a1b\"  t9    -      zsh      idle             25h 00m  2h 00m  120x30  -          -
+ID             TAB   LABEL  PROGRAM  STATE            STATUS   AGE      QUIET   SIZE    OPENED BY  DIRECTORY
+p4             t3    -      zsh      idle             -        1h 01m   5s      120x30  -          /home/ada/api
+p7             t3    -      htop     running 2m 05s   working  15m 00s  0s      120x30  -          /home/ada
+p9             t3    -      ssh      password prompt  unknown  12s      12s     120x30  -          -
+p12            t4    build  zsh      exited 1         -        6m 40s   5m 00s  120x30  p4         -
+p13            t4    -      make     signal 9         -        -        -       120x30  -          -
+p14            none  -      zsh      broken           -        -        -       120x30  -          -
+p15            t5    -      node     running          unknown  -        -       120x30  -          -
+p30            t9    -      node     running 1m 00s   blocked  1m 00s   1s      120x30  p4         /srv/app
+p41            none  -      zsh      idle             unknown  0s       0s      120x30  p4         -
+name:\"b-0a1b\"  t9    -      zsh      idle             unknown  25h 00m  2h 00m  120x30  -          -
 ";
     assert_eq!(scene().text(NOW), expected);
 }
@@ -615,9 +649,9 @@ You are p4.
 
 The bateri app is not connected, so what is on screen is not known.
 
-ID  TAB      LABEL  PROGRAM  STATE    AGE  QUIET  SIZE    OPENED BY  DIRECTORY
-p4  -        -      zsh      running  -    -      120x30  -          -
-p9  waiting  -      npm      running  -    -      120x30  p4         -
+ID  TAB      LABEL  PROGRAM  STATE    STATUS   AGE  QUIET  SIZE    OPENED BY  DIRECTORY
+p4  -        -      zsh      running  unknown  -    -      120x30  -          -
+p9  waiting  -      npm      running  unknown  -    -      120x30  p4         -
 ";
     assert_eq!(scene.text(NOW), expected);
     let json = scene.json();
@@ -1013,6 +1047,9 @@ fn the_json_is_json_and_says_what_the_text_says() {
             "output_at",
             "opened_by",
             "view",
+            "status",
+            "title",
+            "reply",
             "focus_rank",
             "placed",
             "window",
@@ -1099,7 +1136,7 @@ fn the_json_of_a_small_scene_is_this_exactly() {
     let expected = "{\"caller\":\"p4\",\"typing\":null,\"windows\":[
 {\"id\":\"w1\",\"visible\":true,\"groups\":[{\"id\":\"g1\",\"label\":\"api\"}],\"tabs\":[{\"id\":\"t3\",\"group\":\"g1\",\"keys\":\"⌘1\",\"label\":null,\"title\":null,\"selected\":true,\"zoomed\":null,\"tree\":{\"axis\":\"stacked\",\"ratio\":0.333,\"first\":{\"id\":\"p4\",\"name\":null,\"machine\":null,\"label\":null,\"on_screen\":true,\"floating\":false,\"minimized\":false},\"second\":{\"id\":\"p5\",\"name\":null,\"machine\":null,\"label\":null,\"on_screen\":true,\"floating\":false,\"minimized\":false}},\"cards\":[]}]}
 ],\"terminals\":[
-{\"id\":\"p4\",\"name\":null,\"machine\":null,\"state\":\"running\",\"activity\":\"idle\",\"program\":\"zsh\",\"directory\":\"/home/ada\",\"cols\":120,\"rows\":30,\"exit\":null,\"secret\":false,\"label\":null,\"started\":100,\"front_started\":null,\"front_is_own\":true,\"output_at\":160,\"opened_by\":null,\"view\":null,\"focus_rank\":null,\"placed\":\"tab\",\"window\":\"w1\",\"group\":\"g1\",\"tab\":\"t3\"}
+{\"id\":\"p4\",\"name\":null,\"machine\":null,\"state\":\"running\",\"activity\":\"idle\",\"program\":\"zsh\",\"directory\":\"/home/ada\",\"cols\":120,\"rows\":30,\"exit\":null,\"secret\":false,\"label\":null,\"started\":100,\"front_started\":null,\"front_is_own\":true,\"output_at\":160,\"opened_by\":null,\"view\":null,\"status\":null,\"title\":null,\"reply\":null,\"focus_rank\":null,\"placed\":\"tab\",\"window\":\"w1\",\"group\":\"g1\",\"tab\":\"t3\"}
 ]}
 ";
     assert_eq!(scene.json(), expected);
@@ -1527,7 +1564,7 @@ fn marked(marks: &[(&str, Marks)]) -> Scene {
             .iter_mut()
             .find(|row| row.status.id.as_str() == *name)
         {
-            row.marks = *mark;
+            row.marks = mark.clone();
         }
     }
     scene
@@ -1541,6 +1578,7 @@ fn the_pane_with_the_keyboard_is_focused_and_a_pane_that_shows_a_view_says_so_in
             Marks {
                 view: Some(ViewKind::Native),
                 focus_rank: Some(1),
+                ..Marks::default()
             },
         ),
         (
@@ -1548,16 +1586,17 @@ fn the_pane_with_the_keyboard_is_focused_and_a_pane_that_shows_a_view_says_so_in
             Marks {
                 view: Some(ViewKind::Web),
                 focus_rank: Some(2),
+                ..Marks::default()
             },
         ),
     ]);
     let text = scene.text(NOW);
     // Only the pane that has the keyboard now is focused, wherever it stands in the layout.
     assert!(
-        text.contains("pane id:p7 (on screen) (focused)\n"),
+        text.contains("pane id:p7 (on screen) (focused) (view)\n"),
         "{text}"
     );
-    assert!(text.contains("pane id:p9 (on screen)\n"), "{text}");
+    assert!(text.contains("pane id:p9 (on screen) (view)\n"), "{text}");
     assert!(!text.contains("p4 (on screen) (focused)"), "{text}");
     assert_eq!(text.matches("(focused)").count(), 1, "{text}");
     // The program says it is a view.
@@ -1588,4 +1627,266 @@ fn no_pane_is_focused_while_none_has_had_the_keyboard() {
     let text = scene().text(NOW);
     assert!(!text.contains("(focused)"), "{text}");
     assert!(!text.contains("(view)"), "{text}");
+}
+
+// ─── What the program says of itself, and the other machines' rows ──────────
+
+fn row_of<'a>(rows: &'a [Json], id: &str) -> &'a Json {
+    rows.iter()
+        .find(|row| row.get("id") == &Json::String(id.to_owned()))
+        .unwrap_or_else(|| panic!("no {id}: {rows:?}"))
+}
+
+#[test]
+fn the_status_of_a_terminal_is_its_records_and_not_known_is_not_nothing() {
+    let mut scene = scene();
+    scene.terminals.iter_mut().for_each(|row| {
+        if row.status.id.as_str() == "p7" {
+            row.marks.reply = Some("Added a limiter and 12 tests.".to_owned());
+        }
+    });
+    let parsed = Json::parse(&scene.json());
+    let rows = parsed.get("terminals").items();
+
+    // The program that reports: every record, by the protocol's names, and `since`.
+    let htop = row_of(rows, "p7");
+    let records = htop.get("status").items();
+    assert_eq!(records.len(), 2);
+    assert_eq!(
+        records[0].keys(),
+        [
+            "state",
+            "kind",
+            "progress",
+            "app",
+            "effective_app",
+            "id",
+            "title",
+            "msg",
+            "updated_at",
+            "since",
+            "owner"
+        ]
+    );
+    assert_eq!(records[0].get("state"), &Json::String("working".to_owned()));
+    assert_eq!(records[0].get("kind"), &Json::String("task".to_owned()));
+    assert_eq!(records[0].get("progress"), &Json::Number(40.0));
+    assert_eq!(
+        records[0].get("app"),
+        &Json::String("claude-code".to_owned())
+    );
+    assert_eq!(
+        records[0].get("id"),
+        &Json::String(String::new()),
+        "the root's id is empty"
+    );
+    assert_eq!(records[0].get("since"), &Json::Number((NOW - 125) as f64));
+    assert_eq!(
+        records[0].get("updated_at"),
+        &Json::Number((NOW - 120) as f64)
+    );
+    assert_eq!(records[0].get("msg"), &Json::Null);
+    assert_eq!(records[1].get("id"), &Json::String("lint".to_owned()));
+    assert_eq!(htop.get("title"), &Json::String("htop - ada".to_owned()));
+    assert_eq!(
+        htop.get("reply"),
+        &Json::String("Added a limiter and 12 tests.".to_owned())
+    );
+
+    // A record of a program in front, with the question it asks and who reported it.
+    let dev = row_of(rows, "p30");
+    let asking = &dev.get("status").items()[0];
+    assert_eq!(asking.get("state"), &Json::String("blocked".to_owned()));
+    assert_eq!(
+        asking.get("msg"),
+        &Json::String("Allow `rm -rf build`?".to_owned())
+    );
+    assert_eq!(asking.get("owner"), &Json::String("node".to_owned()));
+
+    // The relay knows and there are none: an empty list. It does not know: `null`.
+    assert_eq!(row_of(rows, "p4").get("status"), &Json::Array(Vec::new()));
+    assert_eq!(row_of(rows, "p4").get("title"), &Json::Null);
+    assert_eq!(row_of(rows, "p4").get("reply"), &Json::Null);
+    assert_eq!(row_of(rows, "p9").get("status"), &Json::Null);
+    assert_eq!(row_of(rows, "p15").get("status"), &Json::Null);
+
+    // The table says the state of the program's own record, `-` where there is none and
+    // `unknown` where the server cannot say.
+    let text = scene.text(NOW);
+    let cells = |id: &str| -> Vec<String> {
+        text.lines()
+            .find(|line| line.starts_with(&format!("{id} ")))
+            .unwrap_or_else(|| panic!("no {id}: {text}"))
+            .split("  ")
+            .filter(|cell| !cell.trim().is_empty())
+            .map(|cell| cell.trim().to_owned())
+            .collect()
+    };
+    assert!(cells("p7").contains(&"working".to_owned()), "{text}");
+    assert!(cells("p30").contains(&"blocked".to_owned()), "{text}");
+    assert!(cells("p9").contains(&"unknown".to_owned()), "{text}");
+    assert!(!cells("p4").contains(&"unknown".to_owned()), "{text}");
+}
+
+#[test]
+fn a_record_from_the_server_cannot_move_the_readers_terminal() {
+    let mut hostile = status("p1", "zsh");
+    let mut record = StatusRecord::new("", "working\u{1b}]0;x\u{7}");
+    record.msg = Some("Allow \u{1b}[2J?".to_owned());
+    hostile.activity = Some(said(Some(vec![record]), Some("a\u{1b}b")));
+    let scene = Scene {
+        caller: None,
+        typing: None,
+        windows: None,
+        terminals: vec![row(hostile)],
+    };
+    let text = scene.text(NOW);
+    assert!(
+        text.chars().all(|c| c == '\n' || !c.is_control()),
+        "{text:?}"
+    );
+    let json = scene.json();
+    assert!(
+        json.chars().all(|c| c == '\n' || !c.is_control()),
+        "{json:?}"
+    );
+    Json::parse(&json);
+}
+
+/// A tab with this server's `p4` and `p5` and the panes of `rasp` and of this computer.
+fn with_other_machines(listed: bool) -> Scene {
+    let remote = |machine: &str, name: &str| Pane::Remote {
+        machine: machine.to_owned(),
+        name: Some(name.to_owned()),
+    };
+    let shape = pair(
+        Axis::Horizontal,
+        0.5,
+        leaf(1),
+        pair(Axis::Vertical, 0.5, leaf(2), leaf(3)),
+    );
+    let tree = Node::of(&shape, &|id| match id {
+        1 => terminal("p4"),
+        2 => remote("rasp", "p1"),
+        _ => remote("local", "p3"),
+    });
+    let mut rasp = status("p1", "claude");
+    rasp.cwd = Some(b"/srv/api".to_vec());
+    rasp.activity = Some(said(Some(vec![record("", "blocked", NOW - 10)]), None));
+    let mut other = status("p1", "zsh");
+    other.activity = Some(said(Some(Vec::new()), None));
+    let mut here = status("p3", "vim");
+    here.activity = Some(said(None, None));
+    let mut terminals = vec![row(status("p4", "zsh"))];
+    if listed {
+        let marks = |_: &str| Marks::default();
+        terminals.extend(machine_rows(
+            "rasp",
+            vec![rasp, status("b-0a1b", "make")],
+            &marks,
+        ));
+        terminals.extend(machine_rows("prod", vec![other], &marks));
+        terminals.extend(machine_rows("local", vec![here], &marks));
+    }
+    Scene {
+        caller: Some("p4".to_owned()),
+        typing: None,
+        windows: Some(vec![Window {
+            id: 1,
+            visible: true,
+            hotkey: false,
+            groups: Vec::new(),
+            tabs: vec![Tab {
+                selected: true,
+                tree,
+                ..tab(3, None, None, &leaf(1), &[(1, "p4")])
+            }],
+        }]),
+        terminals,
+    }
+}
+
+#[test]
+fn a_level_that_reaches_other_machines_has_a_full_row_for_each_of_their_terminals() {
+    let scene = with_other_machines(true);
+    let text = scene.text(NOW);
+    let table = text.split("\n\n").last().expect("the table");
+    let lines: Vec<&str> = table.lines().collect();
+    // This server's first, then each machine by its name, each in the order of its numbers; a pane
+    // that is on screen has its tab.
+    let ids: Vec<&str> = lines
+        .iter()
+        .skip(1)
+        .map(|line| line.split("  ").next().expect("a cell"))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "p4",
+            "p3@local",
+            "p1@prod",
+            "p1@rasp",
+            "name:\"b-0a1b\" machine:\"rasp\""
+        ],
+        "{table}"
+    );
+    let rasp = lines
+        .iter()
+        .find(|line| line.starts_with("p1@rasp"))
+        .expect("p1@rasp");
+    for cell in ["t3", "claude", "blocked", "/srv/api"] {
+        assert!(rasp.contains(cell), "{rasp}");
+    }
+    let prod = lines
+        .iter()
+        .find(|line| line.starts_with("p1@prod"))
+        .expect("p1@prod");
+    assert!(
+        prod.contains("none"),
+        "a terminal in no pane here is in no tab: {prod}"
+    );
+    // The tree's lines say what they said, and the terminal of the same number on this server is
+    // not mistaken for the other's.
+    assert!(text.contains("pane id:p1@rasp\n"), "{text}");
+    assert!(!text.contains("pane id:p1 "), "{text}");
+
+    let parsed = Json::parse(&scene.json());
+    let rows = parsed.get("terminals").items();
+    assert_eq!(rows.len(), 5);
+    let rasp = row_of(rows, "p1@rasp");
+    assert_eq!(rasp.get("machine"), &Json::String("rasp".to_owned()));
+    assert_eq!(rasp.get("program"), &Json::String("claude".to_owned()));
+    assert_eq!(rasp.get("directory"), &Json::String("/srv/api".to_owned()));
+    assert_eq!(rasp.get("placed"), &Json::String("tab".to_owned()));
+    assert_eq!(rasp.get("tab"), &Json::String("t3".to_owned()));
+    assert_eq!(
+        rasp.get("status").items()[0].get("state"),
+        &Json::String("blocked".to_owned())
+    );
+    assert_eq!(
+        row_of(rows, "p1@prod").get("status"),
+        &Json::Array(Vec::new())
+    );
+    assert_eq!(row_of(rows, "p3@local").get("status"), &Json::Null);
+    let numbered = rows
+        .iter()
+        .find(|row| row.get("name") == &Json::String("b-0a1b".to_owned()))
+        .expect("the named one");
+    assert_eq!(numbered.get("id"), &Json::Null);
+    assert_eq!(numbered.get("machine"), &Json::String("rasp".to_owned()));
+    // This server's own row is as it was: no machine.
+    assert_eq!(row_of(rows, "p4").get("machine"), &Json::Null);
+}
+
+#[test]
+fn a_level_that_does_not_reach_them_says_the_address_and_no_row() {
+    let scene = with_other_machines(false);
+    let text = scene.text(NOW);
+    assert!(text.contains("pane id:p1@rasp\n"), "{text}");
+    assert!(text.contains("pane id:p3@local\n"), "{text}");
+    let table = text.split("\n\n").last().expect("the table");
+    assert_eq!(table.lines().count(), 2, "{table}");
+    assert!(!table.contains('@'), "{table}");
+    let parsed = Json::parse(&scene.json());
+    assert_eq!(parsed.get("terminals").items().len(), 1);
 }

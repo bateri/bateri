@@ -81,6 +81,7 @@ use bt_shell_common::agent::wait::{Queue, Waiting};
 use bt_shell_common::agent::{Anchor, LOCAL_MACHINE, Terminal};
 use bt_shell_common::kablo::SessionId;
 use bt_shell_common::kablo::local;
+use bt_shell_common::kablo::roster::Known;
 use bt_shell_common::kablo::service::{Letter, Shown, Survey};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -960,14 +961,17 @@ fn listed(
     format: Format,
     survey: Survey,
 ) {
-    let Some(statuses) = survey.terminals else {
+    if survey.terminals.is_none() {
         refuse(
             letter,
             Kind::Failed,
             "the server did not give its terminals in time",
         );
         return;
-    };
+    }
+    // The rows are read from what the cache took of the list, as the event stream reads them: what
+    // `ls` sees is what `events` says.
+    let statuses: Vec<_> = survey.known.iter().map(Known::status).collect();
     let (windows, typing) = windows_of(app, &server.account, server.level);
     // The numbers the keyboard came to the panes by: the one with the largest has it now, and a
     // pane's place in the order is how many of the listed panes came after it. A pane of another
@@ -985,7 +989,7 @@ fn listed(
         .filter_map(|(_, pane, _)| pane.keyboard_order())
         .collect();
     let holder_hidden = holder.is_some_and(|holder| !orders.contains(&holder));
-    let rows = state(|state| {
+    let mut rows = state(|state| {
         listing::rows(
             statuses,
             &survey.records,
@@ -993,6 +997,7 @@ fn listed(
             &|terminal| marks_of(app, &server.account, terminal, &orders, holder_hidden),
         )
     });
+    rows.extend(machine_rows(app, &server.account, server.level));
     let scene = Scene {
         caller: from.map(str::to_owned),
         typing,
@@ -1012,6 +1017,50 @@ fn listed(
     letter.answer(Reply::Text(text).encode().into_bytes());
 }
 
+/// The rows of the terminals of every other machine this Mac has an account on, when the level
+/// reaches other machines ([`level::lists_machines`]) and none otherwise: each told by the
+/// machine's name as the tree tells its panes, from what the service knows of them without
+/// asking the servers.
+fn machine_rows(app: &AppDelegate, own: &str, level: CommandLevel) -> Vec<listing::Row> {
+    if !level::lists_machines(level) {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    for machine in hold_service::machines() {
+        if machine.account == own {
+            continue;
+        }
+        let name = if local::is_account(&machine.account) {
+            LOCAL_MACHINE.to_owned()
+        } else {
+            bt_core::bare_host(&machine.host).to_owned()
+        };
+        let statuses = machine.terminals.iter().map(Known::status).collect();
+        rows.extend(listing::machine_rows(&name, statuses, &|terminal| {
+            reply_and_view(app, &machine.account, terminal)
+        }));
+    }
+    rows
+}
+
+/// What `ls` tells of the pane that shows `terminal` of `account` when it is another machine's:
+/// the view and the agent's last reply; where the keyboard has been is the machine's own.
+fn reply_and_view(app: &AppDelegate, account: &str, terminal: &str) -> Marks {
+    let Some((_, pane, _)) = find_pane(app, account, terminal) else {
+        return Marks::default();
+    };
+    Marks {
+        view: pane.view_kind(),
+        reply: reply_of(&pane),
+        focus_rank: None,
+    }
+}
+
+/// The last thing an agent in the pane said, while the program that was said for still reports.
+fn reply_of(pane: &TerminalPane) -> Option<String> {
+    pane.session()?.program_report()?.reply
+}
+
 /// What `ls` tells of the pane that shows `terminal` of the server `account` beside the server's
 /// own word: the view it shows, and where the keyboard has been in it among the listed panes whose
 /// numbers are `orders` (1 for the pane that has it now, 2 for the one before, and so on; none for a
@@ -1029,6 +1078,7 @@ fn marks_of(
     };
     Marks {
         view: pane.view_kind(),
+        reply: reply_of(&pane),
         focus_rank: pane.keyboard_order().map(|order| {
             let later = orders.iter().filter(|other| **other > order).count();
             u32::try_from(later + 1 + usize::from(holder_hidden)).unwrap_or(u32::MAX)

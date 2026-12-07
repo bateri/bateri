@@ -5306,6 +5306,70 @@ fn a_survey_is_the_servers_list_asked_for_now_with_the_records_read_beside_it() 
     assert_eq!(list.len(), 2);
 }
 
+/// What `ls` writes is read from the survey's `known`: every terminal of the list with what the
+/// stream says of its program, cleaned, the shown one too.
+#[test]
+fn a_survey_carries_what_the_cache_took_of_the_list_with_the_records_of_each_program() {
+    let rig = Rig::new("survey-known");
+    let _holder = Holder::new(&rig.socket(), "b-1");
+    let shown = rig.terminals(1).remove(0);
+    let agent = rig.world.bridge().add("agent-1", Size::default());
+    rig.world
+        .bridge()
+        .set_state(&agent, reporting("claude", Some(vec![working_record()])));
+    rig.service.refresh_background();
+    until("the cache has the agent", || {
+        records_of(&rig, "agent-1").is_some()
+    });
+    let survey = surveyed(&rig, ACCOUNT);
+    assert_eq!(
+        survey
+            .known
+            .iter()
+            .map(|known| known.terminal.clone())
+            .collect::<Vec<_>>(),
+        [agent.clone(), shown.clone()]
+    );
+    let known = |name: &SessionId| {
+        survey
+            .known
+            .iter()
+            .find(|known| known.terminal == *name)
+            .expect("listed")
+    };
+    assert_eq!(known(&agent).records(), Some(&[working_record()][..]));
+    assert!(known(&agent).running);
+    // The terminal a pane shows is in it too, as the list said it.
+    assert!(known(&shown).running);
+    // The status that is written from it is the server's own words about the terminal.
+    let status = known(&agent).status();
+    assert_eq!(status.program.as_deref(), Some(&b"claude"[..]));
+    assert_eq!(
+        status.activity.and_then(|said| said.records),
+        Some(vec![working_record()])
+    );
+}
+
+/// The machines are the accounts the service has a bridge for, by the server each is on.
+#[test]
+fn the_machines_are_the_accounts_with_their_servers_and_what_the_cache_knows_of_each() {
+    let rig = Rig::new("machines");
+    let _holder = Holder::new(&rig.socket(), "b-1");
+    let shown = rig.terminals(1).remove(0);
+    until("the cache has the terminal", || {
+        rig.service.machines().iter().any(|machine| {
+            machine
+                .terminals
+                .iter()
+                .any(|known| known.terminal == shown)
+        })
+    });
+    let machines = rig.service.machines();
+    assert_eq!(machines.len(), 1);
+    assert_eq!(machines[0].account, ACCOUNT);
+    assert_eq!(machines[0].host, "rasp");
+}
+
 #[test]
 fn a_survey_of_an_account_that_is_not_connected_is_answered_at_once_with_nothing() {
     let rig = Rig::new("survey-none");

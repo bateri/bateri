@@ -153,6 +153,8 @@ pub struct Known {
     pub terminal: SessionId,
     /// Its program runs; `false` for one that ended and waits for someone to hear of it.
     pub running: bool,
+    /// The relay keeps failing: the program is alive but nobody can attach (kablo's `broken`).
+    pub broken: bool,
     /// How the program ended, when the server said.
     pub exit: Option<Exit>,
     /// The program in front, as the server last said.
@@ -181,6 +183,34 @@ pub struct Known {
 }
 
 impl Known {
+    /// The terminal as the server's own statement of it, for what is written from the cache the
+    /// way it is from a list: what is not in the cache (the process id, who is attached, the
+    /// versions) is left at [`Status::new`]'s.
+    pub fn status(&self) -> Status {
+        let mut status = Status::new(self.terminal.clone());
+        status.state = if self.running {
+            State::RUNNING
+        } else if self.broken {
+            State::BROKEN
+        } else {
+            State::ENDED
+        };
+        status.exit = self.exit;
+        status.program = self.program.as_deref().map(|text| text.as_bytes().to_vec());
+        status.cwd = self.cwd.as_deref().map(|text| text.as_bytes().to_vec());
+        status.label = self.label.clone();
+        if let Some(size) = self.size {
+            status.size = size;
+        }
+        status.secret = self.secret;
+        status.started = self.started;
+        status.front_started = self.front_started;
+        status.front_is_own = self.front_is_own;
+        status.output_at = self.output_at;
+        status.activity = self.activity.clone();
+        status
+    }
+
     /// The status records of the terminal: `None` when they are not known, `Some` of nothing when
     /// the server says there are none.
     pub fn records(&self) -> Option<&[StatusRecord]> {
@@ -192,6 +222,7 @@ impl Known {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
     running: bool,
+    broken: bool,
     exit: Option<Exit>,
     size: Option<Size>,
     secret: bool,
@@ -293,6 +324,7 @@ impl Entry {
     fn of(status: &Status) -> Entry {
         Entry {
             running: status.state == State::RUNNING,
+            broken: status.state == State::BROKEN,
             exit: status.exit,
             size: Some(status.size),
             secret: status.secret,
@@ -351,6 +383,7 @@ impl Roster {
             Event::Stopped { terminal, exit } => {
                 if let Some(entry) = self.terminals.get_mut(terminal) {
                     entry.running = false;
+                    entry.broken = false;
                     entry.exit = Some(*exit);
                 }
             }
@@ -382,6 +415,7 @@ impl Roster {
             .map(|(id, entry)| Known {
                 terminal: id.clone(),
                 running: entry.running,
+                broken: entry.broken,
                 exit: entry.exit,
                 program: entry.program.clone(),
                 cwd: entry.cwd.clone(),

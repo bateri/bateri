@@ -12,10 +12,16 @@ of every installed copy. A version without a section is not released.
 
 ## [Unreleased]
 
+### Added
+
+- **`bateri ls` says what the program in a pane is doing.** A `STATUS` column (`working`, `blocked`, `done`, `error`, `idle`) and, with `--json`, the program's records, its title and its last reply.
+- **`bateri ls` at the `full` level lists the terminals of your other machines**, each by its address such as `p1@rasp`, with what runs in it and where.
+
 ### Changed
 
 - **Splits open and close smoothly.** A new pane fades and grows into place while the panes beside it glide over to make room, and closing one plays the same in reverse. Reduce Motion turns it off.
 - **Floating panes are easier to see.** A floating pane you are not typing in now has a thin outline, so it no longer blends into the pane behind it.
+- **`bateri ls` marks a pane that shows a view** with `(view)` in its layout, as its table already did.
 
 ### Fixed
 

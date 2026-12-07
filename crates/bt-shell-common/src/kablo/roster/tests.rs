@@ -564,3 +564,53 @@ fn only_a_running_terminal_nothing_watches_is_asked_to_be_watched() {
     let watching_b = |terminal: &SessionId| terminal.as_str() == "b";
     assert_eq!(roster.unwatched(watching_b), [id("a")]);
 }
+
+#[test]
+fn a_known_terminal_is_written_as_the_status_it_was_taken_from() {
+    let mut told = status("t", Some(7));
+    told.state = State::RUNNING;
+    told.program = Some(b"claude".to_vec());
+    told.cwd = Some(b"/srv/app".to_vec());
+    told.label = Some("build".to_owned());
+    told.started = Some(50);
+    told.front_started = Some(60);
+    told.front_is_own = Some(false);
+    told.secret = true;
+    told.size = Size {
+        cols: 100,
+        rows: 30,
+        xpixel: 0,
+        ypixel: 0,
+    };
+    told.activity = Some(said(Some(vec![working()])));
+    let mut ended = status("e", None);
+    ended.state = State::ENDED;
+    ended.exit = Some(Exit::Code(2));
+    let mut broken = status("b", None);
+    broken.state = State::BROKEN;
+    let roster = listed(vec![told.clone(), ended, broken]);
+
+    let back = known_of(&roster, "t").status();
+    for (was, now) in [(told.program, back.program), (told.cwd, back.cwd)] {
+        assert_eq!(was, now);
+    }
+    assert_eq!(back.state, State::RUNNING);
+    assert_eq!(back.label, told.label);
+    assert_eq!(
+        (
+            back.started,
+            back.front_started,
+            back.front_is_own,
+            back.output_at
+        ),
+        (Some(50), Some(60), Some(false), Some(7))
+    );
+    assert!(back.secret);
+    assert_eq!((back.size.cols, back.size.rows), (100, 30));
+    assert_eq!(back.activity, told.activity);
+
+    // Not running is told as the state it is: ended with its exit, or the relay that fails.
+    let end = known_of(&roster, "e").status();
+    assert_eq!((end.state, end.exit), (State::ENDED, Some(Exit::Code(2))));
+    assert_eq!(known_of(&roster, "b").status().state, State::BROKEN);
+}

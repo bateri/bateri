@@ -151,7 +151,8 @@ mod tests {
                 "--wait",
                 "--float",
                 "--minimized",
-                "bateri --help",
+                "bateri help COMMAND",
+                "bateri events",
             ] {
                 assert!(body.contains(needle), "{needle}");
             }
