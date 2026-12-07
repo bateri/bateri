@@ -14,8 +14,8 @@ of every installed copy. A version without a section is not released.
 
 ### Changed
 
-- **Splitting and closing a pane now moves.** A new pane grows into its place while its neighbour's edge slides over, and a closed pane shrinks away as the one beside it opens out. Text is never stretched, and Reduce Motion turns it off.
-- **A floating pane without the keyboard has an edge.** A thin line now runs round it, so it no longer melts into the pane under it on a light theme.
+- **Splits open and close smoothly.** A new pane fades and grows into place while the panes beside it glide over to make room, and closing one plays the same in reverse. Reduce Motion turns it off.
+- **Floating panes are easier to see.** A floating pane you are not typing in now has a thin outline, so it no longer blends into the pane behind it.
 
 ### Fixed
 
