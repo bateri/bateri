@@ -130,6 +130,7 @@ impl World {
             linked: Box::new(|_, _| ()),
             changed: Box::new(|_| ()),
             program: Box::new(|_| ()),
+            kept: Box::new(|_, _, _| ()),
             listed: Box::new(|_| ()),
             staged: Box::new(|_| ()),
             mail: None,

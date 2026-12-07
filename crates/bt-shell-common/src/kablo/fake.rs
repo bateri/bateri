@@ -76,6 +76,9 @@ pub struct Session {
     keep: bool,
     /// This connection's client is attached; `sent` is the next offset it is owed.
     attached: bool,
+    /// This connection's client asked to be told what the terminal does without attaching it
+    /// (`watch`); cleared when the program's end is told.
+    watching: bool,
     sent: u64,
     /// The clients attached on other connections (another computer's bateri, an agent's
     /// `kablo wait`), by the name each gave itself. They are only counted and named: nothing is
@@ -126,6 +129,7 @@ impl Session {
             name: None,
             size,
             state: TerminalState::default(),
+            watching: false,
             activity: Activity::default(),
             label: None,
             typed: Vec::new(),
@@ -432,7 +436,7 @@ impl Bridge {
             return;
         };
         session.state = state.clone();
-        if session.attached && self.age == Age::Current {
+        if (session.attached || session.watching) && self.age == Age::Current {
             self.send(&Packet::about(id.clone(), Message::TerminalState(state)));
         }
     }
@@ -461,6 +465,10 @@ impl Bridge {
         session.exit = Some(exit);
         if session.attached {
             self.tell_ended(id);
+        } else if session.watching && self.age == Age::Current {
+            // The end is told to a watcher once, and the terminal is kept for whoever attaches.
+            session.watching = false;
+            self.send(&Packet::about(id.clone(), Message::Ended(exit)));
         }
     }
 
@@ -527,6 +535,7 @@ impl Bridge {
         self.out.clear();
         for session in self.sessions.values_mut() {
             session.attached = false;
+            session.watching = false;
         }
         // The mailbox goes with the connection to the app: its tickets and what it said of
         // itself are of the connection.
@@ -862,6 +871,8 @@ impl Bridge {
             status.front_started = session.activity.front_started;
             status.front_is_own = session.activity.front_is_own;
             status.output_at = session.activity.output_at;
+            status.secret = session.state.secret;
+            status.activity = session.state.activity.clone();
         }
         Some(status)
     }
@@ -1121,6 +1132,14 @@ impl Bridge {
             Message::Status => {
                 if let Some(status) = self.status(&id) {
                     self.send(&Packet::about(id, Message::StatusReply(status)));
+                }
+            }
+            // A relay from before the message skips it and says nothing.
+            Message::Watch if self.age == Age::Current => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.watching = true;
+                    let state = session.state.clone();
+                    self.send(&Packet::about(id, Message::TerminalState(state)));
                 }
             }
             // The screen as a picture, to a connection that does not attach: no `attached`

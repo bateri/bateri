@@ -1,25 +1,28 @@
-//! The program status protocol (`OSC 7501`): a program tells the terminal what it
-//! is doing — at rest, working, blocked on the user, finished, failed — and the
-//! terminal keeps one record per id.
+//! What a pane's program says of itself (`OSC 7501`), as the application shows it: a tab's ring,
+//! the side column's Activity, the question a blocked agent asks.
 //!
-//! **What is kept and what is not.** A record holds its state, when it entered
-//! it, and its `app`. `kind`, `progress`, `app`, `title` and `msg` are
-//! **validated** (a report that breaks a limit, fails to decode or carries a
-//! control character is discarded whole, as the protocol says); `kind`,
-//! `progress`, `title` and `msg` are not stored: nothing shows them yet, and a text nobody
-//! reads is attack surface for nothing. When a surface shows `msg` or `title` it
-//! stores them then, and neutralizes bidirectional and invisible formatting
-//! characters on the way out.
+//! **The rules of the records are not here.** What a report may say, how it is read, which records
+//! a clear, a prompt or the cap takes, and `OSC 9 ; 4` standing in for the root record are
+//! `kablo_proto::program_status`, one set of rules that the relay's screen reads the same bytes
+//! with (so a terminal that nobody shows keeps the same records the pane would). What is here is
+//! what only a surface needs: *what it shows*.
 //!
-//! **`app` is kept to be looked up, never shown** ([`ProgramStatus::app`]): a
-//! restricted name of at most 32 bytes (letters, digits, `_ . + -`), which the
-//! tab's icon matches against a table of known programs — nothing of it is drawn
-//! or printed. A report for an id that already has a record and names no `app`
-//! keeps the name the record had (a progress update does not make the program
-//! anonymous). The answer is the root record's name, else the most recently
-//! updated record's that has one, and it goes with its record: a `clear`, or the
-//! next prompt for a record still alive. A `done` or `error` record survives the
-//! prompt, so its name does too — the program's result is still on show.
+//! **A record is what the last report said; the surface carries more.** A report that names no
+//! `app` or `title` leaves the record without them, and the tab's icon and the side column must not
+//! go anonymous for it (a progress update does not make the program anonymous): each record has a
+//! row beside it that carries the last `app` and `title` that were said, and the moment it entered
+//! its state as an [`Instant`] (the records read no clock). The row goes with its record.
+//!
+//! **`app` is kept to be looked up, never shown** ([`ProgramStatus::app`]): a restricted name of at
+//! most 32 bytes, which the tab's icon matches against a table of known programs. The answer is the
+//! root record's name, else the most recently updated record's that has one, and it goes with its
+//! record: a `clear`, or the next prompt for a record still alive. A `done` or `error` record
+//! survives the prompt, so its name does too — the program's result is still on show.
+//!
+//! **`msg` is shown only while the record is blocked** ([`ProgramReport::message`]): it is the
+//! question the user cannot see. `kind` and `progress` are validated and kept by the records and
+//! are not shown by any surface yet; a text nobody reads is attack surface for nothing, and
+//! whoever shows one neutralizes bidirectional and invisible formatting characters on the way out.
 //!
 //! **An agent's last reply** is one more text beside the records, not in one: it does not come in
 //! an `OSC 7501` report but from the agent's hook through the app channel (`bateri message`), so
@@ -30,54 +33,31 @@
 //! with it. Text that arrives with no record to hold it is dropped, so a reply never outlives the
 //! program that said it. It is shown beside the tab ([`ProgramReport::reply`]).
 //!
-//! **`OSC 9 ; 4` is the root record's stand-in** until the first `OSC 7501` report
-//! arrives ([`progress`]): ConEmu's progress sequence — what `cargo`, `zig` and
-//! `winget` print — says "working" and "failed" and nothing else, and a program that
-//! speaks the richer protocol must not be second-guessed by the poorer one.
+//! **Not in `Term`.** The records live in the shell ledger beside the other terminal-owned state,
+//! so no `Session` method that changes the grid is involved. They are rebuilt from the bytes when a
+//! terminal is shown again, and **seeded** ([`ProgramStatus::seed`]) from what the terminal's relay
+//! kept when the program reported before the application did: a restart of the application does
+//! not blank the ring of an agent that is working.
 //!
-//! **Not in `Term`.** The records live in the shell ledger beside the other
-//! terminal-owned state, so no `Session` method that changes the grid is involved. They
-//! are rebuilt from the bytes when a terminal is shown again: a program re-reports on its
-//! next change, and until then the tab shows what the shell's own marks say.
-//!
-//! **What reads them.** [`ProgramStatus::activity`] — the tab's indicator: a
-//! program that reports owns the "running" ring (it spins while the program works
-//! and stands still while it waits for the user), a blocked program is a question
-//! the user cannot see, and a record entering `done` or `error` counts as an end
-//! the way a command's `D` does.
+//! **What reads them.** [`ProgramStatus::activity`] — the tab's indicator: a program that reports
+//! owns the "running" ring (it spins while the program works and stands still while it waits for
+//! the user), a blocked program is a question the user cannot see, and a record entering `done`
+//! or `error` counts as an end the way a command's `D` does.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use crate::shell::decode_base64;
+use kablo_proto::program_status::{self as shared, Records};
+use kablo_proto::v1::StatusRecord;
 
-/// The OSC number. Not our choice: the protocol's.
-pub(crate) const STATUS_OSC: u32 = 7501;
+pub use kablo_proto::program_status::State;
+pub(crate) use kablo_proto::program_status::{
+    PROGRESS_OSC, Report, STATUS_OSC, STATUS_PAYLOAD_LIMIT, parse, progress,
+};
 
-/// The upper bound of the `ESC ] 7501 ;` payload, in bytes: the protocol's limit for
-/// the whole sequence (4096), taken whole — the introducer and terminator it counts
-/// are a few bytes, and a payload this long is far past any real report. A report over
-/// it is dropped and the scanner skips to the terminator.
-pub(crate) const STATUS_PAYLOAD_LIMIT: usize = 4096;
-
-/// How many records the terminal keeps; the least recently updated goes first. The
-/// protocol asks terminals for at least 64 and allows 256.
-const MAX_RECORDS: usize = 256;
-/// `id`: total bytes, bytes per segment, levels.
-const MAX_ID: usize = 128;
-const MAX_SEGMENT: usize = 32;
-const MAX_DEPTH: usize = 8;
-/// `app`, bytes. `title` and `msg`, bytes **decoded**.
-const MAX_APP: usize = 32;
-const MAX_TITLE: usize = 192;
-const MAX_MSG: usize = 2048;
 /// The agent's last reply, bytes after cleaning. `bateri message` cuts to the same length before
 /// it sends, so this is the bound of a sender that does not.
 const MAX_REPLY: usize = 1000;
-
-/// The progress sequence's OSC number: iTerm2's `OSC 9` is a notification and
-/// ConEmu's `OSC 9 ; 4 ; state ; percent` a progress bar, told apart by the `4;`.
-pub(crate) const PROGRESS_OSC: u32 = 9;
 
 /// The upper bound of the `ESC ] 9 ;` payload, in bytes. `4;3;100` is seven; the
 /// arm also carries iTerm2's notification text ([`crate::notify::osc9`]), so the bound
@@ -89,234 +69,6 @@ pub(crate) const PROGRESS_PAYLOAD_LIMIT: usize = crate::notify::NOTIFY_PAYLOAD_L
 /// asked knows the terminal reads reports. Fixed bytes — nothing of the stream is
 /// in it, so it is the same class of answer as a device-attributes reply.
 pub(crate) const SUPPORT_REPLY: &str = "\x1b]7501;?\x1b\\";
-
-/// A record's state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum State {
-    /// At rest, waiting for the user's next instruction.
-    Idle,
-    Working,
-    /// Cannot continue until the user acts.
-    Blocked,
-    /// Finished, with a result the user has not seen.
-    Done,
-    /// Failed and stopped.
-    Error,
-}
-
-impl State {
-    fn parse(value: &[u8]) -> Option<Self> {
-        Some(match value {
-            b"idle" => Self::Idle,
-            b"working" => Self::Working,
-            b"blocked" => Self::Blocked,
-            b"done" => Self::Done,
-            b"error" => Self::Error,
-            _ => return None,
-        })
-    }
-
-    /// The program is still there: it is not a result waiting to be seen.
-    fn live(self) -> bool {
-        matches!(self, Self::Idle | Self::Working | Self::Blocked)
-    }
-}
-
-/// A parsed report.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Report {
-    /// `OSC 7501 ; ?` — the program asks whether the terminal reads reports.
-    Query,
-    /// `state=clear`: the addressed record and its children go; no id → all.
-    Clear { id: String },
-    /// A record, replaced whole.
-    Set {
-        id: String,
-        state: State,
-        /// The validated `app` name ([`MAX_APP`] bytes of [`name_byte`]s);
-        /// `None` when the report gives none or an empty one.
-        app: Option<String>,
-        /// The decoded `title`: what the program calls the work, shown as its
-        /// name in the side column's Activity.
-        title: Option<String>,
-        /// The decoded `msg`: what a blocked program asks the user.
-        msg: Option<String>,
-    },
-}
-
-/// Reads the payload after `7501;`; `None` for what must be ignored — a malformed
-/// report is dropped whole, never half-applied.
-///
-/// Pairs are `key=value` separated by `:`. A pair without `=` is skipped, so is an
-/// unknown key; the last of a repeated key wins; an unrecognized `state` drops the
-/// report (a newer protocol's state is not ours to guess).
-pub(crate) fn parse(payload: &[u8], decoded: &mut Vec<u8>) -> Option<Report> {
-    if payload.starts_with(b"?") {
-        return Some(Report::Query);
-    }
-    let mut state: Option<&[u8]> = None;
-    let mut id: Option<&[u8]> = None;
-    let mut kind: Option<&[u8]> = None;
-    let mut progress: Option<&[u8]> = None;
-    let mut app: Option<&[u8]> = None;
-    let mut title: Option<&[u8]> = None;
-    let mut msg: Option<&[u8]> = None;
-    for pair in payload.split(|&byte| byte == b':') {
-        let Some(at) = pair.iter().position(|&byte| byte == b'=') else {
-            continue;
-        };
-        let (key, value) = (&pair[..at], &pair[at + 1..]);
-        match key {
-            b"state" => state = Some(value),
-            b"id" => id = Some(value),
-            b"kind" => kind = Some(value),
-            b"progress" => progress = Some(value),
-            b"app" => app = Some(value),
-            b"title" => title = Some(value),
-            b"msg" => msg = Some(value),
-            _ => {}
-        }
-    }
-    let state = state?;
-    let id = match id {
-        Some(value) => path(value)?,
-        None => String::new(),
-    };
-    // The validated-but-not-stored keys: a bad one drops the report, as the
-    // protocol says, so a terminal that stores them later accepts the same set.
-    if let Some(value) = kind
-        && !matches!(value, b"permission" | b"question" | b"auth")
-    {
-        return None;
-    }
-    if let Some(value) = progress {
-        percent(value)?;
-    }
-    let app = match app {
-        Some(value) if !(value.len() <= MAX_APP && value.iter().copied().all(name_byte)) => {
-            return None;
-        }
-        // Every byte is ASCII by the check above.
-        Some(value) if !value.is_empty() => String::from_utf8(value.to_vec()).ok(),
-        _ => None,
-    };
-    // A text that is there must be valid, or the report drops: read both
-    // before `clear`, which takes neither.
-    let mut read_text = |value: Option<&[u8]>, limit| match value {
-        Some(value) => {
-            text(value, limit, decoded)?;
-            Some(Some(String::from_utf8_lossy(decoded).into_owned()))
-        }
-        None => Some(None),
-    };
-    let title = read_text(title, MAX_TITLE)?;
-    let msg = read_text(msg, MAX_MSG)?;
-    if state == b"clear" {
-        return Some(Report::Clear { id });
-    }
-    Some(Report::Set {
-        id,
-        state: State::parse(state)?,
-        app,
-        title: title.filter(|title| !title.is_empty()),
-        msg: msg.filter(|msg| !msg.is_empty()),
-    })
-}
-
-/// `progress`: an integer from 0 to 100; `None` for anything else.
-fn percent(value: &[u8]) -> Option<u8> {
-    if !(1..=3).contains(&value.len()) || !value.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    std::str::from_utf8(value)
-        .ok()?
-        .parse::<u8>()
-        .ok()
-        .filter(|&number| number <= 100)
-}
-
-/// Reads the payload after `9;` as ConEmu's progress report and maps it onto the
-/// root record: `0` clears it; `1` (a value), `3` (indeterminate) and `4`
-/// (paused, with or without a value) are work; `2` (the red bar) is a failure.
-/// `None` for what is not a progress report — a notification text, an unknown
-/// state, a missing one. The percentage is not read: the bar's state is what the
-/// ring shows.
-pub(crate) fn progress(payload: &[u8]) -> Option<Report> {
-    let mut fields = payload.split(|&byte| byte == b';');
-    if fields.next()? != b"4" {
-        return None;
-    }
-    let root = String::new;
-    let state = match fields.next()? {
-        b"0" => return Some(Report::Clear { id: root() }),
-        b"1" | b"3" | b"4" => State::Working,
-        b"2" => State::Error,
-        _ => return None,
-    };
-    Some(Report::Set {
-        id: root(),
-        state,
-        app: None,
-        title: None,
-        msg: None,
-    })
-}
-
-/// A byte of a restricted name (an `app`, an id's segment).
-fn name_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'+' | b'-')
-}
-
-/// A slash-separated id within the protocol's limits; the root is the empty string.
-fn path(value: &[u8]) -> Option<String> {
-    if value.len() > MAX_ID {
-        return None;
-    }
-    let mut depth = 0;
-    for segment in value.split(|&byte| byte == b'/') {
-        depth += 1;
-        if depth > MAX_DEPTH
-            || segment.is_empty()
-            || segment.len() > MAX_SEGMENT
-            || !segment.iter().copied().all(name_byte)
-        {
-            return None;
-        }
-    }
-    // Every byte is ASCII by the checks above.
-    String::from_utf8(value.to_vec()).ok()
-}
-
-/// A base64 text within `limit` decoded bytes, valid UTF-8 and free of control
-/// characters; `None` otherwise.
-fn text(value: &[u8], limit: usize, decoded: &mut Vec<u8>) -> Option<()> {
-    decoded.clear();
-    decode_base64(value, decoded)?;
-    if decoded.len() > limit {
-        return None;
-    }
-    let text = std::str::from_utf8(decoded).ok()?;
-    (!text.chars().any(char::is_control)).then_some(())
-}
-
-/// One record.
-#[derive(Clone, Debug)]
-struct Record {
-    state: State,
-    /// The program's name as a report gave it, kept to be looked up
-    /// ([`ProgramStatus::app`]); a report that names none keeps the last one.
-    app: Option<String>,
-    /// When the record entered its state: a report that repeats the state (a
-    /// progress update) keeps it, so a ring's clock and the counter run on.
-    since: Instant,
-    /// What the program calls the work; a report that names none keeps the
-    /// last one, as `app` does.
-    title: Option<String>,
-    /// What the program asks while blocked; gone with the blocked state.
-    msg: Option<String>,
-    /// The update's number; the smallest is evicted first.
-    updated: u64,
-}
 
 /// What a tab reads: the reporting program's side of its indicator
 /// ([`crate::Activity::program`]).
@@ -345,19 +97,27 @@ pub struct ProgramReport {
     pub reply: Option<String>,
 }
 
-/// The terminal's records, by id.
+/// What the surface carries beside a record.
+#[derive(Clone, Debug)]
+struct Row {
+    /// The record's update and entry numbers when the row was last made to agree with it: the row
+    /// is stale when the record's `updated` is another.
+    updated: u64,
+    entered: u64,
+    /// When the record entered its state: a report that repeats the state (a progress update) keeps
+    /// it, so a ring's clock and the counter run on.
+    since: Instant,
+    /// The program's name as the last report that gave one said it.
+    app: Option<String>,
+    /// What the program calls the work, as `app`.
+    title: Option<String>,
+}
+
+/// The terminal's records, by id, and what the surface carries beside them.
 #[derive(Debug, Default)]
 pub(crate) struct ProgramStatus {
-    records: BTreeMap<String, Record>,
-    /// The update counter ([`Record::updated`]).
-    clock: u64,
-    /// An `OSC 7501` report arrived: the program speaks the protocol, and the
-    /// progress sequence is no longer read ([`Self::apply_progress`]).
-    native: bool,
-    /// How many times a record **entered** `done` / `error`: counts that only
-    /// grow, which the tab compares between two looks like a command's ends.
-    pub(crate) done: u64,
-    pub(crate) failed: u64,
+    records: Records,
+    rows: BTreeMap<String, Row>,
     /// What the agent last said, cleaned; held while a record is.
     reply: Option<String>,
 }
@@ -366,58 +126,57 @@ impl ProgramStatus {
     /// Applies a progress report ([`progress`]) unless the terminal has met
     /// `OSC 7501` since; `true` if anything the tab reads may have changed.
     pub(crate) fn apply_progress(&mut self, report: Report, now: Instant) -> bool {
-        !self.native && self.apply_report(report, now)
+        let changed = self.records.apply_progress(report);
+        self.settle(now);
+        changed
     }
 
     /// Applies an `OSC 7501` report; `true` if anything the tab reads may have
     /// changed.
     pub(crate) fn apply(&mut self, report: Report, now: Instant) -> bool {
-        if !matches!(report, Report::Query) {
-            self.native = true;
-        }
-        self.apply_report(report, now)
+        let changed = self.records.apply(report);
+        self.settle(now);
+        changed
     }
 
-    fn apply_report(&mut self, report: Report, now: Instant) -> bool {
-        match report {
-            Report::Query => false,
-            Report::Clear { id } => self.clear(&id),
-            Report::Set {
-                id,
-                state,
-                app,
-                title,
-                msg,
-            } => {
-                self.clock += 1;
-                let (entered, since) = match self.records.get(&id) {
-                    Some(record) if record.state == state => (false, record.since),
-                    _ => (true, now),
-                };
-                let app = app.or_else(|| self.records.get(&id).and_then(|r| r.app.clone()));
-                let title = title.or_else(|| self.records.get(&id).and_then(|r| r.title.clone()));
-                let msg = msg.filter(|_| state == State::Blocked);
-                if entered {
-                    match state {
-                        State::Done => self.done = self.done.wrapping_add(1),
-                        State::Error => self.failed = self.failed.wrapping_add(1),
-                        State::Idle | State::Working | State::Blocked => {}
+    /// Makes the rows agree with the records after the records changed: a row of a record that is
+    /// gone goes, a record a report replaced carries what its report did not say, and the clock of
+    /// a record that entered a state starts at `now`.
+    fn settle(&mut self, now: Instant) {
+        let Self { records, rows, .. } = self;
+        rows.retain(|id, _| records.get(id).is_some());
+        for record in records.iter() {
+            match rows.get_mut(&record.id) {
+                Some(row) if row.updated == record.updated => {}
+                Some(row) => {
+                    if row.entered != record.entered {
+                        row.since = now;
+                    }
+                    row.entered = record.entered;
+                    row.updated = record.updated;
+                    if record.app.is_some() {
+                        row.app.clone_from(&record.app);
+                    }
+                    if record.title.is_some() {
+                        row.title.clone_from(&record.title);
                     }
                 }
-                self.records.insert(
-                    id,
-                    Record {
-                        state,
-                        app,
-                        since,
-                        title,
-                        msg,
-                        updated: self.clock,
-                    },
-                );
-                self.evict();
-                true
+                None => {
+                    rows.insert(
+                        record.id.clone(),
+                        Row {
+                            updated: record.updated,
+                            entered: record.entered,
+                            since: now,
+                            app: record.app.clone(),
+                            title: record.title.clone(),
+                        },
+                    );
+                }
             }
+        }
+        if records.is_empty() {
+            self.reply = None;
         }
     }
 
@@ -425,10 +184,20 @@ impl ProgramStatus {
     /// blocked and idle records go; `done` and `error` stay — they are results
     /// the user has not seen. `true` if anything went.
     pub(crate) fn prompt(&mut self) -> bool {
-        let before = self.records.len();
-        self.records.retain(|_, record| !record.state.live());
-        self.drop_reply_when_alone();
-        self.records.len() != before
+        let went = self.records.prompt();
+        self.settle(Instant::now());
+        went
+    }
+
+    /// How many times a record entered `done`: a count that only grows, which the tab compares
+    /// between two looks like a command's ends.
+    pub(crate) fn done(&self) -> u64 {
+        self.records.done()
+    }
+
+    /// How many times a record entered `error`, counted as [`Self::done`].
+    pub(crate) fn failed(&self) -> u64 {
+        self.records.failed()
     }
 
     /// The agent said something (`bateri message`): kept, cleaned, for [`Self::report`]. `true` if
@@ -448,59 +217,62 @@ impl ProgramStatus {
         true
     }
 
-    /// The reply leaves with the last record.
-    fn drop_reply_when_alone(&mut self) {
-        if self.records.is_empty() {
-            self.reply = None;
+    /// What the terminal's relay kept of the program's records, put in the place of what this
+    /// terminal has not read: the application began to show a terminal whose program reported
+    /// before it did (it was started again, or the terminal was in the background), and the bytes
+    /// of the past are not read for reports (a picture carries the screen and the shell's marks,
+    /// not the records). `now_epoch` is the time in seconds since the Unix epoch the relay's
+    /// times are read against.
+    ///
+    /// Only a terminal that has read **no** report seeds — not one, not a `clear`, not an
+    /// `OSC 9 ; 4` — so a report the reader has read since is never overwritten by what the relay
+    /// kept before it. The seed is no end: the counters of results do not move. A record the rules
+    /// refuse (a state or a name outside what the protocol says, a text over its bound) is left
+    /// out whole. `true` if anything was put.
+    pub(crate) fn seed(&mut self, kept: &[StatusRecord], now_epoch: u64, now: Instant) -> bool {
+        if self.records.native() || self.records.clock() != 0 {
+            return false;
         }
-    }
-
-    /// `state=clear`: the record and its children (`build` takes `build/test`),
-    /// or all of them for the empty id.
-    fn clear(&mut self, id: &str) -> bool {
-        let before = self.records.len();
-        if id.is_empty() {
-            self.records.clear();
-        } else {
-            self.records.retain(|key, _| {
-                key != id
-                    && !key
-                        .strip_prefix(id)
-                        .is_some_and(|rest| rest.starts_with('/'))
-            });
-        }
-        self.drop_reply_when_alone();
-        self.records.len() != before
-    }
-
-    fn evict(&mut self) {
-        while self.records.len() > MAX_RECORDS {
-            let Some(oldest) = self
-                .records
-                .iter()
-                .min_by_key(|(_, record)| record.updated)
-                .map(|(key, _)| key.clone())
-            else {
-                return;
+        let mut decoded = Vec::new();
+        let mut number = 0_u64;
+        let mut held = Vec::new();
+        for record in kept {
+            let Some(Report::Set(set)) = seed_report(record, &mut decoded) else {
+                continue;
             };
-            self.records.remove(&oldest);
+            number = number.saturating_add(1);
+            held.push((set.id.clone(), record.since));
+            self.records
+                .insert(shared::Record::from_set(set, number, number));
         }
+        if held.is_empty() {
+            return false;
+        }
+        self.records.restore(number, true, 0, 0);
+        self.settle(now);
+        for (id, since) in held {
+            let Some(row) = self.rows.get_mut(&id) else {
+                continue;
+            };
+            if let Some(since) = since {
+                let held = Duration::from_secs(now_epoch.saturating_sub(since));
+                row.since = now.checked_sub(held).unwrap_or(now);
+            }
+        }
+        true
     }
 
     /// The reporting program's name, to be looked up in a table and never
     /// shown: the root record's, else the most recently updated record's
     /// that carries one; `None` when no record does. It leaves with its record.
     pub(crate) fn app(&self) -> Option<&str> {
-        let root = self
-            .records
-            .get("")
-            .and_then(|record| record.app.as_deref());
+        let root = self.rows.get("").and_then(|row| row.app.as_deref());
         root.or_else(|| {
-            self.records
+            self.rows
                 .values()
-                .filter(|record| record.app.is_some())
-                .max_by_key(|record| record.updated)
-                .and_then(|record| record.app.as_deref())
+                .filter(|row| row.app.is_some())
+                .max_by_key(|row| row.updated)
+                .and_then(|row| row.app.as_deref())
         })
     }
 
@@ -518,25 +290,34 @@ impl ProgramStatus {
             State::Done => 1,
             State::Idle => 0,
         };
+        let since =
+            |record: &shared::Record| self.rows.get(&record.id).map_or(now, |row| row.since);
         // The highest state; among equals the one that entered it first, so a
         // long piece of work and a long wait read as long.
-        let decisive = self.records.values().max_by(|a, b| {
+        let decisive = self.records.iter().max_by(|a, b| {
             rank(a.state)
                 .cmp(&rank(b.state))
-                .then(b.since.cmp(&a.since))
+                .then(since(b).cmp(&since(a)))
         })?;
-        let title = decisive.title.clone().or_else(|| {
-            self.records
-                .values()
-                .filter(|record| record.title.is_some())
-                .max_by_key(|record| record.updated)
-                .and_then(|record| record.title.clone())
-        });
+        let title = self
+            .rows
+            .get(&decisive.id)
+            .and_then(|row| row.title.clone())
+            .or_else(|| {
+                self.rows
+                    .values()
+                    .filter(|row| row.title.is_some())
+                    .max_by_key(|row| row.updated)
+                    .and_then(|row| row.title.clone())
+            });
         Some(ProgramReport {
             state: decisive.state,
-            held: now.saturating_duration_since(decisive.since),
+            held: now.saturating_duration_since(since(decisive)),
             title,
-            message: decisive.msg.clone(),
+            message: decisive
+                .msg
+                .clone()
+                .filter(|_| decisive.state == State::Blocked),
             reply: self.reply.clone(),
         })
     }
@@ -548,11 +329,12 @@ impl ProgramStatus {
         let mut live = false;
         let mut working: Option<Duration> = None;
         let mut blocked = false;
-        for record in self.records.values() {
+        for record in self.records.iter() {
             live |= record.state.live();
             match record.state {
                 State::Working => {
-                    let elapsed = now.saturating_duration_since(record.since);
+                    let since = self.rows.get(&record.id).map_or(now, |row| row.since);
+                    let elapsed = now.saturating_duration_since(since);
                     working = Some(working.map_or(elapsed, |longest| longest.max(elapsed)));
                 }
                 State::Blocked => blocked = true,
@@ -563,32 +345,64 @@ impl ProgramStatus {
     }
 }
 
+/// The report that sets the record a relay kept, read by the rules a program's own report is read
+/// by: the record is written as the payload of the report it would have come in and parsed, so
+/// that no limit is the seed's own. `None` for one a word of which the payload's separators could
+/// be taken from (a pair is `key=value` split at `:`), or that the rules refuse.
+fn seed_report(record: &StatusRecord, decoded: &mut Vec<u8>) -> Option<Report> {
+    let plain = |text: &str| !text.chars().any(|c| c.is_control() || c == ':' || c == '=');
+    if ![Some(&record.id), Some(&record.state)]
+        .into_iter()
+        .chain([record.kind.as_ref(), record.app.as_ref()])
+        .flatten()
+        .all(|text| plain(text))
+    {
+        return None;
+    }
+    let mut payload = format!("state={}", record.state);
+    if !record.id.is_empty() {
+        payload.push_str(":id=");
+        payload.push_str(&record.id);
+    }
+    if let Some(kind) = &record.kind {
+        payload.push_str(":kind=");
+        payload.push_str(kind);
+    }
+    if let Some(progress) = record.progress {
+        payload.push_str(&format!(":progress={progress}"));
+    }
+    if let Some(app) = &record.app {
+        payload.push_str(":app=");
+        payload.push_str(app);
+    }
+    for (key, value) in [("title", &record.title), ("msg", &record.msg)] {
+        if let Some(value) = value {
+            payload.push(':');
+            payload.push_str(key);
+            payload.push('=');
+            payload.push_str(&shared::base64_encode(value.as_bytes()));
+        }
+    }
+    parse(payload.as_bytes(), decoded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kablo_proto::program_status::{MAX_APP, MAX_DEPTH, MAX_MSG, MAX_RECORDS, MAX_SEGMENT, Set};
 
     fn read(body: &str) -> Option<Report> {
         parse(body.as_bytes(), &mut Vec::new())
     }
 
     fn set(id: &str, state: State) -> Report {
-        Report::Set {
-            id: id.to_owned(),
-            state,
-            app: None,
-            title: None,
-            msg: None,
-        }
+        Report::Set(Set::new(id, state))
     }
 
     fn named(id: &str, state: State, app: &str) -> Report {
-        Report::Set {
-            id: id.to_owned(),
-            state,
-            app: Some(app.to_owned()),
-            title: None,
-            msg: None,
-        }
+        let mut set = Set::new(id, state);
+        set.app = Some(app.to_owned());
+        Report::Set(set)
     }
 
     #[test]
@@ -874,29 +688,29 @@ mod tests {
 
     #[test]
     fn the_progress_sequence_maps_onto_the_root_record() {
-        let root = |state| {
-            Some(Report::Set {
-                id: String::new(),
-                state,
-                app: None,
-                title: None,
-                msg: None,
-            })
+        let bar = |state, percent| {
+            let mut set = Set::new("", state);
+            set.progress = percent;
+            Some(Report::Set(set))
         };
-        assert_eq!(progress(b"4;1;50"), root(State::Working));
-        assert_eq!(progress(b"4;3"), root(State::Working), "indeterminate");
+        assert_eq!(progress(b"4;1;50"), bar(State::Working, Some(50)));
+        assert_eq!(progress(b"4;3"), bar(State::Working, None), "indeterminate");
         assert_eq!(
             progress(b"4;4;30"),
-            root(State::Working),
+            bar(State::Working, Some(30)),
             "paused is not over"
         );
-        assert_eq!(progress(b"4;2;80"), root(State::Error), "the red bar");
+        assert_eq!(
+            progress(b"4;2;80"),
+            bar(State::Error, Some(80)),
+            "the red bar"
+        );
         assert_eq!(
             progress(b"4;1;150"),
-            root(State::Working),
+            bar(State::Working, None),
             "a value out of range does not drop the bar"
         );
-        assert_eq!(progress(b"4;1"), root(State::Working));
+        assert_eq!(progress(b"4;1"), bar(State::Working, None));
         assert_eq!(progress(b"4;0"), Some(Report::Clear { id: String::new() }));
         assert_eq!(progress(b"4"), None, "no state");
         assert_eq!(progress(b"4;9"), None, "an unknown state");
@@ -943,13 +757,13 @@ mod tests {
             status.apply(set(id, state), now);
         }
         assert!(status.apply(Report::Clear { id: "build".into() }, now));
-        assert!(status.records.contains_key(""));
+        assert!(status.records.get("").is_some());
         assert!(
-            status.records.contains_key("builder"),
+            status.records.get("builder").is_some(),
             "a prefix is not a parent"
         );
-        assert!(!status.records.contains_key("build"));
-        assert!(!status.records.contains_key("build/test"));
+        assert!(status.records.get("build").is_none());
+        assert!(status.records.get("build/test").is_none());
         assert!(status.apply(Report::Clear { id: String::new() }, now));
         assert!(status.records.is_empty());
         assert!(
@@ -1010,14 +824,14 @@ mod tests {
         status.apply(set("", State::Done), now);
         status.apply(set("", State::Done), now);
         assert_eq!(
-            (status.done, status.failed),
+            (status.done(), status.failed()),
             (1, 0),
             "a repeat is not an end"
         );
         status.apply(set("", State::Working), now);
         status.apply(set("", State::Error), now);
         status.apply(set("", State::Done), now);
-        assert_eq!((status.done, status.failed), (2, 1));
+        assert_eq!((status.done(), status.failed()), (2, 1));
         assert_eq!(
             status.activity(now),
             None,
@@ -1047,7 +861,143 @@ mod tests {
             status.apply(set(&format!("r{index}"), State::Working), now);
         }
         assert_eq!(status.records.len(), MAX_RECORDS);
-        assert!(!status.records.contains_key("r0"));
-        assert!(status.records.contains_key(&format!("r{MAX_RECORDS}")));
+        assert!(status.records.get("r0").is_none());
+        assert!(status.records.get(&format!("r{MAX_RECORDS}")).is_some());
+    }
+
+    fn kept(id: &str, state: &str) -> StatusRecord {
+        StatusRecord::new(id, state)
+    }
+
+    #[test]
+    fn what_the_relay_kept_is_put_back_with_its_clock_and_what_it_said() {
+        let now = Instant::now();
+        let mut status = ProgramStatus::default();
+        let mut root = kept("", "working");
+        root.app = Some("claude-code".to_owned());
+        root.title = Some("Refactor".to_owned());
+        root.since = Some(1_000);
+        let mut asking = kept("ask", "blocked");
+        asking.msg = Some("Allow edit?".to_owned());
+        asking.since = Some(1_090);
+        assert!(status.seed(&[root, asking], 1_100, now));
+        assert_eq!(status.app(), Some("claude-code"));
+        let report = status.report(now).expect("a record");
+        assert_eq!(
+            report.state,
+            State::Blocked,
+            "the question outranks the work"
+        );
+        assert_eq!(report.message.as_deref(), Some("Allow edit?"));
+        assert_eq!(report.held, Duration::from_secs(10));
+        assert_eq!(
+            status.activity(now),
+            Some(ProgramActivity {
+                working: Some(Duration::from_secs(100)),
+                blocked: true
+            }),
+            "the ring turns for as long as the relay says the work has lasted"
+        );
+        assert_eq!(
+            (status.done(), status.failed()),
+            (0, 0),
+            "a seed is no end of anything"
+        );
+    }
+
+    #[test]
+    fn a_result_the_relay_kept_is_no_new_end() {
+        let now = Instant::now();
+        let mut status = ProgramStatus::default();
+        assert!(status.seed(&[kept("", "done"), kept("b", "error")], 10, now));
+        assert_eq!((status.done(), status.failed()), (0, 0));
+        assert_eq!(status.activity(now), None, "results waiting, nothing there");
+        // The next time the program says done, it is an end: the seed only put the record back.
+        status.apply(set("", State::Working), now);
+        status.apply(set("", State::Done), now);
+        assert_eq!(status.done(), 1);
+    }
+
+    #[test]
+    fn a_seed_never_takes_the_place_of_a_report_the_reader_has_read() {
+        let now = Instant::now();
+        let relay = [kept("", "working")];
+        // A report first.
+        let mut status = ProgramStatus::default();
+        status.apply(set("", State::Idle), now);
+        assert!(!status.seed(&relay, 10, now));
+        assert_eq!(status.report(now).expect("a record").state, State::Idle);
+        // A `clear` is a report: the terminal knows the program has none.
+        let mut status = ProgramStatus::default();
+        status.apply(Report::Clear { id: String::new() }, now);
+        assert!(!status.seed(&relay, 10, now));
+        assert_eq!(status.report(now), None);
+        // So is the progress bar, which the program's own reports will replace.
+        let mut status = ProgramStatus::default();
+        status.apply_progress(progress(b"4;1;10").expect("a bar"), now);
+        assert!(!status.seed(&relay, 10, now));
+        // And a seed is not read twice.
+        let mut status = ProgramStatus::default();
+        assert!(status.seed(&relay, 10, now));
+        assert!(!status.seed(&[kept("", "idle")], 10, now));
+        assert_eq!(status.report(now).expect("a record").state, State::Working);
+    }
+
+    #[test]
+    fn what_comes_after_a_seed_replaces_it_and_a_clear_takes_it() {
+        let now = Instant::now();
+        let mut status = ProgramStatus::default();
+        let mut root = kept("", "working");
+        root.app = Some("claude-code".to_owned());
+        assert!(status.seed(&[root], 10, now));
+        status.apply(set("", State::Idle), now);
+        let report = status.report(now).expect("a record");
+        assert_eq!(report.state, State::Idle);
+        assert_eq!(status.app(), Some("claude-code"), "the name is carried");
+        status.apply(Report::Clear { id: String::new() }, now);
+        assert_eq!(status.report(now), None);
+        assert_eq!(status.app(), None);
+    }
+
+    #[test]
+    fn a_record_the_rules_refuse_is_left_out_whole() {
+        let now = Instant::now();
+        let mut status = ProgramStatus::default();
+        let mut long = kept("long", "working");
+        long.title = Some("x".repeat(500));
+        let mut named_wrongly = kept("named", "working");
+        named_wrongly.app = Some("a b".to_owned());
+        let records = [
+            kept("", "sleeping"),
+            // A separator in a word would read as another pair.
+            kept("", "working:app=evil"),
+            kept("a:b", "working"),
+            kept("a=b", "working"),
+            long,
+            named_wrongly,
+            kept("fine", "working"),
+        ];
+        assert!(status.seed(&records, 10, now));
+        assert_eq!(status.records.len(), 1);
+        assert!(status.records.get("fine").is_some());
+        assert_eq!(status.app(), None, "nothing slipped in through a separator");
+        assert!(!status.seed(&[kept("", "sleeping")], 10, now));
+    }
+
+    #[test]
+    fn a_time_from_the_future_or_none_makes_a_record_as_old_as_the_seed() {
+        let now = Instant::now();
+        let mut status = ProgramStatus::default();
+        let mut ahead = kept("a", "working");
+        ahead.since = Some(500);
+        let unknown = kept("b", "working");
+        assert!(status.seed(&[ahead, unknown], 100, now));
+        assert_eq!(
+            status.activity(now),
+            Some(ProgramActivity {
+                working: Some(Duration::ZERO),
+                blocked: false
+            })
+        );
     }
 }

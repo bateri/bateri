@@ -85,6 +85,7 @@ use crate::focus::Moment;
 use crate::grid::{self, Grid, split_into_grid};
 use bt_shell_common::agent::view::{Held, Shared as AgentSession, Shown as ViewShown};
 use bt_shell_common::apps::card::{Card as NoticeCard, Why};
+use bt_shell_common::kablo::StatusRecord;
 use bt_shell_common::kablo::ledger::{ViewMark, WaitCause};
 use bt_shell_common::kablo::roster::Background;
 use bt_shell_common::kablo::service::{Answer, PaneLink, Shown};
@@ -6204,6 +6205,18 @@ impl TerminalPane {
         self.host().program_changed(self.ivars().id);
         self.offer_owed_view();
         self.check_view_hold();
+    }
+
+    /// What the relay of the terminal the pane shows kept of the program's status records when the
+    /// pane began to show it (`Backend::records_kept`): the session takes them when it has read no
+    /// report of its own, and the tab's ring and the side column's line read them from there.
+    pub fn seed_program_status(&self, records: &[StatusRecord], now: u64) {
+        if self
+            .session()
+            .is_some_and(|session| session.seed_program_status(records, now))
+        {
+            self.host().activity_changed(self.ivars().id);
+        }
     }
 
     /// Tells the session the shell at the server's prompt, which its title says (`zsh rasp`): the

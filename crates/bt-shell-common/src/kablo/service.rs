@@ -124,14 +124,14 @@ use std::time::{Duration, Instant};
 
 use bt_core::{PaneUuid, RemoteTarget, StreamExit};
 use kablo_proto::v1::stream::Command;
-use kablo_proto::v1::{NewSession, Status};
+use kablo_proto::v1::{NewSession, Status, StatusRecord};
 
 use super::hub::{Declined, HoldId, Hub, HubEvent};
 use super::install::{Installed, Root, Watch};
 use super::ledger::Ledger;
 use super::local;
 use super::remote::{RemoteCommand, RemoteStream};
-use super::roster::{Background, Roster, background_note, sort_recent_first};
+use super::roster::{Background, Known, Roster, background_note, sort_recent_first};
 use super::{Attach, Cause, Client, ErrorCode, Event, Exit, Link, SessionId, Size, Talk};
 use crate::agent::Terminal;
 use crate::agent::notes::Record;
@@ -717,6 +717,16 @@ pub trait Backend: Send + Sync + 'static {
     /// one by name ([`Service::local_program`]). Called on the service's thread; the application
     /// hops to its own.
     fn program_changed(&self, _pane: &PaneUuid) {}
+
+    /// What the relay of the terminal `pane` shows kept of its program's status records
+    /// (`OSC 7501`) when the terminal was attached: told **once** for each terminal a pane
+    /// shows, with the first word the server said of it after the attach, and only when the
+    /// server keeps records and says there are some. The pane's session takes them if it has
+    /// read no report of its own (`Session::seed_program_status`), so that an application that
+    /// was started again does not show the ring and the side column of a working agent blank
+    /// until its next word. `now` is the time in seconds since the Unix epoch the records' times
+    /// are measured against. Called on the service's thread; the application hops to its own.
+    fn records_kept(&self, _pane: &PaneUuid, _records: &[StatusRecord], _now: u64) {}
 
     /// The terminals the account's server keeps in the background
     /// ([`Service::background`]) are not the ones they were: one came, went, or says something
@@ -1739,6 +1749,9 @@ pub struct Service {
     /// The terminals each account's server lists that are no longer running and that no pane
     /// shows, as the loop last wrote them ([`Service::exited`]).
     exited: Arc<Mutex<BTreeMap<String, Vec<SessionId>>>>,
+    /// What each account's server said of every terminal it keeps, as the loop last wrote it
+    /// ([`Service::known`]).
+    known: Arc<Mutex<BTreeMap<String, Vec<Known>>>>,
     /// Where the terminals that have to outlive this process are written down.
     ledger: Arc<Ledger>,
     /// The names panes of this Mac are to have for their terminals ([`Service::expect_name`]).
@@ -1825,6 +1838,7 @@ impl Service {
         let left_running = Arc::new(Mutex::new(HashSet::new()));
         let background = Arc::new(Mutex::new(BTreeMap::new()));
         let exited = Arc::new(Mutex::new(BTreeMap::new()));
+        let known = Arc::new(Mutex::new(BTreeMap::new()));
         let stages = Arc::new(Mutex::new(HashMap::new()));
         let queues = Arc::new(Mutex::new(HashMap::new()));
         let kept_ledger = Arc::clone(&ledger);
@@ -1864,6 +1878,8 @@ impl Service {
             unasked: BTreeSet::new(),
             background: Arc::clone(&background),
             exited: Arc::clone(&exited),
+            known: Arc::clone(&known),
+            seeded: HashMap::new(),
             refresh: false,
             takes: BTreeMap::new(),
             ending: Vec::new(),
@@ -1897,6 +1913,7 @@ impl Service {
             left_running,
             background,
             exited,
+            known,
             ledger: kept_ledger,
             names: Mutex::new(HashMap::new()),
             stages,
@@ -1984,6 +2001,21 @@ impl Service {
     /// [`Service::background`], read from the cache without waiting.
     pub fn exited(&self, account: &str) -> Vec<SessionId> {
         self.exited
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(account)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Everything the server of `account` last said of every terminal it keeps, running or not
+    /// and whether a pane of this Mac shows it or not, in the order of their names: the program
+    /// in front, its directory, the size, the label, what the stream says of the program
+    /// ([`Known::activity`]) and the rest ([`Known`]). A cache that the events, the lists and
+    /// the watch of the terminals nobody shows keep, read here without waiting for the server.
+    /// An account the service has no bridge for has none.
+    pub fn known(&self, account: &str) -> Vec<Known> {
+        self.known
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(account)
@@ -2610,6 +2642,11 @@ struct Core {
     background: Arc<Mutex<BTreeMap<String, Kept>>>,
     /// What [`Service::exited`] reads.
     exited: Arc<Mutex<BTreeMap<String, Vec<SessionId>>>>,
+    /// What [`Service::known`] reads.
+    known: Arc<Mutex<BTreeMap<String, Vec<Known>>>>,
+    /// The terminal each pane was last told the records of ([`Backend::records_kept`]): the first
+    /// word of a terminal after its attach is the one that seeds, and no other.
+    seeded: HashMap<PaneUuid, (String, SessionId)>,
     /// Something happened that [`Core::shown`] may say differently.
     refresh: bool,
     /// Terminals the next pane to ask for them takes, and when it was said
@@ -3361,6 +3398,15 @@ impl Core {
                             .entry(account.clone())
                             .or_default()
                             .apply(&event);
+                        // What a terminal nobody shows says of itself is asked to be told: a
+                        // list, a new terminal and a terminal that was let go of are when one
+                        // comes to be.
+                        if matches!(
+                            &*event,
+                            Event::Listed(_) | Event::Created(_) | Event::Status(_)
+                        ) {
+                            self.watch_unshown(&account);
+                        }
                         match &*event {
                             Event::Listed(list) => {
                                 self.found(&account, list);
@@ -3713,6 +3759,29 @@ impl Core {
         });
     }
 
+    /// Asks to be told what each running terminal of `account` says of itself that no pane of
+    /// this Mac shows ([`Client::watch`]): the server's list says what is there, and the relay
+    /// says what the stream tells of the program only to a connection that attached or watches.
+    /// Asked again when a terminal is let go of (the list is read again then) and on every
+    /// connection ([`Client`] keeps what it watches). A terminal a pane shows is told by its
+    /// attach.
+    fn watch_unshown(&mut self, account: &str) {
+        let wanted = {
+            let (Some(roster), Some(client)) = (self.roster.get(account), self.hub.client(account))
+            else {
+                return;
+            };
+            roster.unwatched(|terminal| {
+                client.is_watching(terminal) || self.hub.hold_of(account, terminal).is_some()
+            })
+        };
+        if let Some(client) = self.hub.client_mut(account) {
+            for terminal in &wanted {
+                client.watch(terminal);
+            }
+        }
+    }
+
     /// What each pane shows, written where [`Service::shown`] reads it. Only
     /// when something happened that could change it.
     fn write_shown(&mut self) {
@@ -3722,10 +3791,25 @@ impl Core {
         let mut shown = HashMap::new();
         let mut local_programs = HashMap::new();
         let mut local_told = HashMap::new();
+        // The panes whose terminal said its first word since they began to show it, and what the
+        // relay kept of the program's records then.
+        let mut firsts: Vec<(PaneUuid, (String, SessionId), Vec<StatusRecord>)> = Vec::new();
         for (hold, pane) in &self.panes {
             let Some((account, terminal)) = self.hub.terminal_of(*hold) else {
                 continue;
             };
+            let binding = (account.to_owned(), terminal.clone());
+            if self.seeded.get(pane) != Some(&binding)
+                && let Some(client) = self.hub.client(account)
+                && client.state_is_fresh(terminal)
+            {
+                let kept = client
+                    .state_of(terminal)
+                    .and_then(|state| state.activity.as_ref())
+                    .and_then(|activity| activity.records.as_deref())
+                    .unwrap_or_default();
+                firsts.push((pane.clone(), binding, kept.to_vec()));
+            }
             let program: Option<String> = self
                 .hub
                 .client(account)
@@ -3795,6 +3879,15 @@ impl Core {
                         .map(str::to_owned),
                 },
             );
+        }
+        let alive: HashSet<&PaneUuid> = self.panes.values().collect();
+        self.seeded.retain(|pane, _| alive.contains(pane));
+        let now = unix_now();
+        for (pane, binding, kept) in firsts {
+            self.seeded.insert(pane.clone(), binding);
+            if !kept.is_empty() {
+                self.shared.backend.records_kept(&pane, &kept, now);
+            }
         }
         *self
             .local_programs
@@ -3902,6 +3995,11 @@ impl Core {
             }
         }
         *self.exited.lock().unwrap_or_else(|e| e.into_inner()) = exited;
+        *self.known.lock().unwrap_or_else(|e| e.into_inner()) = self
+            .roster
+            .iter()
+            .map(|(account, roster)| (account.clone(), roster.known()))
+            .collect();
         let before = std::mem::replace(
             &mut *self.background.lock().unwrap_or_else(|e| e.into_inner()),
             background.clone(),
@@ -6343,6 +6441,13 @@ pub(super) mod waiting;
 
 pub use ask::LocalAsk;
 use ask::Parts;
+
+/// The time in seconds since the Unix epoch; `0` when the clock is before it.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
 #[cfg(test)]
 pub(crate) use pipes::fake as fake_streams;
 

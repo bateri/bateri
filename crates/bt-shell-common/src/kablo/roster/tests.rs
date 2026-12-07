@@ -1,4 +1,6 @@
-use kablo_proto::v1::{ClientName, State, TerminalState};
+use kablo_proto::v1::{
+    Activity as Said, ClientName, Exit, Notice, State, StatusRecord, TerminalState,
+};
 
 use super::*;
 
@@ -380,4 +382,185 @@ fn a_count_taken_while_this_mac_was_attached_is_not_believed_until_the_server_an
         by: Some("iMac".into()),
     });
     assert!(roster.elsewhere("a", "rasp", &[], shown_nowhere).is_empty());
+}
+
+/// What the stream says of a program: the records it keeps, and nothing more.
+fn said(records: Option<Vec<StatusRecord>>) -> Said {
+    let mut said = Said::default();
+    said.records = records;
+    said
+}
+
+fn working() -> StatusRecord {
+    let mut record = StatusRecord::new("", "working");
+    record.app = Some("claude-code".to_owned());
+    record.since = Some(100);
+    record
+}
+
+fn known_of(roster: &Roster, name: &str) -> Known {
+    roster
+        .known()
+        .into_iter()
+        .find(|known| known.terminal.as_str() == name)
+        .expect("the terminal")
+}
+
+#[test]
+fn what_a_list_says_of_the_stream_is_kept_whole_and_what_it_does_not_say_is_not_known() {
+    let mut told = status("new", Some(1));
+    told.activity = Some(said(Some(vec![working()])));
+    told.size = Size {
+        cols: 100,
+        rows: 30,
+        xpixel: 0,
+        ypixel: 0,
+    };
+    told.secret = true;
+    let mut none = status("none", Some(1));
+    none.activity = Some(said(Some(Vec::new())));
+    let mut unsure = status("unsure", Some(1));
+    unsure.activity = Some(said(None));
+    let old = status("old", Some(1));
+    let roster = listed(vec![told, none, unsure, old]);
+
+    let new = known_of(&roster, "new");
+    assert_eq!(new.records(), Some(&[working()][..]));
+    assert_eq!(new.size.map(|size| (size.cols, size.rows)), Some((100, 30)));
+    assert!(new.secret);
+    assert_eq!(
+        known_of(&roster, "none").records(),
+        Some(&[][..]),
+        "the relay knows and there are none"
+    );
+    assert_eq!(
+        known_of(&roster, "unsure").records(),
+        None,
+        "the relay does not know them"
+    );
+    let old = known_of(&roster, "old");
+    assert_eq!(
+        old.records(),
+        None,
+        "a relay from before the records says nothing"
+    );
+    assert_eq!(old.activity, None);
+}
+
+#[test]
+fn a_state_of_a_relay_that_says_the_stream_renews_all_of_it_and_one_that_does_not_leaves_it() {
+    let mut first = status("t", Some(7));
+    first.label = Some("build".to_owned());
+    first.started = Some(50);
+    first.front_started = Some(60);
+    first.front_is_own = Some(true);
+    first.activity = Some(said(Some(Vec::new())));
+    let mut roster = listed(vec![first]);
+
+    // A state that says the stream: the program, the times and the records are the relay's word.
+    let mut now = TerminalState::default();
+    now.program = Some(b"claude".to_vec());
+    now.cwd = Some(b"/srv/app".to_vec());
+    now.size = Some(Size {
+        cols: 90,
+        rows: 20,
+        xpixel: 0,
+        ypixel: 0,
+    });
+    now.front_started = Some(70);
+    now.front_is_own = Some(false);
+    now.label = Some("night\nbuild".to_owned());
+    let mut activity = said(Some(vec![working()]));
+    activity.title = Some("tab\ttitle".to_owned());
+    activity.notices = 2;
+    activity.notice = Some(Notice::new(Some("t\u{7}"), "body\r\n"));
+    now.activity = Some(activity);
+    roster.apply(&Event::State {
+        terminal: id("t"),
+        state: now,
+    });
+    let known = known_of(&roster, "t");
+    assert_eq!(known.program.as_deref(), Some("claude"));
+    assert_eq!(known.records(), Some(&[working()][..]));
+    assert_eq!(
+        (known.front_started, known.front_is_own),
+        (Some(70), Some(false))
+    );
+    assert_eq!(
+        known.started,
+        Some(50),
+        "a state that does not say it leaves what a list said"
+    );
+    assert_eq!(known.size.map(|size| size.cols), Some(90));
+    assert_eq!(known.label.as_deref(), Some("nightbuild"));
+    assert_eq!(
+        known.output_at,
+        Some(7),
+        "a state never says it: only a list does"
+    );
+    let said = known.activity.expect("what the stream says");
+    assert_eq!(
+        said.title.as_deref(),
+        Some("tabtitle"),
+        "no control character is left"
+    );
+    assert_eq!(said.notice, Some(Notice::new(Some("t"), "body")));
+    assert_eq!(said.notices, 2);
+
+    // A state with no word on the stream (an old relay, or the last of a program that ended) says
+    // the program and nothing else: what it did not say is not made nothing.
+    let mut last = TerminalState::default();
+    last.program = Some(b"zsh".to_vec());
+    roster.apply(&Event::State {
+        terminal: id("t"),
+        state: last,
+    });
+    let known = known_of(&roster, "t");
+    assert_eq!(known.program.as_deref(), Some("zsh"));
+    assert_eq!(known.records(), Some(&[working()][..]));
+    assert_eq!(known.label.as_deref(), Some("nightbuild"));
+    assert_eq!((known.front_started, known.front_is_own), (None, None));
+}
+
+#[test]
+fn the_end_of_a_program_nobody_attached_leaves_the_terminal_listed_as_not_running() {
+    let mut roster = listed(vec![status("a", Some(1)), status("b", Some(2))]);
+    roster.apply(&Event::Stopped {
+        terminal: id("a"),
+        exit: Exit::Code(2),
+    });
+    let a = known_of(&roster, "a");
+    assert!(!a.running);
+    assert_eq!(a.exit, Some(Exit::Code(2)));
+    assert!(known_of(&roster, "b").running);
+    assert_eq!(
+        roster.exited(shown_nowhere),
+        [id("a")],
+        "it waits for someone to hear of it, as a terminal the server lists as ended does"
+    );
+    assert_eq!(
+        names(&roster.background("x", "h", &[], shown_nowhere)),
+        ["b"]
+    );
+    // Not made up for a terminal the cache does not know.
+    roster.apply(&Event::Stopped {
+        terminal: id("unknown"),
+        exit: Exit::Code(0),
+    });
+    assert_eq!(roster.known().len(), 2);
+}
+
+#[test]
+fn only_a_running_terminal_nothing_watches_is_asked_to_be_watched() {
+    let mut roster = listed(vec![
+        status("a", None),
+        status("b", None),
+        status("c", None),
+    ]);
+    roster.apply(&Event::Stopped {
+        terminal: id("c"),
+        exit: Exit::Code(0),
+    });
+    let watching_b = |terminal: &SessionId| terminal.as_str() == "b";
+    assert_eq!(roster.unwatched(watching_b), [id("a")]);
 }

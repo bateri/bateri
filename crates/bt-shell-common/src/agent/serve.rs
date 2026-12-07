@@ -285,6 +285,12 @@ pub fn serve(server: &Server, from: Option<&str>, text: &str, shell: &mut dyn Sh
                 server.host_name().unwrap_or("a server")
             ),
         ))),
+        // Until the app writes the stream, it answers as one that does not know the verb: the
+        // command tells the person to update bateri for exactly that answer.
+        Ok(Request::Events(_)) => Answer::Reply(Reply::Failed(Failure::new(
+            Kind::Usage,
+            "events: this version of bateri has no event stream".to_owned(),
+        ))),
     }
 }
 

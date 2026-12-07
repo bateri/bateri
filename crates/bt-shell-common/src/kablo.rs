@@ -59,10 +59,10 @@
 //! the same pipe for tests: the bridge with a few terminals, a journal of a chosen
 //! size, a mailbox and an old version of itself.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
-pub use kablo_proto::v1::{ErrorCode, Exit, NewSession, Size, Status, TerminalState};
+pub use kablo_proto::v1::{ErrorCode, Exit, NewSession, Size, Status, StatusRecord, TerminalState};
 pub use kablo_proto::{Error, SessionId};
 pub use streams::{FailCode, Over, Talk, UNSENT_LIMIT};
 
@@ -385,13 +385,23 @@ pub enum Event {
         data: Vec<u8>,
     },
     /// What the terminal is doing that its bytes do not say: the program in
-    /// front, its directory, whether it asks for a password. The whole of it,
-    /// each time ([`Client::state_of`] keeps the last).
+    /// front, its directory, whether it asks for a password, what the program says of itself
+    /// through the stream. The whole of it, each time ([`Client::state_of`] keeps the last).
+    /// Also said of a terminal this client only watches ([`Client::watch`]).
     State {
         /// The terminal.
         terminal: SessionId,
         /// What it is doing.
         state: TerminalState,
+    },
+    /// The program of a terminal this client watches ([`Client::watch`]) and has not attached
+    /// ended. The terminal is not gone: the server keeps it for whoever attaches next, who is
+    /// told the end ([`Event::Ended`]); what this says is that it is not running any more.
+    Stopped {
+        /// The terminal.
+        terminal: SessionId,
+        /// How it ended.
+        exit: Exit,
     },
     /// The program ended. The terminal is not attached again.
     Ended {
@@ -607,6 +617,10 @@ pub struct Client {
     outbox: Vec<u8>,
     events: VecDeque<Event>,
     terminals: BTreeMap<SessionId, Terminal>,
+    /// The terminals this client is told the changes of without attaching them
+    /// ([`Client::watch`]): asked again on every connection, and taken out when one is attached
+    /// or ended.
+    watching: BTreeSet<SessionId>,
     /// The pictures asked for with [`Client::read_picture`] and not whole yet: each terminal's
     /// pieces so far. Terminals this client has no attach for, so nothing of `terminals`.
     reads: BTreeMap<SessionId, Vec<u8>>,
@@ -643,6 +657,7 @@ impl Client {
             outbox: Vec::new(),
             events: VecDeque::new(),
             terminals: BTreeMap::new(),
+            watching: BTreeSet::new(),
             reads: BTreeMap::new(),
             heard: now,
             ping: None,
@@ -895,6 +910,9 @@ impl Client {
     /// this client or another — as `attach` says. Attaches again, with these
     /// parameters, one that is already known (after it was taken, or detached).
     pub fn attach(&mut self, id: SessionId, attach: Attach) {
+        // An attached terminal is told its changes by the attach; asking again for them when it
+        // is let go of is [`Client::watch`]'s.
+        self.watching.remove(&id);
         self.terminals
             .insert(id.clone(), Terminal::new(Phase::Wanted, attach));
         if self.link.is_live() {
@@ -1162,6 +1180,41 @@ impl Client {
         true
     }
 
+    /// Asks to be told what a terminal is doing without attaching it: the terminal's
+    /// [`TerminalState`] now (an [`Event::State`]), and again each time what it says changes,
+    /// and [`Event::Stopped`] when its program ends. What the terminal's output alone does is not
+    /// news (a program that writes text and reports nothing changes none of it). Asked again on
+    /// every connection until the terminal is attached ([`Client::attach`]), ended or forgotten.
+    /// Asking again of a terminal already watched is allowed and is told its state once more.
+    ///
+    /// `false` when the connection is not live (the ask is kept and made when it is) or the
+    /// terminal is one this client attaches or is about to: it is told what it does with the
+    /// attach. A server from before the message skips it and says nothing: a terminal of which
+    /// no [`Event::State`] came soon after is one whose changes cannot be counted on.
+    pub fn watch(&mut self, id: &SessionId) -> bool {
+        let attaching = self.terminals.get(id).is_some_and(|t| {
+            matches!(
+                t.phase,
+                Phase::Creating | Phase::Wanted | Phase::Asked | Phase::Checking | Phase::Attached
+            )
+        });
+        if attaching {
+            return false;
+        }
+        self.watching.insert(id.clone());
+        if !self.link.is_live() {
+            return false;
+        }
+        self.queue(Packet::about(id.clone(), Message::Watch));
+        true
+    }
+
+    /// Whether the terminal is one this client asked to be told the changes of
+    /// ([`Client::watch`]) and has not been let go of.
+    pub fn is_watching(&self, id: &SessionId) -> bool {
+        self.watching.contains(id)
+    }
+
     /// Asks for the screen of a terminal this client does not attach, as the bytes that build
     /// it (a `read` with `picture`): the answer is [`Event::Screen`], or [`Event::Failed`] about
     /// the terminal when the server has none by that name. Nothing is streamed afterwards, and
@@ -1201,6 +1254,7 @@ impl Client {
     /// ended on the server.
     pub fn forget(&mut self, id: &SessionId) {
         self.terminals.remove(id);
+        self.watching.remove(id);
     }
 
     /// The server is asked to forget the past of an attached terminal: the scrollback its screen
@@ -1382,6 +1436,12 @@ impl Client {
 
     /// Asks again for what was asked and not got, on a connection that is new.
     fn attach_again(&mut self) {
+        // What was watched is watched again: the server's relay knows a connection that is gone
+        // no more, and each answer is the terminal's state as it is now.
+        let watched: Vec<SessionId> = self.watching.iter().cloned().collect();
+        for id in watched {
+            self.queue(Packet::about(id, Message::Watch));
+        }
         let ids: Vec<(SessionId, Phase)> = self
             .terminals
             .iter()
@@ -1605,12 +1665,20 @@ impl Client {
             }
             Message::Ended(exit) => {
                 let Some(id) = session else { return };
+                let here = self.terminals.get(&id).is_some_and(|terminal| {
+                    !matches!(terminal.phase, Phase::Detached | Phase::Gone | Phase::Taken)
+                });
+                if !here {
+                    // The end of a terminal this client does not attach is told to the one that
+                    // asked ([`Client::watch`]) once: the server answers no more after it.
+                    if self.watching.remove(&id) {
+                        self.events.push_back(Event::Stopped { terminal: id, exit });
+                    }
+                    return;
+                }
                 let Some(terminal) = self.terminals.get_mut(&id) else {
                     return;
                 };
-                if matches!(terminal.phase, Phase::Detached | Phase::Gone | Phase::Taken) {
-                    return;
-                }
                 terminal.phase = Phase::Ended(exit);
                 terminal.picture_open = false;
                 terminal.input = Input::default();
@@ -1619,6 +1687,14 @@ impl Client {
             Message::TerminalState(state) => {
                 let Some(id) = session else { return };
                 let Some(terminal) = self.terminals.get_mut(&id) else {
+                    // A terminal this client does not attach says what it does to the one that
+                    // asked to be told ([`Client::watch`]).
+                    if self.watching.contains(&id) {
+                        self.events.push_back(Event::State {
+                            terminal: id,
+                            state,
+                        });
+                    }
                     return;
                 };
                 terminal.state = Some(state.clone());

@@ -181,6 +181,8 @@ struct Fake {
     lines: Mutex<Vec<String>>,
     /// How long a wait is before it is told, in milliseconds; 0 is the service's own.
     slow_open_millis: AtomicU64,
+    /// What a pane was told the relay kept of its program's records ([`Backend::records_kept`]).
+    kept: Mutex<Vec<(PaneUuid, Vec<kablo_proto::v1::StatusRecord>)>>,
 }
 
 impl Fake {
@@ -232,6 +234,7 @@ impl Fake {
             staged: Mutex::new(Vec::new()),
             lines: Mutex::new(Vec::new()),
             slow_open_millis: AtomicU64::new(0),
+            kept: Mutex::new(Vec::new()),
         })
     }
 
@@ -266,6 +269,10 @@ impl Fake {
 
     fn fronted(&self) -> usize {
         self.fronted.lock().expect("lock").len()
+    }
+
+    fn kept(&self) -> Vec<(PaneUuid, Vec<kablo_proto::v1::StatusRecord>)> {
+        self.kept.lock().expect("lock").clone()
     }
 
     /// The next letter a program said to the application, once there is one.
@@ -599,6 +606,13 @@ impl Backend for Fake {
 
     fn program_changed(&self, pane: &PaneUuid) {
         self.fronted.lock().expect("lock").push(pane.clone());
+    }
+
+    fn records_kept(&self, pane: &PaneUuid, records: &[kablo_proto::v1::StatusRecord], _: u64) {
+        self.kept
+            .lock()
+            .expect("lock")
+            .push((pane.clone(), records.to_vec()));
     }
 
     fn background_changed(&self, account: &str) {
@@ -9232,4 +9246,186 @@ fn what_a_caller_writes_waits_for_the_servers_window_and_does_not_pile_up_here()
         rig.world.bridge().said_to_sender(stream).len() == total
     });
     assert_eq!(rig.world.bridge().breaches(), 0);
+}
+
+// ─── what a terminal says of the program that runs in it ─────────────────
+
+fn reporting(
+    program: &str,
+    records: Option<Vec<kablo_proto::v1::StatusRecord>>,
+) -> kablo_proto::v1::TerminalState {
+    let mut state = saying(program);
+    let mut activity = kablo_proto::v1::Activity::default();
+    activity.records = records;
+    state.activity = Some(activity);
+    state
+}
+
+fn working_record() -> kablo_proto::v1::StatusRecord {
+    let mut record = kablo_proto::v1::StatusRecord::new("", "working");
+    record.app = Some("claude-code".to_owned());
+    record
+}
+
+fn records_of(rig: &Rig, name: &str) -> Option<Vec<kablo_proto::v1::StatusRecord>> {
+    rig.service
+        .known(ACCOUNT)
+        .into_iter()
+        .find(|known| known.terminal.as_str() == name)
+        .and_then(|known| known.records().map(<[_]>::to_vec))
+}
+
+/// A terminal no pane shows is asked to be watched when the server's list says it is there, and
+/// what its program's records say reaches the cache with nobody attached: a change of a record
+/// is a state the relay tells the one that watches, and plain output is not.
+#[test]
+fn the_records_of_a_terminal_nobody_shows_reach_the_cache_when_they_change() {
+    let rig = Rig::new("watch-records");
+    let _holder = Holder::new(&rig.socket(), "b-1");
+    let shown = rig.terminals(1).remove(0);
+    let agent = rig.world.bridge().add("agent-1", Size::default());
+    rig.world
+        .bridge()
+        .set_state(&agent, reporting("claude", Some(vec![working_record()])));
+    rig.service.refresh_background();
+    until("its records are known", || {
+        records_of(&rig, "agent-1") == Some(vec![working_record()])
+    });
+
+    // The next record the program reports is a change of its state, told without a look.
+    let mut done = kablo_proto::v1::StatusRecord::new("", "done");
+    done.app = Some("claude-code".to_owned());
+    rig.world
+        .bridge()
+        .set_state(&agent, reporting("claude", Some(vec![done.clone()])));
+    until("the change is known", || {
+        records_of(&rig, "agent-1") == Some(vec![done.clone()])
+    });
+
+    // What the pane shows is told by its attach, and nothing was asked for it.
+    let watched: Vec<Option<SessionId>> = rig
+        .world
+        .bridge()
+        .received
+        .iter()
+        .filter(|packet| matches!(packet.message, kablo_proto::v1::Message::Watch))
+        .map(|packet| packet.session.clone())
+        .collect();
+    assert!(
+        watched.contains(&Some(agent.clone())),
+        "the one nobody shows is watched"
+    );
+    assert!(
+        !watched.contains(&Some(shown.clone())),
+        "a terminal a pane shows is not watched"
+    );
+    // The program ending is told to the watcher, and the terminal is listed as one that is not
+    // running: the server keeps it.
+    rig.world.bridge().exit(&agent, Exit::Code(4));
+    until("it is not running", || {
+        rig.service
+            .known(ACCOUNT)
+            .iter()
+            .any(|known| known.terminal == agent && !known.running)
+    });
+    let known = rig
+        .service
+        .known(ACCOUNT)
+        .into_iter()
+        .find(|known| known.terminal == agent)
+        .expect("listed");
+    assert_eq!(known.exit, Some(Exit::Code(4)));
+}
+
+/// A relay that does not keep the records says nothing of them, and the cache does not make them
+/// up: not known is not "there are none".
+#[test]
+fn the_records_of_an_old_relays_terminal_stay_not_known() {
+    let rig = Rig::over("old-relay-records", Fake::new(Bridge::new(Age::Old)));
+    let _holder = Holder::new(&rig.socket(), "b-1");
+    rig.terminals(1);
+    let agent = rig.world.bridge().add("agent-1", Size::default());
+    rig.world
+        .bridge()
+        .set_state(&agent, reporting("claude", Some(vec![working_record()])));
+    rig.service.refresh_background();
+    until("listed", || {
+        rig.service
+            .known(ACCOUNT)
+            .iter()
+            .any(|known| known.terminal == agent)
+    });
+    let known = rig
+        .service
+        .known(ACCOUNT)
+        .into_iter()
+        .find(|known| known.terminal == agent)
+        .expect("listed");
+    assert!(known.running);
+    assert_eq!(known.activity, None);
+    assert_eq!(known.records(), None);
+}
+
+/// An application that was started again finds the terminal its pane showed with a program that
+/// reported: the pane is told what the relay kept, once, with the first word the server says of
+/// the terminal after the attach, and not again with the words after it (the stream says those).
+#[test]
+fn a_pane_that_comes_to_a_terminal_whose_program_reported_is_told_the_records_once() {
+    let rig = Rig::new("seed-records");
+    let _first = Holder::new(&rig.socket(), "b-1");
+    rig.terminals(1);
+    let agent = rig.world.bridge().add("agent-1", Size::default());
+    rig.world
+        .bridge()
+        .set_state(&agent, reporting("claude", Some(vec![working_record()])));
+    let pane = pane_named(&rig.world);
+    rig.service.refresh_background();
+    until("the server's list is read", || {
+        rig.service
+            .known(ACCOUNT)
+            .iter()
+            .any(|known| known.terminal == agent)
+    });
+    let _taker = Holder::start(
+        &rig.socket(),
+        "agent-1",
+        Target::Resume {
+            account: ACCOUNT.into(),
+            offset: Some(0),
+        },
+    );
+    until("the pane is told what the relay kept", || {
+        !rig.world.kept().is_empty()
+    });
+    assert_eq!(rig.world.kept(), [(pane.clone(), vec![working_record()])]);
+
+    // A later word is the stream's to say: the cache has it, and the pane is not told again.
+    let mut done = kablo_proto::v1::StatusRecord::new("", "done");
+    done.app = Some("claude-code".to_owned());
+    rig.world
+        .bridge()
+        .set_state(&agent, reporting("claude", Some(vec![done.clone()])));
+    until("the cache has the later word", || {
+        records_of(&rig, "agent-1") == Some(vec![done.clone()])
+    });
+    assert_eq!(rig.world.kept().len(), 1);
+}
+
+/// A terminal whose relay keeps no records, or has none now, gives the pane nothing to be told.
+#[test]
+fn a_pane_is_told_nothing_when_the_relay_has_no_record_to_keep() {
+    let rig = Rig::new("seed-none");
+    let pane = pane_named(&rig.world);
+    let _first = Holder::new(&rig.socket(), "b-1");
+    let terminal = rig.terminals(1).remove(0);
+    rig.world
+        .bridge()
+        .set_state(&terminal, reporting("zsh", Some(Vec::new())));
+    until("the pane found", || rig.service.shown(&pane).is_some());
+    until("the word is said", || {
+        rig.service
+            .shown(&pane)
+            .is_some_and(|shown| shown.program_fresh && shown.program.as_deref() == Some("zsh"))
+    });
+    assert!(rig.world.kept().is_empty());
 }

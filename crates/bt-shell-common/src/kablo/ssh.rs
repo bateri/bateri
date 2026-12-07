@@ -68,6 +68,11 @@ pub type LinkNews = Box<dyn Fn(&PaneUuid, PaneLink) + Send + Sync>;
 /// server keeps from now on, or no longer ([`Backend::terminal_changed`]).
 pub type ChangeNews = Box<dyn Fn(&PaneUuid) + Send + Sync>;
 
+/// What the application does with the status records a terminal's relay kept when a pane began to
+/// show it ([`Backend::records_kept`]): the records, and the time in seconds since the Unix epoch
+/// their times are measured against.
+pub type KeptNews = Box<dyn Fn(&PaneUuid, &[kablo_proto::v1::StatusRecord], u64) + Send + Sync>;
+
 /// Told the account whose terminals in the background are not what they were.
 pub type BackgroundNews = Box<dyn Fn(&str) + Send + Sync>;
 
@@ -121,6 +126,9 @@ pub struct SshBackend {
     /// The program in front of a pane's terminal is another one as far as the
     /// pane's icon tells ([`Backend::program_changed`]).
     pub program: ChangeNews,
+    /// The program in a pane's terminal has status records the terminal's relay kept
+    /// ([`Backend::records_kept`]).
+    pub kept: KeptNews,
     /// The terminals an account keeps in the background are not what they were
     /// ([`Backend::background_changed`]).
     pub listed: BackgroundNews,
@@ -879,6 +887,10 @@ impl Backend for SshBackend {
 
     fn program_changed(&self, pane: &PaneUuid) {
         (self.program)(pane);
+    }
+
+    fn records_kept(&self, pane: &PaneUuid, records: &[kablo_proto::v1::StatusRecord], now: u64) {
+        (self.kept)(pane, records, now);
     }
 
     fn link_changed(&self, pane: &PaneUuid, link: PaneLink) {

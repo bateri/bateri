@@ -10226,8 +10226,8 @@ impl Session {
         let log = lock(&self.shell);
         Activity {
             running: log.running_for(),
-            finished: log.ends.ok.wrapping_add(log.program.done),
-            failed: log.ends.failed.wrapping_add(log.program.failed),
+            finished: log.ends.ok.wrapping_add(log.program.done()),
+            failed: log.ends.failed.wrapping_add(log.program.failed()),
             program: log.program.activity(Instant::now()),
         }
     }
@@ -10248,6 +10248,26 @@ impl Session {
     /// frame path.
     pub fn set_program_reply(&self, text: &str) -> bool {
         lock(&self.shell).program.set_reply(text)
+    }
+
+    /// What the terminal's relay kept of the program's records ([`kablo_proto::v1::StatusRecord`]),
+    /// put here when this session has read no report of its own: the application was started
+    /// again and shows a terminal whose program reported before it did, so its ring and its line
+    /// in the side column are not blank until the program's next word. `now_epoch` is the time, in
+    /// seconds since the Unix epoch, the records' times are measured against. A session that has
+    /// read a report, a `clear` or a progress bar keeps what it read (the relay's records are
+    /// older than the bytes this session has had), and what the rules of the protocol refuse is
+    /// left out. `true` if anything was put, which the caller then announces
+    /// (`Pane::program_status_changed`). One leaf-lock round, on a connection's first word,
+    /// never on the frame path.
+    pub fn seed_program_status(
+        &self,
+        kept: &[kablo_proto::v1::StatusRecord],
+        now_epoch: u64,
+    ) -> bool {
+        lock(&self.shell)
+            .program
+            .seed(kept, now_epoch, Instant::now())
     }
 
     /// The newest block's [`BlockInfo`] — the tab bar's summary card, which
@@ -27529,6 +27549,63 @@ e\\314\\201.'; sleep 5";
         session.write(b"\n");
         assert_eq!(statuses(3), 3, "the prompt ends what it reported");
         assert_eq!(session.activity().program, None);
+        session.shutdown();
+    }
+
+    #[test]
+    fn what_the_relay_kept_of_a_program_owns_the_ring_until_the_program_says_otherwise() {
+        // The application was started again: the program reported to the terminal's relay, not to
+        // this session, and the ring turns for as long as the relay says the work has lasted.
+        let wake = Arc::new(TestWake::default());
+        let session = spawn_session(
+            "stty -echo; read _; printf '\\033]7501;state=idle\\033\\\\'; sleep 5",
+            Arc::clone(&wake),
+        );
+        let mut kept = kablo_proto::v1::StatusRecord::new("", "working");
+        kept.since = Some(90);
+        assert!(session.seed_program_status(std::slice::from_ref(&kept), 100));
+        let seeded = session.activity().program.expect("the relay's record");
+        assert!(
+            seeded
+                .working
+                .is_some_and(|held| held >= Duration::from_secs(10))
+        );
+        assert!(!seeded.blocked);
+        assert_eq!(session.activity().finished, 0, "a seed is no end");
+        assert!(
+            session
+                .program_report()
+                .is_some_and(|report| report.state == crate::program_status::State::Working),
+            "the side column reads it as well"
+        );
+        assert!(
+            !session.seed_program_status(std::slice::from_ref(&kept), 100),
+            "what was put is not put twice"
+        );
+
+        // The program's own word is the stream's and replaces it.
+        session.write(b"\n");
+        wait_until("the report did not arrive", Duration::from_secs(5), || {
+            wake.state.lock().unwrap().statuses >= 1
+        });
+        let idle = session.activity().program.expect("still reporting");
+        assert!(idle.working.is_none() && !idle.blocked);
+        session.shutdown();
+    }
+
+    #[test]
+    fn a_session_that_has_read_a_report_is_not_seeded() {
+        let wake = Arc::new(TestWake::default());
+        let session = spawn_session(
+            "printf '\\033]7501;state=blocked\\033\\\\'; sleep 5",
+            Arc::clone(&wake),
+        );
+        wait_until("the report did not arrive", Duration::from_secs(5), || {
+            wake.state.lock().unwrap().statuses >= 1
+        });
+        let kept = kablo_proto::v1::StatusRecord::new("", "working");
+        assert!(!session.seed_program_status(&[kept], 100));
+        assert!(session.activity().program.expect("its own").blocked);
         session.shutdown();
     }
 

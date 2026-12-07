@@ -35,7 +35,7 @@ dependencies = [
 [[package]]
 name = "alacritty_terminal"
 version = "0.26.0"
-source = "git+https://github.com/bateri/kablo?rev=866ac384d06a4aa85be359c1cc7d631cf7c24834#866ac384d06a4aa85be359c1cc7d631cf7c24834"
+source = "git+https://github.com/bateri/kablo?rev=8f937d00b3b2d3a16fc14a8c098c070a97cf7dbf#8f937d00b3b2d3a16fc14a8c098c070a97cf7dbf"
 dependencies = [
  "base64",
  "bitflags",
@@ -255,6 +255,7 @@ version = "0.35.0"
 dependencies = [
  "alacritty_terminal",
  "cursor-icon",
+ "kablo-proto",
  "libc",
  "miniz_oxide 0.8.9",
  "pencere",
@@ -1244,7 +1245,7 @@ dependencies = [
 [[package]]
 name = "kablo-bateri"
 version = "0.12.1"
-source = "git+https://github.com/bateri/kablo?rev=866ac384d06a4aa85be359c1cc7d631cf7c24834#866ac384d06a4aa85be359c1cc7d631cf7c24834"
+source = "git+https://github.com/bateri/kablo?rev=8f937d00b3b2d3a16fc14a8c098c070a97cf7dbf#8f937d00b3b2d3a16fc14a8c098c070a97cf7dbf"
 dependencies = [
  "kablo-proto",
 ]
@@ -1252,7 +1253,7 @@ dependencies = [
 [[package]]
 name = "kablo-proto"
 version = "0.12.1"
-source = "git+https://github.com/bateri/kablo?rev=866ac384d06a4aa85be359c1cc7d631cf7c24834#866ac384d06a4aa85be359c1cc7d631cf7c24834"
+source = "git+https://github.com/bateri/kablo?rev=8f937d00b3b2d3a16fc14a8c098c070a97cf7dbf#8f937d00b3b2d3a16fc14a8c098c070a97cf7dbf"
 
 [[package]]
 name = "kurbo"
@@ -2706,7 +2707,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vte"
 version = "0.15.0"
-source = "git+https://github.com/bateri/kablo?rev=866ac384d06a4aa85be359c1cc7d631cf7c24834#866ac384d06a4aa85be359c1cc7d631cf7c24834"
+source = "git+https://github.com/bateri/kablo?rev=8f937d00b3b2d3a16fc14a8c098c070a97cf7dbf#8f937d00b3b2d3a16fc14a8c098c070a97cf7dbf"
 dependencies = [
  "arrayvec",
  "bitflags",

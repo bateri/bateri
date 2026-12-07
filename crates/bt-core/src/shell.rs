@@ -12048,7 +12048,7 @@ mod tests {
         assert_eq!(
             seen,
             [
-                "Set { id: \"build\", state: Working, app: None, title: None, msg: None }",
+                "Set(Set { id: \"build\", state: Working, kind: None, progress: None, app: None, title: None, msg: None })",
                 "query",
                 "PromptEnd"
             ]

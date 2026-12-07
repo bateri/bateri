@@ -4,7 +4,8 @@
 //! one is made or ends unless this client is attached to it. So what is known here is **a cache**
 //! of what the last answers said, brought up to date by the events that do come
 //! ([`Roster::apply`]: `Listed` replaces it, `Status` and `Created` set one terminal, `State`
-//! renews the program in front, `Ended` takes one away) and by asking again when something that
+//! renews what the terminal says of itself, `Stopped` says its program is over, `Ended` takes one
+//! away) and by asking again when something that
 //! could change it happened (a connection came up, a pane let go of its terminal, the palette or the
 //! card opened — [`super::service::Service::refresh_background`]). Nothing asks on a clock: the list
 //! is read where it is wanted, without waiting for an answer, and may be a moment old.
@@ -20,6 +21,14 @@
 //! [`Roster::split`] gives the two halves of the one list, so no reader can take both for one; a server too old to name its clients cannot tell, and its
 //! terminals stay in the background.
 //!
+//! **What a terminal says of itself** is the relay's word: the program in front, its directory, the
+//! size, the label, and what the stream says of the program (its status records, the title, the
+//! bells, the notifications, the commands that ended: [`Said`]). A server that says none of it
+//! is an old one and what it would say is **not known**, which is not "there is none": the records
+//! of a terminal are `None` until a relay that keeps them says them, `Some` of nothing when it
+//! says there are none. A terminal nobody shows is told to this cache by asking to be watched
+//! ([`super::service`]'s watch of the background); a pane's terminal is told by the attach.
+//!
 //! Everything a person is shown is cleaned of control characters here, once, the way
 //! [`super::service::Shown`] is. The times are the server's: seconds of **its** clock
 //! ([`Background::activity`] takes the moment to measure them against from the caller, and a
@@ -28,7 +37,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use kablo_proto::v1::{State, Status};
+use kablo_proto::v1::{Activity as Said, Exit, Size, State, Status, StatusRecord, TerminalState};
 
 use super::{ErrorCode, Event, SessionId};
 
@@ -136,10 +145,57 @@ pub fn activity_at(
     }
 }
 
+/// What the cache knows of one terminal, whether a pane of this Mac shows it or not: what a
+/// reader that lists terminals (`ls`) or follows them (`events`) takes of the server's word.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Known {
+    /// The terminal's name on the server.
+    pub terminal: SessionId,
+    /// Its program runs; `false` for one that ended and waits for someone to hear of it.
+    pub running: bool,
+    /// How the program ended, when the server said.
+    pub exit: Option<Exit>,
+    /// The program in front, as the server last said.
+    pub program: Option<String>,
+    /// The directory of that program on the server.
+    pub cwd: Option<String>,
+    /// The name a person or a program gave the terminal.
+    pub label: Option<String>,
+    /// The size of the terminal, when the server said.
+    pub size: Option<Size>,
+    /// The terminal does not show what is typed (a password is asked for).
+    pub secret: bool,
+    /// When the terminal's own program started (seconds of the server's clock).
+    pub started: Option<u64>,
+    /// When the program in front started.
+    pub front_started: Option<u64>,
+    /// The program in front is the terminal's own: a shell waiting for a command.
+    pub front_is_own: Option<bool>,
+    /// When the server last read output from the terminal; only a list says it, a state does not
+    /// (it would change at every byte).
+    pub output_at: Option<u64>,
+    /// What the stream says of the program ([`Said`]), cleaned of control characters.
+    /// `None`: the server does not say (an old one, or a terminal whose program ended); its
+    /// `records` are `None` when the relay does not know them.
+    pub activity: Option<Said>,
+}
+
+impl Known {
+    /// The status records of the terminal: `None` when they are not known, `Some` of nothing when
+    /// the server says there are none.
+    pub fn records(&self) -> Option<&[StatusRecord]> {
+        self.activity.as_ref()?.records.as_deref()
+    }
+}
+
 /// What the cache holds of one terminal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
     running: bool,
+    exit: Option<Exit>,
+    size: Option<Size>,
+    secret: bool,
+    activity: Option<Said>,
     program: Option<String>,
     cwd: Option<String>,
     label: Option<String>,
@@ -163,6 +219,11 @@ fn tidy(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// [`tidy`] of a text.
+fn plain(text: &str) -> String {
+    tidy(text.as_bytes())
+}
+
 fn tidy_some(bytes: &Option<Vec<u8>>) -> Option<String> {
     bytes
         .as_deref()
@@ -170,10 +231,72 @@ fn tidy_some(bytes: &Option<Vec<u8>>) -> Option<String> {
         .filter(|text| !text.trim().is_empty())
 }
 
+/// What the stream says, as far as a person may be shown it: the words of the program and of the
+/// notifications are text from the server, with no control character left in them.
+fn tidy_activity(activity: &Said) -> Said {
+    let mut activity = activity.clone();
+    activity.title = activity.title.as_deref().map(plain);
+    if let Some(records) = activity.records.as_mut() {
+        for record in records {
+            for text in [&mut record.state, &mut record.id] {
+                *text = plain(text);
+            }
+            for text in [
+                &mut record.kind,
+                &mut record.app,
+                &mut record.effective_app,
+                &mut record.title,
+                &mut record.msg,
+            ] {
+                *text = text.as_deref().map(plain);
+            }
+            record.owner = record
+                .owner
+                .as_deref()
+                .map(|owner| tidy(owner).into_bytes());
+        }
+    }
+    if let Some(notice) = activity.notice.as_mut() {
+        notice.title = notice.title.as_deref().map(plain);
+        notice.body = plain(&notice.body);
+    }
+    activity
+}
+
 impl Entry {
+    /// What a terminal says of itself, taken in. A relay that keeps what the stream says says it
+    /// whole in [`TerminalState::activity`]; one that does not (an old one, or the last word of a
+    /// program that ended) says the program and the directory and nothing of the rest, which is
+    /// then left as it was: what is not said is not made to be nothing.
+    fn told(&mut self, state: &TerminalState) {
+        self.program = tidy_some(&state.program);
+        self.cwd = tidy_some(&state.cwd);
+        let Some(activity) = &state.activity else {
+            // The times described the program that was in front before.
+            self.front_started = None;
+            self.front_is_own = None;
+            return;
+        };
+        self.activity = Some(tidy_activity(activity));
+        self.size = state.size.or(self.size);
+        self.secret = state.secret;
+        self.label = state
+            .label
+            .as_deref()
+            .map(plain)
+            .filter(|label| !label.trim().is_empty());
+        self.started = state.started.or(self.started);
+        self.front_started = state.front_started;
+        self.front_is_own = state.front_is_own;
+    }
+
     fn of(status: &Status) -> Entry {
         Entry {
             running: status.state == State::RUNNING,
+            exit: status.exit,
+            size: Some(status.size),
+            secret: status.secret,
+            activity: status.activity.as_ref().map(tidy_activity),
             program: tidy_some(&status.program),
             cwd: tidy_some(&status.cwd),
             label: status
@@ -220,11 +343,15 @@ impl Roster {
             Event::Taken { terminal, .. } => self.attached(terminal),
             Event::State { terminal, state } => {
                 if let Some(entry) = self.terminals.get_mut(terminal) {
-                    entry.program = tidy_some(&state.program);
-                    entry.cwd = tidy_some(&state.cwd);
-                    // The times described the program that was in front before.
-                    entry.front_started = None;
-                    entry.front_is_own = None;
+                    entry.told(state);
+                }
+            }
+            // The program of a terminal nobody attached ended: the server keeps the terminal and
+            // lists it as not running, which is what a pane would show of it.
+            Event::Stopped { terminal, exit } => {
+                if let Some(entry) = self.terminals.get_mut(terminal) {
+                    entry.running = false;
+                    entry.exit = Some(*exit);
                 }
             }
             Event::Ended { terminal, .. }
@@ -246,6 +373,39 @@ impl Roster {
         if let Some(entry) = self.terminals.get_mut(terminal) {
             entry.counted_since = false;
         }
+    }
+
+    /// Everything the cache knows of every terminal, running or not, in the order of their names.
+    pub(super) fn known(&self) -> Vec<Known> {
+        self.terminals
+            .iter()
+            .map(|(id, entry)| Known {
+                terminal: id.clone(),
+                running: entry.running,
+                exit: entry.exit,
+                program: entry.program.clone(),
+                cwd: entry.cwd.clone(),
+                label: entry.label.clone(),
+                size: entry.size,
+                secret: entry.secret,
+                started: entry.started,
+                front_started: entry.front_started,
+                front_is_own: entry.front_is_own,
+                output_at: entry.output_at,
+                activity: entry.activity.clone(),
+            })
+            .collect()
+    }
+
+    /// The running terminals the cache knows that nothing watches or attaches: the ones `watched`
+    /// does not say, in the order of their names. What a terminal says of itself reaches the cache
+    /// through its attach or its watch, and a terminal nobody shows has only the second.
+    pub(super) fn unwatched(&self, watched: impl Fn(&SessionId) -> bool) -> Vec<SessionId> {
+        self.terminals
+            .iter()
+            .filter(|(id, entry)| entry.running && !watched(id))
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// The terminals of `account` (the server `host`) that run and are not `hidden` — a pane of

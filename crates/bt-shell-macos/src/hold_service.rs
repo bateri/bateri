@@ -22,7 +22,6 @@ use crate::app::delegate;
 use crate::pane::{KeptLogin, Login, Removals};
 use crate::{child, settings, ssh_route};
 use bt_core::PaneUuid;
-use bt_shell_common::kablo::SessionId;
 use bt_shell_common::kablo::install::Bundle;
 use bt_shell_common::kablo::ledger::{Ledger, ViewMark, WaitCause};
 use bt_shell_common::kablo::local;
@@ -32,6 +31,7 @@ use bt_shell_common::kablo::service::{
     Shown, Survey,
 };
 use bt_shell_common::kablo::ssh::SshBackend;
+use bt_shell_common::kablo::{SessionId, StatusRecord};
 
 /// The running service: for as long as the process lives.
 static SERVICE: OnceLock<Service> = OnceLock::new();
@@ -668,6 +668,22 @@ fn program_changed(pane: &PaneUuid) {
     });
 }
 
+/// The relay of the terminal a pane shows kept records of the program's status when the pane began
+/// to show it: the pane's session takes them if it has read no report of its own, and the tab and
+/// the side column read the ring and the line the program's last word made. Nothing is asked of
+/// the server.
+fn records_kept(pane: &PaneUuid, records: &[StatusRecord], now: u64) {
+    let pane = pane.clone();
+    let records = records.to_vec();
+    DispatchQueue::main().exec_async(move || {
+        // audit: a block running on the main queue is on the main thread by definition.
+        let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
+        if let Some(pane) = delegate(mtm).and_then(|delegate| delegate.pane_with_uuid(&pane)) {
+            pane.seed_program_status(&records, now);
+        }
+    });
+}
+
 /// How long a folder waits for the `ssh` it is for.
 const START_WAIT: Duration = Duration::from_secs(30);
 
@@ -886,6 +902,7 @@ pub(crate) fn serve(
         linked: Box::new(link_changed),
         changed: Box::new(terminal_changed),
         program: Box::new(program_changed),
+        kept: Box::new(records_kept),
         listed: Box::new(background_changed),
         staged: Box::new(stage_ready),
         mail: Some(Box::new(crate::agent::letter)),

@@ -4,7 +4,9 @@
 use std::time::{Duration, Instant};
 
 use kablo_proto::v1::stream;
-use kablo_proto::v1::{MAX_HISTORY, Message, Offers, Packet, PacketDecoder, View};
+use kablo_proto::v1::{
+    Activity, MAX_HISTORY, Message, Offers, Packet, PacketDecoder, StatusRecord, View,
+};
 
 use super::fake::{Age, Bridge};
 use super::*;
@@ -486,6 +488,142 @@ fn the_terminals_state_is_told_and_kept() {
         state: state.clone(),
     }));
     assert_eq!(rig.client.state_of(&terminal), Some(&state));
+}
+
+/// A state that says what the stream says of the program: one record, and nothing else.
+fn saying(program: &str, records: Vec<StatusRecord>) -> TerminalState {
+    let mut state = TerminalState::default();
+    state.program = Some(program.as_bytes().to_vec());
+    let mut activity = Activity::default();
+    activity.records = Some(records);
+    state.activity = Some(activity);
+    state
+}
+
+fn states(events: &[Event], terminal: &SessionId) -> Vec<TerminalState> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::State { terminal: t, state } if t == terminal => Some(state.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_terminal_nobody_attaches_is_told_when_it_is_watched_and_at_each_change() {
+    let mut rig = Rig::new(Age::Current);
+    let terminal = rig.bridge.add("w1", SIZE);
+    rig.connect();
+    assert!(rig.client.watch(&terminal));
+    rig.pump();
+    // Told at once, so that what the later ones change is known.
+    assert_eq!(
+        states(&rig.take(), &terminal),
+        [TerminalState::default()],
+        "the state as it is"
+    );
+    assert!(rig.client.is_watching(&terminal));
+    assert!(!rig.client.is_attached(&terminal), "nothing was attached");
+
+    let working = saying("claude", vec![StatusRecord::new("", "working")]);
+    rig.bridge.set_state(&terminal, working.clone());
+    rig.pump();
+    assert_eq!(states(&rig.take(), &terminal), [working]);
+
+    // What the terminal's output alone does is not news, and a terminal nobody attached is given
+    // no output.
+    rig.bridge.write(&terminal, b"text");
+    rig.pump();
+    assert!(rig.take().is_empty());
+}
+
+#[test]
+fn the_end_of_a_watched_terminal_is_told_once_and_the_terminal_stays() {
+    let mut rig = Rig::new(Age::Current);
+    let terminal = rig.bridge.add("w1", SIZE);
+    rig.connect();
+    rig.client.watch(&terminal);
+    rig.pump();
+    rig.take();
+    rig.bridge.exit(&terminal, Exit::Code(3));
+    rig.pump();
+    let events = rig.take();
+    assert_eq!(
+        events,
+        [Event::Stopped {
+            terminal: terminal.clone(),
+            exit: Exit::Code(3)
+        }]
+    );
+    assert!(
+        !rig.client.is_watching(&terminal),
+        "there is nothing left to watch"
+    );
+    assert!(
+        rig.bridge.has(&terminal),
+        "the server keeps it for whoever attaches next"
+    );
+}
+
+#[test]
+fn a_watch_asked_before_the_connection_is_made_when_it_is_and_again_on_every_connection() {
+    let mut rig = Rig::new(Age::Current);
+    let terminal = rig.bridge.add("w1", SIZE);
+    assert!(
+        !rig.client.watch(&terminal),
+        "nothing is sent on no connection"
+    );
+    rig.connect();
+    assert_eq!(states(&rig.take(), &terminal).len(), 1);
+
+    rig.drop_connection();
+    let working = saying("claude", vec![StatusRecord::new("", "working")]);
+    rig.bridge.set_state(&terminal, working.clone());
+    rig.take();
+    rig.redial();
+    assert_eq!(
+        states(&rig.take(), &terminal),
+        [working],
+        "the connection that is new says what the terminal is, though it changed while it was gone"
+    );
+}
+
+#[test]
+fn attaching_a_watched_terminal_ends_the_watch_and_it_is_not_watched_while_attached() {
+    let mut rig = Rig::new(Age::Current);
+    let terminal = rig.bridge.add("w1", SIZE);
+    rig.connect();
+    rig.client.watch(&terminal);
+    rig.pump();
+    rig.take();
+    rig.client.attach(terminal.clone(), Attach::new(SIZE));
+    rig.pump();
+    assert!(!rig.client.is_watching(&terminal));
+    assert!(
+        !rig.client.watch(&terminal),
+        "an attached terminal is told by its attach"
+    );
+    assert!(!rig.client.is_watching(&terminal));
+    // Let go of, it can be watched again.
+    rig.client.detach(&terminal);
+    rig.pump();
+    assert!(rig.client.watch(&terminal));
+}
+
+#[test]
+fn a_relay_from_before_the_watch_says_nothing_and_a_forgotten_terminal_is_not_asked_again() {
+    let mut rig = Rig::new(Age::Old);
+    let terminal = rig.bridge.add("w1", SIZE);
+    rig.connect();
+    assert!(
+        rig.client.watch(&terminal),
+        "it is asked; the relay skips it"
+    );
+    rig.pump();
+    assert!(states(&rig.take(), &terminal).is_empty());
+    rig.client.forget(&terminal);
+    assert!(!rig.client.is_watching(&terminal));
 }
 
 // A relay from before views
