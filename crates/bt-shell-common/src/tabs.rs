@@ -2645,8 +2645,9 @@ impl Ending {
 /// How long a pane has worked **as the tab's ring counts it**. A program that reports its status
 /// (`program`, `bt_core::Activity::program`) **owns** the ring: it turns while the program says it
 /// works and stands still while it waits for its user — the shell's command stays open for as long
-/// as the program does, and a ring turning beside an agent that has asked a question reads as a tab
-/// that is still working. Without a report it is the command: `running` (the pane's
+/// as the program does, and a ring turning beside an agent that has asked a question, or that has
+/// said `done` at the end of its turn, reads as a tab that is still working. Without a report in
+/// the command still open it is the command: `running` (the pane's
 /// `bt_core::Activity::running`), `None` while the pane is on the alternate screen. A full-screen
 /// program — an editor, a pager, `htop`, an agent's full-screen interface — runs for as long as it
 /// is open, and a ring turning beside it for hours reads as a tab that is still loading. Only the

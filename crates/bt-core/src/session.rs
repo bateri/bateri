@@ -888,11 +888,12 @@ pub struct Activity {
     /// counts in neither — unknown is not drawn.
     pub failed: u64,
     /// What a program that reports its status (`OSC 7501`) says it is doing;
-    /// `None` while none does. A reporting program **owns** the tab's ring —
-    /// the shell's `running` only says the command is still open, which a
-    /// program waiting for its user is too — and a record entering `done` or
-    /// `error` is counted in [`Self::finished`] / [`Self::failed`] like a
-    /// command's end.
+    /// `None` while none has reported in the command still open. A reporting
+    /// program **owns** the tab's ring — the shell's `running` only says the
+    /// command is still open, which a program waiting for its user is too, and
+    /// one that said `done` at the end of its turn as well — and a record
+    /// entering `done` or `error` is counted in [`Self::finished`] /
+    /// [`Self::failed`] like a command's end.
     pub program: Option<ProgramActivity>,
 }
 
@@ -27703,10 +27704,65 @@ e\\314\\201.'; sleep 5";
         let activity = session.activity();
         assert_eq!(activity.finished, 1, "a `done` ends like a command");
         assert_eq!(
-            activity.program, None,
-            "a result is not a program that is there"
+            activity.program,
+            Some(ProgramActivity {
+                working: None,
+                blocked: false
+            }),
+            "a program that said `done` and runs on is there, not working"
         );
         session.shutdown();
+    }
+
+    /// An agent says `done` at the end of its turn and runs on, waiting for its user, in a
+    /// command the shell keeps open: the tab's ring reads the program, which is not working,
+    /// and not the open command. The shell's next prompt ends that: the next command, which
+    /// reports nothing, is the shell's to tell again — and it runs.
+    #[test]
+    fn a_program_that_said_done_owns_the_ring_until_the_prompt_and_the_next_command_is_the_shells()
+    {
+        use std::io::Write as _;
+        let mut terminal = streamed();
+        let block = |n: u32| {
+            format!(
+                "\x1b]133;A;bt_block={n}\x07\x1b]8;;bateri://block/{n}\x07$ step{n}\
+                 \x1b]8;;\x07\x1b]133;C\x07\r\n"
+            )
+        };
+        let turn = format!(
+            "{}\x1b]7501;state=working\x1b\\\x1b]7501;state=done\x1b\\turn_over",
+            block(1)
+        );
+        terminal
+            .terminal
+            .write_all(turn.as_bytes())
+            .expect("written");
+        wait_text(&terminal.session, "turn_over");
+        let activity = terminal.session.activity();
+        assert!(activity.running.is_some(), "the shell's command is open");
+        assert_eq!(
+            activity.program,
+            Some(ProgramActivity {
+                working: None,
+                blocked: false
+            }),
+            "the program that said done is there and not working"
+        );
+        let next = format!("\x1b]133;D;0;bt_block=1\x07{}next_runs", block(2));
+        terminal
+            .terminal
+            .write_all(next.as_bytes())
+            .expect("written");
+        wait_text(&terminal.session, "next_runs");
+        let activity = terminal.session.activity();
+        assert_eq!(
+            activity.program, None,
+            "the result is a command's before the prompt"
+        );
+        assert!(
+            activity.running.is_some(),
+            "the next command runs, by the shell's own marks"
+        );
     }
 
     #[test]

@@ -41,7 +41,8 @@
 //!
 //! **What reads them.** [`ProgramStatus::activity`] — the tab's indicator: a program that reports
 //! owns the "running" ring (it spins while the program works and stands still while it waits for
-//! the user), a blocked program is a question the user cannot see, and a record entering `done`
+//! the user — after a `done` of the command still open too, which an agent says at the end of
+//! every turn), a blocked program is a question the user cannot see, and a record entering `done`
 //! or `error` counts as an end the way a command's `D` does.
 
 use std::collections::BTreeMap;
@@ -120,6 +121,11 @@ pub(crate) struct ProgramStatus {
     rows: BTreeMap<String, Row>,
     /// What the agent last said, cleaned; held while a record is.
     reply: Option<String>,
+    /// The records' clock ([`Records::clock`]) at the shell's last prompt, or at a seed: a record
+    /// updated after it was reported in the command still open, so its program is still there
+    /// ([`Self::activity`]) — a `done` included, which an agent says at the end of every turn
+    /// and then waits for its user.
+    prompted_at: u64,
 }
 
 impl ProgramStatus {
@@ -182,9 +188,11 @@ impl ProgramStatus {
 
     /// A new shell prompt began: what was running there has ended. Working,
     /// blocked and idle records go; `done` and `error` stay — they are results
-    /// the user has not seen. `true` if anything went.
+    /// the user has not seen — and from here on they are a command's before
+    /// ([`Self::activity`]). `true` if anything went.
     pub(crate) fn prompt(&mut self) -> bool {
         let went = self.records.prompt();
+        self.prompted_at = self.records.clock();
         self.settle(Instant::now());
         went
     }
@@ -249,6 +257,11 @@ impl ProgramStatus {
             return false;
         }
         self.records.restore(number, true, 0, 0);
+        // The relay does not say which command a result is of: a `done` it kept may be a
+        // program's that ended long ago, under a command that runs now and reports nothing. A
+        // seeded result is taken as one before the last prompt; a live record still owns the
+        // ring, and the program's next report says the rest.
+        self.prompted_at = self.records.clock();
         self.settle(now);
         for (id, since) in held {
             let Some(row) = self.rows.get_mut(&id) else {
@@ -322,15 +335,19 @@ impl ProgramStatus {
         })
     }
 
-    /// What the tab reads; `None` while no program reports being there (no record,
-    /// or only results waiting to be seen) — the shell's own marks are then the
-    /// whole story.
+    /// What the tab reads; `None` while no program has reported in the command still open — no
+    /// record, or only results of a command before the shell's last prompt — and the shell's own
+    /// marks are then the whole story. A program that has reported in it is there, whatever it
+    /// said: working, waiting, blocked, or done or failed with its turn and waiting for its user
+    /// (an agent says `done` at the end of every turn and goes on running). Its ring turns only
+    /// while it says it works.
     pub(crate) fn activity(&self, now: Instant) -> Option<ProgramActivity> {
-        let mut live = false;
+        // A live record, or a result reported in the command still open.
+        let mut there = false;
         let mut working: Option<Duration> = None;
         let mut blocked = false;
         for record in self.records.iter() {
-            live |= record.state.live();
+            there |= record.state.live() || record.updated > self.prompted_at;
             match record.state {
                 State::Working => {
                     let since = self.rows.get(&record.id).map_or(now, |row| row.since);
@@ -341,7 +358,7 @@ impl ProgramStatus {
                 State::Idle | State::Done | State::Error => {}
             }
         }
-        live.then_some(ProgramActivity { working, blocked })
+        there.then_some(ProgramActivity { working, blocked })
     }
 }
 
@@ -832,11 +849,50 @@ mod tests {
         status.apply(set("", State::Error), now);
         status.apply(set("", State::Done), now);
         assert_eq!((status.done(), status.failed()), (2, 1));
+    }
+
+    /// A program that said `done` or `error` in the command still open is still there: an
+    /// agent says `done` at the end of every turn and waits for its user, and the shell's
+    /// command, open all along, would turn the ring beside it. It owns the ring, which stands
+    /// still — unless a record of it works. From the shell's next prompt on its results are a
+    /// command's before, and the shell's marks are the story again.
+    #[test]
+    fn a_result_of_the_command_still_open_keeps_its_program_there_until_the_prompt() {
+        let now = Instant::now();
+        let idle = Some(ProgramActivity {
+            working: None,
+            blocked: false,
+        });
+        let mut status = ProgramStatus::default();
+        status.apply(set("", State::Working), now);
+        status.apply(set("", State::Done), now);
+        assert_eq!(status.activity(now), idle, "done: there, and not working");
+        status.apply(set("", State::Error), now);
+        assert_eq!(status.activity(now), idle, "error: the same");
+        status.apply(set("child", State::Working), now);
+        assert!(
+            status.activity(now).is_some_and(|it| it.working.is_some()),
+            "a record that works turns the ring beside the result"
+        );
+        status.apply(Report::Clear { id: "child".into() }, now);
+        assert_eq!(status.activity(now), idle);
+        // The shell's prompt: the command ended, and its program with it.
+        status.prompt();
         assert_eq!(
             status.activity(now),
             None,
-            "a result waiting to be seen is not a program that is there"
+            "a result of a command before the prompt is no program that is there"
         );
+        assert_eq!(
+            status.records.len(),
+            1,
+            "the result is still there to be seen"
+        );
+        // A prompt with nothing to end moves the line all the same.
+        status.apply(set("", State::Done), now);
+        assert_eq!(status.activity(now), idle);
+        assert!(!status.prompt(), "nothing live went");
+        assert_eq!(status.activity(now), None);
     }
 
     #[test]
@@ -911,7 +967,11 @@ mod tests {
         let mut status = ProgramStatus::default();
         assert!(status.seed(&[kept("", "done"), kept("b", "error")], 10, now));
         assert_eq!((status.done(), status.failed()), (0, 0));
-        assert_eq!(status.activity(now), None, "results waiting, nothing there");
+        assert_eq!(
+            status.activity(now),
+            None,
+            "the relay does not say which command its results are of: taken as before the prompt"
+        );
         // The next time the program says done, it is an end: the seed only put the record back.
         status.apply(set("", State::Working), now);
         status.apply(set("", State::Done), now);
