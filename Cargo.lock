@@ -763,7 +763,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1695,8 +1695,8 @@ dependencies = [
 
 [[package]]
 name = "pencere"
-version = "0.4.1"
-source = "git+https://github.com/bateri/pencere?rev=0176306ac9b864ab1f2207ef3c4e567ea1c23517#0176306ac9b864ab1f2207ef3c4e567ea1c23517"
+version = "0.5.0"
+source = "git+https://github.com/bateri/pencere?rev=c31b62a01a9cf47622b3228ea947d95900099b38#c31b62a01a9cf47622b3228ea947d95900099b38"
 dependencies = [
  "libc",
  "pencere-wire",
@@ -1706,8 +1706,8 @@ dependencies = [
 
 [[package]]
 name = "pencere-drive"
-version = "0.4.1"
-source = "git+https://github.com/bateri/pencere?rev=0176306ac9b864ab1f2207ef3c4e567ea1c23517#0176306ac9b864ab1f2207ef3c4e567ea1c23517"
+version = "0.5.0"
+source = "git+https://github.com/bateri/pencere?rev=c31b62a01a9cf47622b3228ea947d95900099b38#c31b62a01a9cf47622b3228ea947d95900099b38"
 dependencies = [
  "miniz_oxide 0.8.9",
  "pencere-editor",
@@ -1719,8 +1719,8 @@ dependencies = [
 
 [[package]]
 name = "pencere-editor"
-version = "0.4.1"
-source = "git+https://github.com/bateri/pencere?rev=0176306ac9b864ab1f2207ef3c4e567ea1c23517#0176306ac9b864ab1f2207ef3c4e567ea1c23517"
+version = "0.5.0"
+source = "git+https://github.com/bateri/pencere?rev=c31b62a01a9cf47622b3228ea947d95900099b38#c31b62a01a9cf47622b3228ea947d95900099b38"
 dependencies = [
  "pencere-view",
  "regex",
@@ -1730,8 +1730,8 @@ dependencies = [
 
 [[package]]
 name = "pencere-host"
-version = "0.4.1"
-source = "git+https://github.com/bateri/pencere?rev=0176306ac9b864ab1f2207ef3c4e567ea1c23517#0176306ac9b864ab1f2207ef3c4e567ea1c23517"
+version = "0.5.0"
+source = "git+https://github.com/bateri/pencere?rev=c31b62a01a9cf47622b3228ea947d95900099b38#c31b62a01a9cf47622b3228ea947d95900099b38"
 dependencies = [
  "ed25519-dalek",
  "pencere-wire",
@@ -1740,35 +1740,44 @@ dependencies = [
 ]
 
 [[package]]
-name = "pencere-sandbox"
-version = "0.4.1"
-source = "git+https://github.com/bateri/pencere?rev=0176306ac9b864ab1f2207ef3c4e567ea1c23517#0176306ac9b864ab1f2207ef3c4e567ea1c23517"
+name = "pencere-images"
+version = "0.5.0"
+source = "git+https://github.com/bateri/pencere?rev=c31b62a01a9cf47622b3228ea947d95900099b38#c31b62a01a9cf47622b3228ea947d95900099b38"
 dependencies = [
  "hayro",
- "hound",
- "lewton",
- "pencere-view",
- "pencere-wire",
  "png",
- "regex",
  "resvg",
- "wasmtime",
  "zune-core",
  "zune-jpeg",
 ]
 
 [[package]]
+name = "pencere-sandbox"
+version = "0.5.0"
+source = "git+https://github.com/bateri/pencere?rev=c31b62a01a9cf47622b3228ea947d95900099b38#c31b62a01a9cf47622b3228ea947d95900099b38"
+dependencies = [
+ "hound",
+ "lewton",
+ "pencere-images",
+ "pencere-view",
+ "pencere-wire",
+ "regex",
+ "resvg",
+ "wasmtime",
+]
+
+[[package]]
 name = "pencere-view"
-version = "0.4.1"
-source = "git+https://github.com/bateri/pencere?rev=0176306ac9b864ab1f2207ef3c4e567ea1c23517#0176306ac9b864ab1f2207ef3c4e567ea1c23517"
+version = "0.5.0"
+source = "git+https://github.com/bateri/pencere?rev=c31b62a01a9cf47622b3228ea947d95900099b38#c31b62a01a9cf47622b3228ea947d95900099b38"
 dependencies = [
  "taffy",
 ]
 
 [[package]]
 name = "pencere-wire"
-version = "0.4.1"
-source = "git+https://github.com/bateri/pencere?rev=0176306ac9b864ab1f2207ef3c4e567ea1c23517#0176306ac9b864ab1f2207ef3c4e567ea1c23517"
+version = "0.5.0"
+source = "git+https://github.com/bateri/pencere?rev=c31b62a01a9cf47622b3228ea947d95900099b38#c31b62a01a9cf47622b3228ea947d95900099b38"
 dependencies = [
  "serde",
  "serde_json",
@@ -2196,7 +2205,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3203,7 +3212,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
