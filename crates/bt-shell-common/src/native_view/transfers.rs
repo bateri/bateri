@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use bt_core::pencere::{FetchError, FileError, StageError};
 
 use super::files::{GivenFile, Outcomes, Part, Quarantine, Row, lock, read_error, write_error};
+use super::places::{Ending, Naming, Place};
 use crate::stage::{self, Way};
 
 mod server;
@@ -81,6 +82,8 @@ pub(super) struct Ground {
 
 struct Running {
     cancel: Arc<AtomicBool>,
+    /// The save the transfer fetches for, where it is one.
+    handle: Option<String>,
     /// The pipe, when it is a file of this Mac's: the one of a server is taken with the script
     /// that made it.
     pipe: Option<PathBuf>,
@@ -107,14 +110,20 @@ impl Transfers {
                 Way::Here(dir) => {
                     let path = dir.join(pipe);
                     let own = path.clone();
-                    self.start(transfer, Some(path), &ground, move |ground, cancel| {
-                        run_stage(ground, transfer, &handle, offset, &own, cancel)
-                            .map(Finished::Staged)
-                    })
+                    self.start(
+                        transfer,
+                        Some(path),
+                        None,
+                        &ground,
+                        move |ground, cancel| {
+                            run_stage(ground, transfer, &handle, offset, &own, cancel)
+                                .map(Finished::Staged)
+                        },
+                    )
                 }
                 Way::Server(server) => {
                     let name = pipe.to_owned();
-                    self.start(transfer, None, &ground, move |ground, cancel| {
+                    self.start(transfer, None, None, &ground, move |ground, cancel| {
                         server::run_stage(ground, &server, transfer, &handle, offset, &name, cancel)
                             .map(Finished::Staged)
                     })
@@ -144,19 +153,36 @@ impl Transfers {
                 Way::Here(dir) => {
                     let path = dir.join(pipe);
                     let own = path.clone();
-                    self.start(transfer, Some(path), &ground, move |ground, cancel| {
-                        run_fetch(ground, transfer, &handle, offset, size, &own, cancel)
-                            .map(Finished::Fetched)
-                    })
+                    let save = handle.clone();
+                    self.start(
+                        transfer,
+                        Some(path),
+                        Some(save),
+                        &ground,
+                        move |ground, cancel| {
+                            let ended =
+                                run_fetch(ground, transfer, &handle, offset, size, &own, cancel);
+                            end_place(ground, &handle, ended.as_ref());
+                            ended.map(Finished::Fetched)
+                        },
+                    )
                 }
                 Way::Server(server) => {
                     let name = pipe.to_owned();
-                    self.start(transfer, None, &ground, move |ground, cancel| {
-                        server::run_fetch(
-                            ground, &server, transfer, &handle, offset, size, &name, cancel,
-                        )
-                        .map(Finished::Fetched)
-                    })
+                    let save = handle.clone();
+                    self.start(
+                        transfer,
+                        None,
+                        Some(save),
+                        &ground,
+                        move |ground, cancel| {
+                            let ended = server::run_fetch(
+                                ground, &server, transfer, &handle, offset, size, &name, cancel,
+                            );
+                            end_place(ground, &handle, ended.as_ref());
+                            ended.map(Finished::Fetched)
+                        },
+                    )
                 }
             }
         } else {
@@ -188,6 +214,29 @@ impl Transfers {
         }
     }
 
+    /// The fetches of the save `handle` names are taken back, as [`Self::unstage`] takes one: their
+    /// ids, which the session has not been told the end of (a transfer taken back tells it nothing).
+    pub(super) fn stop_handle(&self, handle: &str) -> Vec<u32> {
+        let mut stopped = Vec::new();
+        for (transfer, running) in lock(&self.running).iter() {
+            if running.handle.as_deref() == Some(handle) {
+                running.cancel.store(true, Ordering::Release);
+                if let Some(pipe) = &running.pipe {
+                    let _ = fs::remove_file(pipe);
+                }
+                stopped.push(*transfer);
+            }
+        }
+        stopped
+    }
+
+    /// Whether a fetch of the save `handle` names is under way.
+    pub(super) fn fetching(&self, handle: &str) -> bool {
+        lock(&self.running)
+            .values()
+            .any(|running| running.handle.as_deref() == Some(handle))
+    }
+
     /// How many are under way.
     #[cfg(test)]
     pub(super) fn open(&self) -> usize {
@@ -201,6 +250,7 @@ impl Transfers {
         &self,
         transfer: u32,
         pipe: Option<PathBuf>,
+        handle: Option<String>,
         ground: &Ground,
         work: impl FnOnce(&Ground, &AtomicBool) -> Option<Finished> + Send + 'static,
     ) -> Option<()> {
@@ -209,6 +259,7 @@ impl Transfers {
             transfer,
             Running {
                 cancel: Arc::clone(&cancel),
+                handle,
                 pipe: pipe.clone(),
             },
         );
@@ -427,6 +478,39 @@ fn fetch_error(error: io::Error) -> FetchError {
     }
 }
 
+/// The fetch of a save that ended in failure ends the promise of the application that asked for
+/// the file, if the save is one: the program cannot send it again. A fetch that stopped on the way
+/// (`route`) is one the program goes on with, and one taken back is the session's or ours to
+/// answer.
+fn end_place(ground: &Ground, handle: &str, ended: Option<&Result<u64, FetchError>>) {
+    let Some(Err(error)) = ended else {
+        return;
+    };
+    if matches!(error, FetchError::Route { .. }) {
+        return;
+    }
+    let landing = match lock(&ground.table).get(handle) {
+        Some(Row::Save(place)) => place.landing.clone(),
+        _ => None,
+    };
+    if let Some(landing) = landing {
+        landing.close(Ending::Failed(match error {
+            FetchError::Size => "The file is not as long as it was said to be.".to_owned(),
+            FetchError::Space => "The disk is full on this Mac.".to_owned(),
+            _ => "The file could not be written.".to_owned(),
+        }));
+    }
+}
+
+/// What a failure of naming a part is told to the program as.
+fn naming_error(error: Naming) -> FetchError {
+    match error {
+        Naming::Io(error) => fetch_error(error),
+        Naming::Size => FetchError::Size,
+        Naming::Over => FetchError::Io,
+    }
+}
+
 /// The place of the save `handle` names and the part its bytes go to: made anew for the first
 /// bytes, and the one that holds `offset` bytes after.
 fn take_part(
@@ -434,25 +518,38 @@ fn take_part(
     handle: &str,
     offset: u64,
     size: u64,
-) -> Result<(PathBuf, Part), FetchError> {
-    let target = match lock(&ground.table).get(handle) {
-        Some(Row::Save(target)) => target.clone(),
+) -> Result<(Place, Part), FetchError> {
+    let place = match lock(&ground.table).get(handle) {
+        Some(Row::Save(place)) => place.clone(),
         _ => return Err(FetchError::Io),
     };
     if offset > size {
         return Err(FetchError::Size);
     }
+    // A file an application asked for has the length the view said, and a program that says
+    // another sends bytes that are not that file's: it is told before they come.
+    if let Some(landing) = &place.landing {
+        if !landing.begin() {
+            return Err(FetchError::Io);
+        }
+        if size != landing.size() {
+            landing.close(Ending::Failed(
+                "The file is not as long as it was said to be.".to_owned(),
+            ));
+            return Err(FetchError::Size);
+        }
+    }
     let earlier = lock(&ground.parts).remove(handle);
     let part = if offset == 0 {
         drop(earlier);
-        Part::create(&target, handle).map_err(fetch_error)?
+        Part::create(&place.target, handle).map_err(fetch_error)?
     } else {
         match earlier {
             Some(part) if part.length == offset => part,
             _ => return Err(FetchError::Size),
         }
     };
-    Ok((target, part))
+    Ok((place, part))
 }
 
 /// Reads the pipe at `pipe` into the part of the save `handle` names until the file is `size` long,
@@ -466,7 +563,7 @@ fn run_fetch(
     pipe: &Path,
     cancel: &AtomicBool,
 ) -> Option<Result<u64, FetchError>> {
-    let (target, mut part) = match take_part(ground, handle, offset, size) {
+    let (place, mut part) = match take_part(ground, handle, offset, size) {
         Ok(taken) => taken,
         Err(error) => return Some(Err(error)),
     };
@@ -530,16 +627,16 @@ fn run_fetch(
     if cancel.load(Ordering::Acquire) {
         return None;
     }
-    if let Err(error) = part.keep(&target) {
-        return Some(Err(fetch_error(error)));
+    if let Err(error) = place.keep(part, &ground.quarantine) {
+        return Some(Err(naming_error(error)));
     }
-    (ground.quarantine)(&target);
     Some(Ok(size))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::files::{GivenFile, ViewFiles};
+    use super::super::files::{GivenFile, ViewFiles, Watch};
+    use super::super::places::Settle;
     use super::*;
     use crate::child::wait_until;
     use crate::kablo::remote::RemoteCommand;
@@ -1095,6 +1192,146 @@ exec sh -c "$last"
                 .expect("opens");
             let _ = pipe.write_all(&bytes);
         })
+    }
+
+    /// A place an application asked for of a drag out of a view, `size` bytes long, and how its
+    /// promise ended.
+    fn asked_for(rig: &Rig, name: &str, size: u64) -> (String, PathBuf, mpsc::Receiver<Ending>) {
+        let target = rig.home.join(name);
+        let handle = "3".repeat(32);
+        let (sender, receiver) = mpsc::channel();
+        let settle = Settle::new(move |ending| {
+            let _ = sender.send(ending);
+        });
+        rig.files
+            .keep_dropped(&handle, target.clone(), size, settle);
+        (handle, target, receiver)
+    }
+
+    fn promise_end(receiver: &mpsc::Receiver<Ending>) -> Ending {
+        receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the promise ended")
+    }
+
+    #[test]
+    fn a_pipe_the_program_fills_is_named_once_for_the_application_that_asked_for_the_file() {
+        let rig = Rig::new("asked");
+        let file = bytes(300 * 1024 + 7);
+        let (handle, target, ending) = asked_for(&rig, "out.bin", file.len() as u64);
+        rig.files.fetch(1, &handle, 0, file.len() as u64, PIPE);
+        assert_eq!(rig.next(), Told::PipeReady(1));
+        let program = fill(&rig, file.clone());
+        assert_eq!(rig.next(), Told::Fetched(1, Ok(file.len() as u64)));
+        program.join().expect("the program");
+        assert!(fs::read(&target).expect("the file") == file);
+        assert_eq!(promise_end(&ending), Ending::Done);
+        assert_eq!(rig.parts(), Vec::<String>::new());
+        assert_eq!(*lock(&rig.marked), [target]);
+        // It is kept: it is not given up now.
+        assert_eq!(rig.files.stop_place(&handle, Ending::Cancelled), None);
+    }
+
+    #[test]
+    fn a_file_that_is_at_the_place_is_not_replaced_by_a_fetch_and_the_promise_fails() {
+        let rig = Rig::new("exists");
+        let file = bytes(1000);
+        let (handle, target, ending) = asked_for(&rig, "out.bin", file.len() as u64);
+        fs::write(&target, b"the person's own").expect("a file");
+        rig.files.fetch(1, &handle, 0, file.len() as u64, PIPE);
+        assert_eq!(rig.next(), Told::PipeReady(1));
+        let program = fill(&rig, file);
+        assert_eq!(rig.next(), Told::Fetched(1, Err(FetchError::Io)));
+        program.join().expect("the program");
+        assert_eq!(fs::read(&target).expect("the file"), b"the person's own");
+        assert!(matches!(promise_end(&ending), Ending::Failed(_)));
+        assert_eq!(rig.parts(), Vec::<String>::new());
+        assert!(lock(&rig.marked).is_empty());
+    }
+
+    /// A program that says another length than the view did is not sent for: it is told `size`
+    /// before a pipe is made, and the promise fails.
+    #[test]
+    fn a_fetch_of_another_length_than_the_view_said_is_size_before_any_pipe() {
+        let rig = Rig::new("another-size");
+        let (handle, target, ending) = asked_for(&rig, "out.bin", 100);
+        rig.files.fetch(1, &handle, 0, 101, PIPE);
+        assert_eq!(rig.next(), Told::Fetched(1, Err(FetchError::Size)));
+        assert!(matches!(promise_end(&ending), Ending::Failed(_)));
+        assert!(!target.exists());
+        assert_eq!(rig.left_in_folder(), Vec::<String>::new());
+    }
+
+    /// A file of no bytes is fetched through a pipe that carries none, and named like any other.
+    #[test]
+    fn a_pipe_that_carries_no_bytes_names_an_empty_file_for_the_application_that_asked() {
+        let rig = Rig::new("asked-empty");
+        let (handle, target, ending) = asked_for(&rig, "empty.bin", 0);
+        rig.files.fetch(1, &handle, 0, 0, PIPE);
+        assert_eq!(rig.next(), Told::PipeReady(1));
+        let program = fill(&rig, Vec::new());
+        assert_eq!(rig.next(), Told::Fetched(1, Ok(0)));
+        program.join().expect("the program");
+        assert_eq!(fs::read(&target).expect("the file"), b"");
+        assert_eq!(promise_end(&ending), Ending::Done);
+        assert_eq!(rig.parts(), Vec::<String>::new());
+    }
+
+    /// A fetch that fails ends the promise: the session will not let the program send it again.
+    #[test]
+    fn a_pipe_that_ends_short_fails_the_promise_of_the_application_that_asked() {
+        let rig = Rig::new("short");
+        let (handle, target, ending) = asked_for(&rig, "out.bin", 100);
+        rig.files.fetch(1, &handle, 0, 100, PIPE);
+        assert_eq!(rig.next(), Told::PipeReady(1));
+        let program = fill(&rig, bytes(90));
+        assert_eq!(rig.next(), Told::Fetched(1, Err(FetchError::Size)));
+        program.join().expect("the program");
+        assert!(matches!(promise_end(&ending), Ending::Failed(_)));
+        assert!(!target.exists());
+        assert_eq!(rig.parts(), Vec::<String>::new());
+    }
+
+    /// The terminal gives the place up while the program is sending: the fetch is taken back (its
+    /// id is the caller's to answer), the part goes, the promise is cancelled and the file is
+    /// never named, whatever has come.
+    #[test]
+    fn a_place_given_up_while_the_program_sends_stops_the_fetch_and_names_nothing() {
+        let rig = Rig::new("stopped");
+        let file = bytes(64 * 1024);
+        let (handle, target, ending) = asked_for(&rig, "out.bin", file.len() as u64 * 4);
+        rig.files.fetch(7, &handle, 0, file.len() as u64 * 4, PIPE);
+        assert_eq!(rig.next(), Told::PipeReady(7));
+        assert_eq!(
+            rig.files.watch(&handle, 0),
+            Watch::Moving(1),
+            "a fetch is under way"
+        );
+        let path = rig.pipe();
+        let sender = thread::spawn(move || {
+            let mut pipe = fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("opens");
+            // The first of it, and then the program waits to be told to stop.
+            let _ = pipe.write_all(&file);
+            thread::sleep(Duration::from_millis(500));
+        });
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            rig.files.stop_place(&handle, Ending::Cancelled),
+            Some(vec![7])
+        );
+        assert_eq!(promise_end(&ending), Ending::Cancelled);
+        wait_until("the transfer to be over", || {
+            rig.files.open_transfers() == 0
+        });
+        sender.join().expect("the program");
+        assert!(!target.exists());
+        assert_eq!(rig.parts(), Vec::<String>::new());
+        assert_eq!(rig.left_in_folder(), Vec::<String>::new());
+        // A transfer taken back tells the session nothing: it is the caller who answers.
+        rig.nothing_more();
     }
 
     #[test]

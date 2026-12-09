@@ -64,15 +64,16 @@ use ::pencere_host::token::Entropy;
 
 pub use ::pencere_host::apps;
 pub use ::pencere_host::bundle::{Digest, Store, Verified};
+pub use ::pencere_host::carry;
 pub use ::pencere_host::icon;
 pub use ::pencere_host::message::{HostInfo, SUPPORTED_VERSIONS};
 pub use ::pencere_host::sandbox::{
     Consent, Declared, Directive, Domain, Grant, Locality, Permission,
 };
 pub use ::pencere_host::session::{
-    ATTACHED_SCHEME, Action, AttachedFiles, Ended, Ending, FetchError, FileError, FileGrant,
-    MAX_BACKLOG, MAX_FILE_PIECE, MAX_OPEN_TRANSFERS, MAX_VIEW_MESSAGE, Offer, Size, StageDir,
-    StageError, State, ViewKind, ViewStart, WEB_BRIDGE_VERSION, has_files,
+    ATTACHED_SCHEME, Action, AttachedFiles, Dropped, Ended, Ending, FetchError, FileError,
+    FileGrant, MAX_BACKLOG, MAX_FILE_PIECE, MAX_OPEN_TRANSFERS, MAX_VIEW_MESSAGE, Offer, Size,
+    StageDir, StageError, State, ViewId, ViewKind, ViewStart, WEB_BRIDGE_VERSION, has_files,
 };
 pub use ::pencere_host::take::{Kind as TakeKind, Take};
 

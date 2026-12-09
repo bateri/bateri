@@ -2965,6 +2965,92 @@ return {
         assert_eq!(played.saves[0].1, "a.txt");
         session.panel_closed(played.saves[0].0);
 
+        // What an application is promised of a drag out of the view: a place for each file it asks
+        // for, which the program writes as it writes the Save panel's, named once, and kept as a
+        // promise the application hears the end of.
+        let view = session.view_id().expect("a view runs");
+        let promise = || {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let settle = crate::native_view::Settle::new(move |ending| {
+                let _ = sender.send(ending);
+            });
+            (settle, receiver)
+        };
+        let landed = dir.join("landed.txt");
+        let (settle, landed_end) = promise();
+        let place = crate::native_view::place_dropped(
+            &session,
+            &files,
+            view,
+            "../other/landed.txt",
+            landed.clone(),
+            6,
+            settle,
+        )
+        .expect("a place");
+        assert_eq!(
+            place.name, "landed.txt",
+            "the name is one part of the view's"
+        );
+        let wrote = played.ask(
+            "write",
+            &format!(
+                r#"{{"handle":"{}","offset":0,"text":"landed","end":true}}"#,
+                place.handle
+            ),
+        );
+        assert!(!wrote.contains(r#""error""#), "{wrote}");
+        assert_eq!(
+            landed_end
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the promise ended"),
+            crate::native_view::Ending::Done
+        );
+        assert_eq!(std::fs::read(&landed).expect("the file"), b"landed");
+        // Kept: it cannot be given up, and the program is not told it was.
+        assert!(!crate::native_view::give_up_place(
+            &session,
+            &files,
+            &place.handle,
+            crate::native_view::Ending::Cancelled,
+        ));
+        // A place the terminal gives up before the program has sent it: the promise is cancelled,
+        // and what the program sends after is refused and written nowhere.
+        let given_up = dir.join("given-up.txt");
+        let (settle, given_up_end) = promise();
+        let place = crate::native_view::place_dropped(
+            &session,
+            &files,
+            view,
+            "given-up.txt",
+            given_up.clone(),
+            4,
+            settle,
+        )
+        .expect("a place");
+        assert!(crate::native_view::give_up_place(
+            &session,
+            &files,
+            &place.handle,
+            crate::native_view::Ending::Cancelled,
+        ));
+        assert_eq!(
+            given_up_end
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the promise ended"),
+            crate::native_view::Ending::Cancelled
+        );
+        let refused = played.ask(
+            "write",
+            &format!(
+                r#"{{"handle":"{}","offset":0,"text":"late","end":true}}"#,
+                place.handle
+            ),
+        );
+        assert!(refused.contains(r#""code":"handle""#), "{refused}");
+        assert!(!given_up.exists());
+        assert_eq!(parts(&dir), 0);
+
         // A save the view ends in the middle of leaves no part: the session tells the pane to
         // give it up.
         let unfinished = dir.join("unfinished.txt");
@@ -2986,6 +3072,27 @@ return {
         assert!(!unfinished.exists());
         // And what the view had attached or been given is nothing once it is over.
         assert_eq!(assets.read(&format!("file:{handle}")), None);
+        // An application that asks for a file of the drag of a view that has ended is made no
+        // place: its promise fails, and a view that runs in its place never writes the file.
+        let (settle, late_end) = promise();
+        assert_eq!(
+            crate::native_view::place_dropped(
+                &session,
+                &files,
+                view,
+                "late.txt",
+                dir.join("late.txt"),
+                1,
+                settle,
+            ),
+            None
+        );
+        assert!(matches!(
+            late_end
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the promise ended"),
+            crate::native_view::Ending::Failed(_)
+        ));
         session.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

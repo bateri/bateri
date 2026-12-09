@@ -12715,6 +12715,31 @@ impl Session {
             .flatten()
     }
 
+    /// The view that runs, as a drag out of it names it when it begins (§12.3), or `None` where no
+    /// view that has files runs.
+    pub fn view_id(&self) -> Option<pencere::ViewId> {
+        self.adapter
+            .view(|conversation| conversation.view_id())
+            .flatten()
+    }
+
+    /// An application the person let a drag out of the view go on asks for the file called `name`
+    /// that the drag said it carried (§12.3): the place the program writes it to, or `None` where
+    /// the view that carried it (`view`, as [`Self::view_id`] said when the drag began) is not the
+    /// one that runs or nothing is left of the name.
+    pub fn grant_dropped(&self, view: pencere::ViewId, name: &str) -> Option<pencere::Dropped> {
+        self.adapter
+            .view(|conversation| conversation.grant_dropped(view, name))
+            .flatten()
+    }
+
+    /// The person or the terminal gave up the place `handle` names (a file an application asked
+    /// for of a drag out of the view): the program is refused what it sends for it from now on.
+    pub fn abandon_save(&self, handle: &str) {
+        self.adapter
+            .view(|conversation| conversation.abandon_save(handle));
+    }
+
     /// What came of the [`pencere::Action::ReadFile`] whose `read` this is: the bytes, or what went
     /// wrong. The program is answered in the lane the view's words take.
     pub fn file_read(&self, read: u32, result: Result<Vec<u8>, pencere::FileError>) {

@@ -36,13 +36,18 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use block2::{DynBlock, RcBlock};
 use bt_core::HostMark;
 use bt_shell_common::kablo::served::Served;
-use dispatch2::DispatchQueue;
+use bt_shell_common::native_view::{
+    Carry, Drags, Ending, Id, Settle, Watch, give_up_place, place_dropped,
+};
+use dispatch2::{DispatchQueue, DispatchTime};
+use objc2::Message as _;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
+use objc2::runtime::{AnyClass, AnyObject, Bool, ProtocolObject};
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
 };
@@ -142,17 +147,30 @@ fn failure(reason: &str) -> Retained<NSError> {
     unsafe { NSError::errorWithDomain_code_userInfo(NSCocoaErrorDomain, WRITE_FAILED, Some(&info)) }
 }
 
-/// What a promise delegate knows: the pane that owns the drag, the remote session
-/// it belongs to and the remote item.
+/// Where the promised file comes from.
+#[derive(Clone)]
+enum Source {
+    /// A remote item, downloaded by the helper.
+    Remote {
+        /// The remote session's generation at the drag (a later session's helper
+        /// must not be asked about this one's path).
+        command: u64,
+        /// The remote absolute path.
+        remote: String,
+    },
+    /// A file of a program's view that a drag out of it carries ([`crate::carry`]): the drag the
+    /// pane kept ([`TerminalPane::keep_drag`]) and which of its files it is. The program writes
+    /// it.
+    Carried { drag: u64, index: usize },
+}
+
+/// What a promise delegate knows: the pane that owns the drag, where the file comes
+/// from and what it is called.
 pub(crate) struct PromiseIvars {
     pane: u64,
     lookup: PaneLookup,
-    /// The remote session's generation at the drag (a later session's helper
-    /// must not be asked about this one's path).
-    command: u64,
-    /// The remote absolute path.
-    remote: String,
-    /// The remote name — the promised file's name.
+    source: Source,
+    /// The promised file's name.
     name: String,
     /// The background queue the write callback arrives on.
     queue: Retained<NSOperationQueue>,
@@ -200,19 +218,19 @@ define_class!(
                 promised.finish(Err("The destination is not a folder on this Mac.".into()));
                 return;
             };
-            let (id, lookup, command, remote) = (
-                ivars.pane,
-                ivars.lookup,
-                ivars.command,
-                ivars.remote.clone(),
-            );
+            let (id, lookup, source) = (ivars.pane, ivars.lookup, ivars.source.clone());
             DispatchQueue::main().exec_async(move || {
                 // audit: a block running on the main queue is by definition on the main thread.
                 let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
-                match lookup(mtm, id) {
-                    Some(pane) => pane.finder_write(command, remote, landing, promised),
+                match (lookup(mtm, id), source) {
+                    (Some(pane), Source::Remote { command, remote }) => {
+                        pane.finder_write(command, remote, landing, promised);
+                    }
+                    (Some(pane), Source::Carried { drag, index }) => {
+                        pane.deliver_dropped(drag, index, landing, promised);
+                    }
                     // The pane closed: the promise is cancelled (`Promised`'s drop).
-                    None => promised.cancel(),
+                    (None, _) => promised.cancel(),
                 }
             });
         }
@@ -233,13 +251,53 @@ impl FilePromise {
         remote: String,
         name: String,
     ) -> Retained<Self> {
-        let queue = NSOperationQueue::new();
-        queue.setName(Some(&NSString::from_str("bateri file promise")));
+        Self::with(
+            pane,
+            lookup,
+            Source::Remote { command, remote },
+            name,
+            promise_queue(),
+        )
+    }
+
+    /// The promise of the file `index` of the drag `drag` the pane kept, under `name`. The drag's
+    /// files share `queue` ([`promise_queue`]): one queue a drag, not one a file.
+    pub(crate) fn carried(
+        pane: u64,
+        lookup: PaneLookup,
+        drag: u64,
+        index: usize,
+        name: String,
+        queue: &Retained<NSOperationQueue>,
+    ) -> Retained<Self> {
+        Self::with(
+            pane,
+            lookup,
+            Source::Carried { drag, index },
+            name,
+            queue.clone(),
+        )
+    }
+
+    /// The drag of a program's view this promise is a file of, if it is one.
+    fn drag(&self) -> Option<u64> {
+        match self.ivars().source {
+            Source::Carried { drag, .. } => Some(drag),
+            Source::Remote { .. } => None,
+        }
+    }
+
+    fn with(
+        pane: u64,
+        lookup: PaneLookup,
+        source: Source,
+        name: String,
+        queue: Retained<NSOperationQueue>,
+    ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(PromiseIvars {
             pane,
             lookup,
-            command,
-            remote,
+            source,
             name,
             queue,
             asked: AtomicBool::new(false),
@@ -251,6 +309,13 @@ impl FilePromise {
     fn asked(&self) -> bool {
         self.ivars().asked.load(Ordering::Acquire)
     }
+}
+
+/// The background queue a drag's promises are written on ([`FilePromise`]'s module doc).
+pub(crate) fn promise_queue() -> Retained<NSOperationQueue> {
+    let queue = NSOperationQueue::new();
+    queue.setName(Some(&NSString::from_str("bateri file promise")));
+    queue
 }
 
 /// A Finder download in flight: the promise to fulfil and its published
@@ -280,7 +345,16 @@ pub(crate) struct FinderDrops {
     promises: Vec<(Retained<NSDraggingSession>, Retained<FilePromise>)>,
     /// By destination path (the item's `job.landing()`).
     drops: HashMap<PathBuf, FinderDrop>,
+    /// The files of the drags out of a program's view, kept until the applications they were let
+    /// go on have asked for them ([`TerminalPane::keep_drag`]).
+    drags: Drags,
 }
+
+/// How long the program is given to send a file an application is waiting for: while it sends
+/// nothing for this long (it has not begun, or it has stopped), the place is given up and the
+/// application is told the file could not be written. A program that sends is not cut off, however
+/// long the file is.
+const SILENCE: Duration = Duration::from_secs(30);
 
 /// The remote name's content type identifier: `public.folder` for a folder,
 /// the extension's type for a file (`public.data` when it has none known).
@@ -304,6 +378,41 @@ fn content_type(name: &str, dir: bool) -> Retained<NSString> {
         match ty {
             Some(ty) => msg_send![&*ty, identifier],
             None => fallback(),
+        }
+    }
+}
+
+/// The content type identifier of a file a view carries: the type the view said (a MIME type), and
+/// else what the name's extension says ([`content_type`]). A type the system does not know, or one
+/// that is not a file's (a folder, a type with no data), is the name's: the view's word is not
+/// trusted to choose what Finder does with the file.
+pub(crate) fn content_type_of(media_type: Option<&str>, name: &str) -> Retained<NSString> {
+    let by_name = || content_type(name, false);
+    let (Some(media), Some(class)) = (media_type, AnyClass::get(c"UTType")) else {
+        return by_name();
+    };
+    // SAFETY: `+[UTType typeWithMIMEType:]` takes an `NSString` and returns a nullable `UTType`;
+    // `-identifier` returns an `NSString`; `-conformsToType:` takes a `UTType` and answers a
+    // `BOOL`, `-isDynamic` answers a `BOOL`, and `+[UTType typeWithIdentifier:]` returns a
+    // nullable `UTType`.
+    unsafe {
+        let ty: Option<Retained<AnyObject>> =
+            msg_send![class, typeWithMIMEType: &*NSString::from_str(media)];
+        let Some(ty) = ty else {
+            return by_name();
+        };
+        let data: Option<Retained<AnyObject>> =
+            msg_send![class, typeWithIdentifier: &*NSString::from_str("public.data")];
+        let is_data = data.is_some_and(|data| {
+            let conforms: Bool = msg_send![&*ty, conformsToType: &*data];
+            conforms.as_bool()
+        });
+        // The system makes a dynamic type of a MIME type it does not know: that is not a type.
+        let dynamic: Bool = msg_send![&*ty, isDynamic];
+        if is_data && !dynamic.as_bool() {
+            msg_send![&*ty, identifier]
+        } else {
+            by_name()
         }
     }
 }
@@ -406,6 +515,184 @@ pub(crate) fn begin_drag(view: &BateriView, event: &NSEvent, remote: String, ent
 }
 
 impl TerminalPane {
+    /// A drag out of a program's view with files begins: the terminal keeps what it says of them
+    /// (which view carried them, from which element, and under what names), and answers with the
+    /// number the drag is kept under and the names ([`Drags::begin`]). `None` where there is
+    /// nothing to keep: the drag has no files, or no view runs.
+    pub(crate) fn keep_drag(
+        &self,
+        element: Id,
+        carry: &Carry,
+    ) -> Option<(u64, Vec<Option<String>>)> {
+        if carry.files.is_empty() {
+            return None;
+        }
+        let view = self.session()?.view_id()?;
+        Some(
+            self.finder_drops()
+                .borrow_mut()
+                .drags
+                .begin(view, element, carry),
+        )
+    }
+
+    /// Nobody will ask for the files of the drag `drag`: it ended with nothing taking it, or a
+    /// terminal pane took it (which has no use of them). What was kept of it, and its delegates,
+    /// are let go.
+    pub(crate) fn forget_drag(&self, drag: u64) {
+        let gone: Vec<_> = {
+            let mut drops = self.finder_drops().borrow_mut();
+            drops.drags.forget(drag);
+            let (gone, kept) = std::mem::take(&mut drops.promises)
+                .into_iter()
+                .partition(|(_, promise)| promise.drag() == Some(drag));
+            drops.promises = kept;
+            gone
+        };
+        drop(gone);
+    }
+
+    /// The promises of a drag out of a program's view, which the system's session `session` is
+    /// carrying: kept until the applications ask for the files or the drag ends with no drop.
+    pub(crate) fn carry_promised(
+        &self,
+        session: &NSDraggingSession,
+        delegates: Vec<Retained<FilePromise>>,
+    ) {
+        let mut drops = self.finder_drops().borrow_mut();
+        drops.promises.extend(
+            delegates
+                .into_iter()
+                .map(|delegate| (session.retain(), delegate)),
+        );
+    }
+
+    /// An application asks for the file `index` of the drag `drag`, to be written at `landing`
+    /// (main thread): a place is made for it in the view that carried it ([`place_dropped`]) and
+    /// the page is told, which passes it to its program. The program writes the bytes; the promise
+    /// is kept when the file has its name, and fails or is cancelled where it cannot be
+    /// (`promised` is ended exactly once, by [`Settle`]).
+    pub(crate) fn deliver_dropped(
+        &self,
+        drag: u64,
+        index: usize,
+        landing: PathBuf,
+        promised: Promised,
+    ) {
+        self.release_asked();
+        let settle = Settle::new(move |ending| match ending {
+            Ending::Done => promised.finish(Ok(())),
+            Ending::Failed(reason) => promised.finish(Err(reason)),
+            Ending::Cancelled => promised.cancel(),
+        });
+        let asked = self.finder_drops().borrow_mut().drags.ask(drag, index);
+        let wanted = match asked {
+            Ok(wanted) => wanted,
+            Err(refusal) => {
+                settle.end(Ending::Failed(refusal.reason().to_owned()));
+                return;
+            }
+        };
+        let (Some(session), Some(files)) = (self.session(), self.view_files()) else {
+            settle.end(Ending::Failed(
+                "The view that carried the file has ended.".to_owned(),
+            ));
+            return;
+        };
+        // The name the file is written under is the one the page is told: Finder may have landed it
+        // under another than the one it was promised under.
+        let written = landing
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map_or_else(|| wanted.name.clone(), str::to_owned);
+        let saving = place_dropped(
+            session,
+            &files,
+            wanted.view,
+            &written,
+            landing,
+            wanted.size,
+            settle,
+        );
+        let handle = saving.as_ref().map(|saving| saving.handle.clone());
+        // The page is told only where the view that carried the file is the one that runs: a
+        // view that was begun in its place is not the page that asked for the drag.
+        let same = session.view_id() == Some(wanted.view);
+        let told = same && {
+            let (element, index) = (wanted.element, wanted.index);
+            self.page_touch(|page| page.page().delivering(element, index, saving))
+        };
+        let Some(handle) = handle else {
+            return;
+        };
+        if told {
+            self.watch_delivery(handle, 0);
+        } else {
+            // A place nobody was told of is nobody's to write.
+            give_up_place(session, &files, &handle, Ending::Cancelled);
+        }
+    }
+
+    /// Looks at the place `handle` names again after [`SILENCE`], with the count of what the
+    /// program had begun for it when the look before was taken.
+    fn watch_delivery(&self, handle: String, seen: u64) {
+        let (id, lookup) = (self.id(), self.lookup());
+        let Ok(when) = DispatchTime::try_from(SILENCE) else {
+            return;
+        };
+        // The error arm is not represented today (same rationale as the link's clock): the place
+        // then waits for the view's end or the pane's.
+        let _ = DispatchQueue::main().after(when, move || {
+            // audit: a block running on the main queue is by definition on the main thread.
+            let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
+            if let Some(pane) = lookup(mtm, id) {
+                pane.delivery_overdue(&handle, seen);
+            }
+        });
+    }
+
+    /// The program has sent nothing for the place `handle` names since the look before: it is given
+    /// up and the application told; one that has sent something is looked at again.
+    fn delivery_overdue(&self, handle: &str, seen: u64) {
+        let (Some(session), Some(files)) = (self.session(), self.view_files()) else {
+            return;
+        };
+        match files.watch(handle, seen) {
+            Watch::Over => {}
+            Watch::Moving(now) => self.watch_delivery(handle.to_owned(), now),
+            Watch::Stalled => {
+                give_up_place(
+                    session,
+                    &files,
+                    handle,
+                    Ending::Failed("The program did not send the file.".to_owned()),
+                );
+            }
+        }
+    }
+
+    /// The places a program was to write files for the applications that asked are over: their
+    /// promises are cancelled and what the program sends after is refused.
+    pub(crate) fn end_places(&self) {
+        if let Some(files) = self.view_files() {
+            files.end_places();
+        }
+    }
+
+    /// The delegates Finder (or another application) has asked for are let go: the handler is in
+    /// the [`Promised`] now.
+    pub(crate) fn release_asked(&self) {
+        let asked: Vec<_> = {
+            let mut drops = self.finder_drops().borrow_mut();
+            let (asked, kept) = std::mem::take(&mut drops.promises)
+                .into_iter()
+                .partition(|(_, promise)| promise.asked());
+            drops.promises = kept;
+            asked
+        };
+        drop(asked);
+    }
+
     /// The view's drag session ended (`draggingSession:endedAtPoint:operation:`):
     /// with no drop its delegate is let go — Finder will never ask.
     pub(crate) fn finder_drag_ended(
@@ -438,15 +725,7 @@ impl TerminalPane {
         promised: Promised,
     ) {
         // The asked delegates are no longer needed (the handler is in `promised`).
-        let asked: Vec<_> = {
-            let mut drops = self.finder_drops().borrow_mut();
-            let (asked, kept) = std::mem::take(&mut drops.promises)
-                .into_iter()
-                .partition(|(_, promise)| promise.asked());
-            drops.promises = kept;
-            asked
-        };
-        drop(asked);
+        self.release_asked();
         let Some((now, target, _)) = self.server_target() else {
             promised.finish(Err("The remote session ended.".into()));
             return;
@@ -684,6 +963,9 @@ impl TerminalPane {
     pub(crate) fn finder_abandon(&self) {
         let drops = std::mem::take(&mut *self.finder_drops().borrow_mut());
         drop(drops);
+        // And the places a program was to write files to for the applications that asked: their
+        // promises are cancelled, and what the program sends after is refused.
+        self.end_places();
     }
 }
 
@@ -695,4 +977,77 @@ struct Finder {
     mark: HostMark,
     remote: String,
     landing: PathBuf,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file an application asks for of a drag out of a view: asked once, a place made in the
+    /// view that began the drag (and no other), the page told only where that view still runs, and
+    /// the promise ended by [`Settle`] and by nothing else. A source scan, because a drag needs a
+    /// window server and another application.
+    #[test]
+    fn a_file_an_application_asks_for_is_placed_in_the_view_that_carried_it_and_told_to_its_page() {
+        let source = include_str!("promise.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let body = |name: &str| {
+            let at = source.find(name).unwrap_or_else(|| panic!("{name}"));
+            &source[at..at + source[at..].find("\n    }\n").expect("its end")]
+        };
+        let deliver = body("    pub(crate) fn deliver_dropped(");
+        let place = |word: &str| {
+            deliver
+                .find(word)
+                .unwrap_or_else(|| panic!("{word}: {deliver}"))
+        };
+        assert!(
+            place("Settle::new(") < place("drags.ask(drag, index)")
+                && place("drags.ask(drag, index)") < place("place_dropped("),
+            "the promise is in a `Settle` before anything can refuse it: {deliver}"
+        );
+        assert!(
+            deliver.contains("wanted.view"),
+            "the view as it was at the drag: {deliver}"
+        );
+        assert!(
+            deliver.contains("session.view_id() == Some(wanted.view)"),
+            "{deliver}"
+        );
+        assert!(
+            deliver.contains(".delivering(element, index, saving)"),
+            "{deliver}"
+        );
+        assert!(
+            deliver.contains("give_up_place(session, &files, &handle, Ending::Cancelled)"),
+            "a place nobody was told of is given up: {deliver}"
+        );
+        assert!(body("    fn delivery_overdue(").contains("files.watch(handle, seen)"));
+        assert!(body("    pub(crate) fn finder_abandon(").contains("self.end_places()"));
+        // Another application's ask is the delegate's own, once it asks: the delegates of the
+        // asked are let go before the work.
+        assert!(deliver.contains("self.release_asked()"), "{deliver}");
+    }
+
+    /// What a file a view carries is typed as: by the type it says where the system knows it as a
+    /// file's, and by its name otherwise — the view's word does not choose what Finder does with a
+    /// file (a folder's type, or a type no file has, is not a file's).
+    #[test]
+    fn a_file_a_view_carries_is_typed_by_what_it_says_and_else_by_its_name() {
+        let id = |media: Option<&str>, name: &str| content_type_of(media, name).to_string();
+        assert_eq!(id(Some("image/png"), "x"), "public.png");
+        assert_eq!(id(Some("application/pdf"), "x"), "com.adobe.pdf");
+        assert_eq!(id(None, "notes.txt"), "public.plain-text");
+        assert_eq!(id(None, "no-extension"), "public.data");
+        assert_eq!(
+            id(Some("application/x-no-such-thing"), "notes.txt"),
+            "public.plain-text",
+            "a type the system does not know"
+        );
+        assert_eq!(
+            id(Some("inode/directory"), "notes.txt"),
+            "public.plain-text",
+            "a folder's type is not a file's"
+        );
+    }
 }

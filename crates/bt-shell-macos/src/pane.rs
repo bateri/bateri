@@ -8880,6 +8880,8 @@ impl TerminalPane {
         // And the bytes it had in a pipe: the transfers stop and take their pipes and parts.
         if let Some(files) = self.view_files() {
             files.end_transfers();
+            // And the files it had promised to the applications a drag of its was let go on.
+            files.end_places();
         }
     }
 
@@ -11342,6 +11344,8 @@ mod tests {
         assert!(body_of("fn view_files_for(").contains("files.with_way("));
         let gone = body_of("fn view_gone(");
         assert!(gone.contains("end_transfers()"));
+        // The places an application's promise waits on go with the view: cancelled, not hanging.
+        assert!(gone.contains("end_places()"));
         for ending in ["fn end_view(", "fn drop_view("] {
             assert!(body_of(ending).contains("self.view_gone()"), "{ending}");
         }
@@ -13160,14 +13164,28 @@ mod tests {
             "{ended}"
         );
         assert!(ended.contains("pane.carry_ended(done)"), "{ended}");
-        // Begun with the event being handled and only if it is the person's left drag, and the
-        // pasteboard is plain words and an address: no file URL (the host never reads a path).
+        // With no drop nobody will ask for a file: the pane lets go of what it kept for them.
+        assert!(
+            ended.contains("pane.finder_drag_ended(session, operation)")
+                && ended.contains("pane.forget_drag(drag)"),
+            "{ended}"
+        );
+        // Begun with the event being handled and only if it is the person's left drag. What is on
+        // the pasteboard is `offer`'s (promises for files, plain words and an address for none:
+        // never a file URL, the host never reads a path), kept with the drag's view as it was when
+        // the drag began.
         let started = &carry[carry.find("pub(crate) fn begin(").expect("begin")..];
         assert!(
             started.contains("NSEventType::LeftMouseDragged"),
             "{started}"
         );
         assert!(started.contains("currentEvent()"), "{started}");
+        assert!(
+            started.contains("pane.keep_drag(out.id, &carry)"),
+            "{started}"
+        );
+        assert!(started.contains("offer(&carry, &names)"), "{started}");
+        assert!(started.contains("offer.goes_out()"), "{started}");
         assert!(!carry.contains("NSPasteboardTypeFileURL") && !carry.contains("NSURL"));
         // Only a terminal takes one.
         assert!(

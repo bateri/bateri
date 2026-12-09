@@ -27,7 +27,7 @@ use bt_core::pencere::{FetchError, StageError};
 use kablo_proto::v1::Exit;
 
 use super::super::files::Part;
-use super::{Ground, PIECE, Waits, fetch_error, lock, open_source, same, take_part};
+use super::{Ground, PIECE, Waits, fetch_error, lock, naming_error, open_source, same, take_part};
 use crate::kablo::install::{self, Cross, PIPE_OPEN, PIPE_READY};
 use crate::kablo::remote::{End, Reader, RemoteCommand, Writer};
 use crate::stage::Server;
@@ -343,7 +343,7 @@ pub(super) fn run_fetch(
     name: &str,
     cancel: &AtomicBool,
 ) -> Option<Result<u64, FetchError>> {
-    let (target, mut part) = match take_part(ground, handle, offset, size) {
+    let (place, mut part) = match take_part(ground, handle, offset, size) {
         Ok(taken) => taken,
         Err(error) => return Some(Err(error)),
     };
@@ -435,10 +435,9 @@ pub(super) fn run_fetch(
     if cancel.load(Ordering::Acquire) {
         return None;
     }
-    if let Err(error) = part.keep(&target) {
-        return Some(Err(fetch_error(error)));
+    if let Err(error) = place.keep(part, &ground.quarantine) {
+        return Some(Err(naming_error(error)));
     }
-    (ground.quarantine)(&target);
     Some(Ok(size))
 }
 

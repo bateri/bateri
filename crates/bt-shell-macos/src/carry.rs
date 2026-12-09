@@ -14,18 +14,27 @@
 //! its source is a [`CarrySource`] of this process (AppKit gives the source object inside the
 //! process alone: [`taken`], the pattern of `tab_drag::carried`), and takes the words from that
 //! source, not from what the pasteboard holds under the type. The words are held to the rule once
-//! more where they are taken ([`bytes_of`], `pencere_drive::carriable`). Another application gets
-//! the pasteboard's plain words and, if the element said one, its address.
+//! more where they are taken ([`bytes_of`], `pencere_drive::carriable`).
+//!
+//! **What another application is handed is `offer`'s** (a rule of `bt-shell-common`, written once):
+//! a carry that says files is handed a file promise for each of them (`NSFilePromiseProvider`,
+//! kept by [`TerminalPane::deliver_dropped`]) and **never its words**, or the application would
+//! make a snippet of them; one that says none is handed its words and, if the element said one,
+//! its address (a path as much as a text: the host never reads a path); a carry whose files leave
+//! nothing to promise is handed to no other application at all, only to a terminal pane. A
+//! terminal pane takes the words of any of them from the source, so the
+//! type [`carry_type`] is on the pasteboard whatever else is: [`CarryProvider`] writes it for the
+//! promises, whose own provider has no other way to carry one.
 //!
 //! **The picture is the carry's own card** (a small card of the pane's card look, one line of what
 //! is carried, the end of a long line faded): what the person sees is the words that will be
-//! entered, not a label the page chose. It is drawn here and not by `pane_drag`'s card, which a
+//! entered, or the names the files will be written under, not a label the page chose. It is drawn here and not by `pane_drag`'s card, which a
 //! pane's module does not reach (`make audit`); the card's corner and edge are that card's.
 
 use std::cell::RefCell;
 
 use block2::RcBlock;
-use bt_shell_common::native_view::{Carry, CarryOut, Payload, carriable};
+use bt_shell_common::native_view::{Carry, CarryOut, Offer, Payload, carriable, offer};
 use bt_shell_common::quote::shell_quote;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
@@ -34,16 +43,18 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSBezierPath, NSColor, NSDragOperation, NSDraggingContext, NSDraggingInfo,
-    NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEventType, NSFont, NSFontAttributeName,
-    NSForegroundColorAttributeName, NSImage, NSPasteboardItem, NSPasteboardTypeString,
-    NSPasteboardTypeURL, NSStringDrawing, NSView,
+    NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEventType, NSFilePromiseProvider,
+    NSFilePromiseProviderDelegate, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
+    NSImage, NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardTypeURL,
+    NSPasteboardWriting, NSStringDrawing, NSView,
 };
 use objc2_foundation::{
     NSArray, NSAttributedStringKey, NSDictionary, NSObject, NSObjectProtocol, NSPoint, NSRect,
     NSSize, NSString, ns_string,
 };
 
-use crate::pane::TerminalPane;
+use crate::pane::{PaneLookup, TerminalPane};
+use crate::promise::FilePromise;
 
 /// How far the card stands from the pointer, right and below it.
 const CARD_OFFSET: f64 = 14.0;
@@ -183,11 +194,149 @@ fn card(words: &str, look: Look) -> (Retained<NSImage>, NSSize) {
     )
 }
 
+define_class!(
+    // SAFETY: `NSFilePromiseProvider` is made to be subclassed to add pasteboard types (its
+    // documentation says so); `CarryProvider` adds one and implements no `Drop`.
+    #[unsafe(super(NSFilePromiseProvider))]
+    #[name = "BateriCarryProvider"]
+    pub(crate) struct CarryProvider;
+
+    unsafe impl NSObjectProtocol for CarryProvider {}
+
+    unsafe impl NSPasteboardWriting for CarryProvider {
+        /// The provider's own types, and the carry's where this is the item that holds the kind
+        /// (its `userInfo`): a terminal pane of this process takes the drop by it, and no other
+        /// application has a use for it.
+        #[unsafe(method_id(writableTypesForPasteboard:))]
+        fn writable_types(&self, pasteboard: &NSPasteboard) -> Retained<NSArray<NSString>> {
+            // SAFETY: the superclass's own method, with the pasteboard it was given.
+            let own: Retained<NSArray<NSString>> =
+                unsafe { msg_send![super(self), writableTypesForPasteboard: pasteboard] };
+            if self.userInfo().is_some() {
+                let mut types: Vec<Retained<NSString>> = own.iter().collect();
+                types.push(carry_type().retain());
+                NSArray::from_retained_slice(&types)
+            } else {
+                own
+            }
+        }
+
+        /// The kind, the provider's `userInfo`, for the carry's type; the superclass's answer for
+        /// every other.
+        #[unsafe(method_id(pasteboardPropertyListForType:))]
+        fn property_list(&self, kind: &NSString) -> Option<Retained<AnyObject>> {
+            if kind.isEqualToString(carry_type()) {
+                self.userInfo()
+            } else {
+                // SAFETY: the superclass's own method, with the type it was given.
+                unsafe { msg_send![super(self), pasteboardPropertyListForType: kind] }
+            }
+        }
+    }
+);
+
+impl CarryProvider {
+    /// The promise of a file of the type `identifier` that `delegate` keeps. `kind`
+    /// ([`kind_word`]) is given to one item of a drag only: the pasteboard's string of a type is the
+    /// strings of all the items that have it, put together, and the kind is one word.
+    fn new(identifier: &NSString, delegate: &FilePromise, kind: Option<&str>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(());
+        let delegate: &ProtocolObject<dyn NSFilePromiseProviderDelegate> =
+            ProtocolObject::from_ref(delegate);
+        // SAFETY: the superclass's designated initialiser with a type and a delegate.
+        let provider: Retained<Self> =
+            unsafe { msg_send![super(this), initWithFileType: identifier, delegate: delegate] };
+        if let Some(kind) = kind {
+            let kind = NSString::from_str(kind);
+            // SAFETY: `userInfo` is any object; it is a string, and `property_list` reads it as one.
+            unsafe { provider.setUserInfo(Some(&kind)) };
+        }
+        provider
+    }
+}
+
+/// What a drag puts on the pasteboard, and what keeps its promises.
+pub(crate) struct Writers {
+    pub(crate) items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>>,
+    /// The promises' delegates, which the providers hold weakly: the pane keeps them until the
+    /// application asks for the files or the drag ends with no drop
+    /// ([`TerminalPane::carry_promised`]).
+    pub(crate) delegates: Vec<Retained<FilePromise>>,
+}
+
+/// The writers of `offer` for `carry`, whose drag is the pane's drag `drag`: a promise for each
+/// file, or one item with the words and the address (or nothing but the kind, where only a terminal
+/// pane takes it). The first of them has the kind under [`carry_type`].
+pub(crate) fn writers(
+    offer: &Offer,
+    carry: &Carry,
+    pane: u64,
+    lookup: PaneLookup,
+    drag: u64,
+) -> Writers {
+    let kind = kind_word(carry);
+    let mut writers = Writers {
+        items: Vec::new(),
+        delegates: Vec::new(),
+    };
+    match offer {
+        Offer::Files(promises) => {
+            let queue = crate::promise::promise_queue();
+            for (number, promise) in promises.iter().enumerate() {
+                let delegate = FilePromise::carried(
+                    pane,
+                    lookup,
+                    drag,
+                    promise.index,
+                    promise.name.clone(),
+                    &queue,
+                );
+                let identifier =
+                    crate::promise::content_type_of(promise.media_type.as_deref(), &promise.name);
+                let provider =
+                    CarryProvider::new(&identifier, &delegate, (number == 0).then_some(kind));
+                writers.items.push(ProtocolObject::from_retained(provider));
+                writers.delegates.push(delegate);
+            }
+        }
+        Offer::Words { .. } | Offer::Terminal => {
+            let item = NSPasteboardItem::new();
+            if let Offer::Words { words, url } = offer {
+                // SAFETY: AppKit's pasteboard type constants (extern statics).
+                unsafe {
+                    item.setString_forType(&NSString::from_str(words), NSPasteboardTypeString);
+                    if let Some(url) = url {
+                        item.setString_forType(&NSString::from_str(url), NSPasteboardTypeURL);
+                    }
+                }
+            }
+            item.setString_forType(&NSString::from_str(kind), carry_type());
+            writers.items.push(ProtocolObject::from_retained(item));
+        }
+    }
+    writers
+}
+
+/// What the source says may be done with the drag: a copy, inside the application and out of it
+/// where something other than a terminal pane can take it ([`Offer::goes_out`]).
+fn operations(outside: bool, context: NSDraggingContext) -> NSDragOperation {
+    if context == NSDraggingContext::OutsideApplication && !outside {
+        NSDragOperation::None
+    } else {
+        NSDragOperation::Copy
+    }
+}
+
 pub(crate) struct SourceIvars {
     /// What is carried: the proof of a drop in a terminal pane (the pasteboard's is not).
     carry: Carry,
     /// The pane the drag began in, whose page is told it is over.
     pane: Weak<TerminalPane>,
+    /// Whether an application other than a terminal pane may take it.
+    outside: bool,
+    /// The pane's record of the drag's files, kept until they are asked for; none for a drag that
+    /// has none.
+    drag: Option<u64>,
 }
 
 define_class!(
@@ -201,14 +350,15 @@ define_class!(
     unsafe impl NSObjectProtocol for CarrySource {}
 
     unsafe impl NSDraggingSource for CarrySource {
-        /// A copy, inside the application and out of it: what is carried stays where it was.
+        /// A copy, inside the application and out of it where an application can take it: what is
+        /// carried stays where it was.
         #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
         fn source_operation_mask(
             &self,
             _session: &NSDraggingSession,
-            _context: NSDraggingContext,
+            context: NSDraggingContext,
         ) -> NSDragOperation {
-            NSDragOperation::Copy
+            operations(self.ivars().outside, context)
         }
 
         /// The drag is over, taken where some operation was done and not where it was let go on
@@ -217,12 +367,18 @@ define_class!(
         #[unsafe(method(draggingSession:endedAtPoint:operation:))]
         fn session_ended(
             &self,
-            _session: &NSDraggingSession,
+            session: &NSDraggingSession,
             _at: NSPoint,
             operation: NSDragOperation,
         ) {
             let done = operation != NSDragOperation::None;
             if let Some(pane) = self.ivars().pane.load() {
+                // With no drop nobody will ask for a file: what was kept for it is let go. With
+                // one the promises stay until they are asked for, which is after this.
+                pane.finder_drag_ended(session, operation);
+                if !done && let Some(drag) = self.ivars().drag {
+                    pane.forget_drag(drag);
+                }
                 pane.carry_ended(done);
             }
         }
@@ -230,9 +386,20 @@ define_class!(
 );
 
 impl CarrySource {
-    fn new(mtm: MainThreadMarker, carry: Carry, pane: &TerminalPane) -> Retained<Self> {
+    fn new(
+        mtm: MainThreadMarker,
+        carry: Carry,
+        pane: &TerminalPane,
+        outside: bool,
+        drag: Option<u64>,
+    ) -> Retained<Self> {
         let pane = Weak::from_retained(&pane.retain());
-        let this = Self::alloc(mtm).set_ivars(SourceIvars { carry, pane });
+        let this = Self::alloc(mtm).set_ivars(SourceIvars {
+            carry,
+            pane,
+            outside,
+            drag,
+        });
         // SAFETY: NSObject's init takes no arguments and the ivars are set.
         unsafe { msg_send![super(this), init] }
     }
@@ -258,6 +425,24 @@ pub(crate) fn taken(info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<Carry> 
     (word == kind_word(carry)).then(|| carry.clone())
 }
 
+/// A terminal pane took (or turned away) the drag `info`: it has no use of the files the drag
+/// promised, and nobody else will ask for them (a drop is taken by one destination), so the pane
+/// lets go of what it kept for them. The drag's end does it for a drag nothing took; a drop in a
+/// terminal pane is ended with an operation, and without this its promises would be kept as long
+/// as the pane is.
+pub(crate) fn release(info: &ProtocolObject<dyn NSDraggingInfo>) {
+    let Some(source) = info
+        .draggingSource()
+        .and_then(|source| source.downcast::<CarrySource>().ok())
+    else {
+        return;
+    };
+    let ivars = source.ivars();
+    if let (Some(drag), Some(pane)) = (ivars.drag, ivars.pane.load()) {
+        pane.forget_drag(drag);
+    }
+}
+
 /// Begins the system's drag of `out` from `view`, under the pointer the event being handled reports:
 /// the drive said it in the `input` of a left drag, and a session is begun with that event alone.
 /// `false` where it cannot be begun (the event is not the person's left drag, the pane has no
@@ -272,21 +457,24 @@ pub(crate) fn begin(pane: &TerminalPane, out: &CarryOut, look: Look) -> bool {
         return false;
     }
     let carry = out.carry.clone();
-    let words = carry.words().to_owned();
-    let item = NSPasteboardItem::new();
-    // SAFETY: AppKit's pasteboard type constants (extern statics).
-    unsafe {
-        item.setString_forType(&NSString::from_str(&words), NSPasteboardTypeString);
-        if let Some(url) = &carry.url {
-            item.setString_forType(&NSString::from_str(url), NSPasteboardTypeURL);
-        }
-    }
-    item.setString_forType(&NSString::from_str(kind_word(&carry)), carry_type());
-    let dragged = NSDraggingItem::initWithPasteboardWriter(
-        NSDraggingItem::alloc(),
-        ProtocolObject::from_ref(&*item),
+    // What the drag says of its files is kept now, with the view that says it: an application asks
+    // for them after the drop, and by then the page has ended its own state of the drag. Where it
+    // cannot be kept (no view runs) the files are not promised, and a terminal pane is all that
+    // takes the drag.
+    let kept = pane.keep_drag(out.id, &carry);
+    let names = kept
+        .as_ref()
+        .map_or_else(|| vec![None; carry.files.len()], |(_, names)| names.clone());
+    let offer = offer(&carry, &names);
+    let drag = kept.map(|(drag, _)| drag);
+    let made = writers(
+        &offer,
+        &carry,
+        pane.id(),
+        pane.lookup(),
+        drag.unwrap_or_default(),
     );
-    let (image, size) = card(&words, look);
+    let (image, size) = card(&offer.shown(&carry), look);
     let at = view.convertPoint_fromView(event.locationInWindow(), None);
     let y = if view.isFlipped() {
         at.y + CARD_OFFSET
@@ -294,15 +482,29 @@ pub(crate) fn begin(pane: &TerminalPane, out: &CarryOut, look: Look) -> bool {
         at.y - CARD_OFFSET - size.height
     };
     let frame = NSRect::new(NSPoint::new(at.x + CARD_OFFSET, y), size);
-    // SAFETY: an `NSImage` is a documented dragging frame content.
-    unsafe { dragged.setDraggingFrame_contents(frame, Some(image.as_ref())) };
-    let source = CarrySource::new(mtm, carry, pane);
+    // The card is the first item's picture; the others stand in the same place with none, so that
+    // the system counts them and shows the one card.
+    let dragged: Vec<Retained<NSDraggingItem>> = made
+        .items
+        .iter()
+        .enumerate()
+        .map(|(number, writer)| {
+            let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer);
+            // SAFETY: an `NSImage` (or nothing) is a documented dragging frame content.
+            unsafe {
+                item.setDraggingFrame_contents(frame, (number == 0).then_some(image.as_ref()));
+            }
+            item
+        })
+        .collect();
+    let source = CarrySource::new(mtm, carry, pane, offer.goes_out(), drag);
     SOURCE.with_borrow_mut(|held| *held = Some(source.clone()));
     let session = view.beginDraggingSessionWithItems_event_source(
-        &NSArray::from_retained_slice(&[dragged]),
+        &NSArray::from_retained_slice(&dragged),
         &event,
         ProtocolObject::from_ref(&*source),
     );
+    pane.carry_promised(&session, made.delegates);
     session.setAnimatesToStartingPositionsOnCancelOrFail(false);
     true
 }
@@ -396,5 +598,158 @@ mod tests {
             some.width > few.width && some.width < many.width,
             "{some:?}"
         );
+    }
+
+    fn nobody(_: MainThreadMarker, _: u64) -> Option<Retained<TerminalPane>> {
+        None
+    }
+
+    fn files_carry(names: &[(&str, Option<&str>)]) -> Carry {
+        let mut carry = Carry::path("/tmp/a b");
+        carry.files = names
+            .iter()
+            .map(
+                |(name, media_type)| bt_shell_common::native_view::CarryFile {
+                    name: (*name).to_owned(),
+                    size: 3,
+                    media_type: media_type.map(str::to_owned),
+                },
+            )
+            .collect();
+        carry
+    }
+
+    /// What a drag puts on a pasteboard the system's way (`writeObjects:`), and what another
+    /// application would read of it.
+    fn written(carry: &Carry) -> (Retained<NSPasteboard>, Offer) {
+        let names = bt_shell_common::native_view::dropped_names(&carry.files);
+        let offer = offer(carry, &names);
+        let made = writers(&offer, carry, 1, nobody, 7);
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        board.clearContents();
+        assert!(board.writeObjects(&NSArray::from_retained_slice(&made.items)));
+        // The delegates are the pane's to keep: they live as long as the test reads the board.
+        std::mem::forget(made.delegates);
+        (board, offer)
+    }
+
+    fn types_of(board: &NSPasteboard) -> Vec<String> {
+        board
+            .types()
+            .map(|types| types.iter().map(|kind| kind.to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Files are what another application is handed, one promise each, and never the words: an
+    /// application handed both makes a snippet of the words (what a path dropped on Finder was).
+    /// The kind is on the board once however many files there are, because the board's string of
+    /// a type is every item's put together and the kind is one word.
+    #[test]
+    fn a_carry_that_says_files_is_handed_to_other_applications_as_promises_and_never_as_words() {
+        let carry = files_carry(&[("a.txt", Some("text/plain")), ("b.png", Some("image/png"))]);
+        let (board, offer) = written(&carry);
+        assert!(offer.goes_out());
+        let types = types_of(&board);
+        for words in ["public.utf8-plain-text", "public.url", "public.file-url"] {
+            assert!(
+                !types.iter().any(|kind| kind == words),
+                "{words}: {types:?}"
+            );
+        }
+        assert!(
+            types.iter().any(|kind| kind == "dev.bateri.carry"),
+            "a terminal pane takes the drag by it: {types:?}"
+        );
+        assert!(
+            types.iter().any(|kind| kind.contains("promise")),
+            "the promises themselves: {types:?}"
+        );
+        assert_eq!(board.pasteboardItems().map(|items| items.len()), Some(2));
+        assert_eq!(
+            board
+                .stringForType(carry_type())
+                .map(|kind| kind.to_string()),
+            Some("path".to_owned()),
+            "one word, whatever the count"
+        );
+    }
+
+    #[test]
+    fn a_carry_that_says_no_files_is_handed_as_its_words_and_its_address() {
+        let mut carry = Carry::text("ACM-412 Fix the login redirect");
+        carry.url = Some("https://linear.app/acm/issue/412".to_owned());
+        let (board, offer) = written(&carry);
+        assert!(offer.goes_out());
+        let types = types_of(&board);
+        assert!(
+            types.iter().any(|kind| kind == "public.utf8-plain-text"),
+            "{types:?}"
+        );
+        assert!(types.iter().any(|kind| kind == "public.url"), "{types:?}");
+        // SAFETY: AppKit's pasteboard type constant (an extern static).
+        let words = board.stringForType(unsafe { NSPasteboardTypeString });
+        assert_eq!(
+            words.map(|words| words.to_string()),
+            Some("ACM-412 Fix the login redirect".to_owned())
+        );
+        assert_eq!(
+            board
+                .stringForType(carry_type())
+                .map(|kind| kind.to_string()),
+            Some("text".to_owned())
+        );
+    }
+
+    /// A path that says no files is words, as it always was: the host never reads a path, so it is
+    /// not told a folder from a file.
+    #[test]
+    fn a_path_that_says_no_files_is_handed_as_words_as_it_always_was() {
+        let carry = Carry::path("/Users/a/doc.txt");
+        let (board, offer) = written(&carry);
+        assert!(offer.goes_out());
+        let types = types_of(&board);
+        assert!(
+            types.iter().any(|kind| kind == "public.utf8-plain-text"),
+            "{types:?}"
+        );
+        assert_eq!(
+            board
+                .stringForType(carry_type())
+                .map(|kind| kind.to_string()),
+            Some("path".to_owned()),
+            "a terminal pane still escapes it as a dropped file's"
+        );
+    }
+
+    /// A carry that says files none of which can be written has no words to fall back on, and
+    /// no other application is handed anything: a terminal pane takes it.
+    #[test]
+    fn a_carry_whose_files_cannot_be_named_is_for_a_terminal_pane_alone() {
+        let carry = files_carry(&[("..", None)]);
+        let (board, offer) = written(&carry);
+        assert!(!offer.goes_out());
+        assert_eq!(types_of(&board), vec!["dev.bateri.carry".to_owned()]);
+        assert_eq!(
+            operations(offer.goes_out(), NSDraggingContext::OutsideApplication),
+            NSDragOperation::None,
+            "no other application takes it"
+        );
+        assert_eq!(
+            operations(offer.goes_out(), NSDraggingContext::WithinApplication),
+            NSDragOperation::Copy,
+            "a terminal pane does"
+        );
+        assert_eq!(
+            operations(true, NSDraggingContext::OutsideApplication),
+            NSDragOperation::Copy
+        );
+    }
+
+    /// The card shows the names the files will be written under, the same the delegates promise.
+    #[test]
+    fn the_card_shows_the_names_the_files_are_promised_under() {
+        let carry = files_carry(&[("a/b/report.pdf", None), ("REPORT.PDF", None)]);
+        let (_, offer) = written(&carry);
+        assert_eq!(offer.shown(&carry), "report.pdf, REPORT 2.PDF");
     }
 }

@@ -41,6 +41,7 @@ use bt_gpu::{
 };
 
 pub mod ax;
+mod carried;
 mod containers;
 mod files;
 mod inspector;
@@ -48,11 +49,13 @@ mod look;
 mod page;
 #[cfg(test)]
 mod pane_tests;
+mod places;
 mod surfaces;
 mod transfers;
+pub use carried::{Drags, Offer, Promise, Refusal, Wanted, dropped_names, offer};
 pub use files::{
-    DropWay, FILE_SCHEME, GivenFile, Outcomes, Quarantine, ViewFiles, drop_way, entries_given,
-    place_saved,
+    DropWay, FILE_SCHEME, GivenFile, Outcomes, Quarantine, ViewFiles, Watch, drop_way,
+    entries_given, give_up_place, place_dropped, place_saved,
 };
 pub use inspector::{Asked, Inspect, Responder, Subject, Target, inspect, inspector_page, tell};
 pub use look::{LookSlot, caret_width_pt, terminal_look};
@@ -66,13 +69,14 @@ pub use pencere_drive::{
 };
 pub use pencere_sandbox::{Assets, Fault, ImageLimits, ModuleLimits, Script, sounds};
 use pencere_sandbox::{FigureKey, Images, draw_figure, figure_key};
+pub use places::{Ending, Settle};
 // What a page asks of the trackpad's motor and of the speaker, and the kit's ready patterns and
 // sounds: the host plays them, and the shell has no other way to name these types.
 pub use pencere_view::{
     Accessible, AccessibleRole, Action, Bars, BrowserAsk, BrowserSlot, BrowserState, Button, Carry,
-    Command, Cursor, FieldKind, FieldState, FileEntry, FileSource, Fill, GesturePhase, Id, Input,
-    Key, KeyConvention, Keyboard, Menu, MenuEntry, Mods, Panel, Payload, Phase, Point, Rect, Role,
-    Saving, Shortcut, Sort, State, TerminalLook, WallTime, copy_key, go_refusal,
+    CarryFile, Command, Cursor, FieldKind, FieldState, FileEntry, FileSource, Fill, GesturePhase,
+    Id, Input, Key, KeyConvention, Keyboard, Menu, MenuEntry, Mods, Panel, Payload, Phase, Point,
+    Rect, Role, Saving, Shortcut, Sort, State, TerminalLook, WallTime, copy_key, go_refusal,
 };
 use pencere_view::{
     Clip, Color, DrawList, Figure, Measure, Metrics, Paint, Picture, Quad, Run, Source,

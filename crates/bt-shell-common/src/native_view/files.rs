@@ -34,10 +34,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::SystemTime;
 
 use bt_core::Session;
-use bt_core::pencere::{FetchError, FileError, FileGrant, StageError};
+use bt_core::pencere::{FetchError, FileError, FileGrant, StageError, ViewId};
 use pencere_sandbox::ImageLimits;
 use pencere_view::{FileEntry, Saving};
 
+use super::places::{Ending, Landing, Naming, Place, Settle};
 use super::transfers::{Ground, Transfers, Waits};
 use crate::stage::Way;
 
@@ -133,13 +134,25 @@ impl GivenFile {
     }
 }
 
+/// How the program is doing with a place an application waits on ([`ViewFiles::watch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Watch {
+    /// The place is over or named, or is none an application waits on: nothing to watch.
+    Over,
+    /// The program has sent something (the count of what it has begun): look again later.
+    Moving(u64),
+    /// The program has sent nothing since the last look.
+    Stalled,
+}
+
 /// What a handle names.
 #[derive(Clone)]
 pub(super) enum Row {
     /// A file the person gave.
     Given(GivenFile),
-    /// A place the person chose to save in.
-    Save(PathBuf),
+    /// A place to save in: the person's choice in the Save panel, or the place an application
+    /// asked for of a drag out of the view.
+    Save(Place),
 }
 
 enum Job {
@@ -261,7 +274,68 @@ impl ViewFiles {
     /// `handle` names the place `target` the person chose in the Save panel. To be called before
     /// the handle is told to the page.
     pub fn keep_save(&self, handle: &str, target: PathBuf) {
-        lock(&self.table).insert(handle.to_owned(), Row::Save(target));
+        lock(&self.table).insert(handle.to_owned(), Row::Save(Place::chosen(target)));
+    }
+
+    /// `handle` names the place `target` where an application the person let a drag out of the view
+    /// go on asked for a file of `size` bytes, and `settle` is the promise that file keeps: the
+    /// program writes to it as it writes to the place of the Save panel, but the file is named only
+    /// if it is `size` long, only while the place is wanted and never over a file that is there.
+    /// To be called before the handle is told to the page.
+    pub fn keep_dropped(&self, handle: &str, target: PathBuf, size: u64, settle: Settle) {
+        let place = Place::asked(target, Landing::new(size, settle));
+        lock(&self.table).insert(handle.to_owned(), Row::Save(place));
+    }
+
+    /// The place of an application's promise `handle` names, if it names one.
+    fn landing(&self, handle: &str) -> Option<Arc<Landing>> {
+        match lock(&self.table).get(handle)? {
+            Row::Save(place) => place.landing.clone(),
+            Row::Given(_) => None,
+        }
+    }
+
+    /// The place `handle` names, an application's promise, is given up with `ending`, and what the
+    /// program had sent for it is thrown away. `None` where `handle` names no such place or it is
+    /// over already or its file has its name (the promise is kept: it cannot be given up); else
+    /// the fetches that were under way for it, stopped, which the session is to be told ended
+    /// ([`give_up_place`] does it, after it has said the place is given up).
+    pub fn stop_place(&self, handle: &str, ending: Ending) -> Option<Vec<u32>> {
+        let landing = self.landing(handle)?;
+        if !landing.close(ending) {
+            return None;
+        }
+        lock(&self.parts).remove(handle);
+        Some(self.transfers.stop_handle(handle))
+    }
+
+    /// How the program is doing with the place `handle` names, which an application waits on: the
+    /// terminal looks again every so often, with the count it was told last (`seen`, 0 at first).
+    /// It has written something since, or a fetch is under way (a fetch is as patient as its own
+    /// waits make it), or it has not.
+    #[must_use]
+    pub fn watch(&self, handle: &str, seen: u64) -> Watch {
+        let Some(touches) = self.landing(handle).and_then(|landing| landing.touches()) else {
+            return Watch::Over;
+        };
+        if touches != seen || self.transfers.fetching(handle) {
+            Watch::Moving(touches)
+        } else {
+            Watch::Stalled
+        }
+    }
+
+    /// Every place an application's promise is waiting on is given up (the view ended or the pane
+    /// closes): the promises are cancelled and what was written for them is thrown away.
+    pub fn end_places(&self) {
+        let waiting: Vec<String> = lock(&self.table)
+            .iter()
+            .filter(|(_, row)| matches!(row, Row::Save(place) if place.landing.is_some()))
+            .map(|(handle, _)| handle.clone())
+            .collect();
+        for handle in waiting {
+            self.stop_place(&handle, Ending::Cancelled);
+        }
     }
 
     /// The file `handle` names, if it names a file the person gave.
@@ -413,6 +487,9 @@ impl ViewFiles {
 impl Drop for ViewFiles {
     fn drop(&mut self) {
         self.transfers.end_all();
+        // The applications that were promised files hear that none are coming, now and not when
+        // the last reference to the table goes.
+        self.end_places();
         if let Some(folder) = lock(&self.scratch).take() {
             let _ = fs::remove_dir_all(folder);
         }
@@ -516,6 +593,55 @@ pub fn place_saved(session: &Session, files: &ViewFiles, target: PathBuf) -> Opt
     Some(Saving { handle, name })
 }
 
+/// The place an application asked for of a drag out of the view, as the page is told of it: the
+/// handle the session made of the file called `name` that the view `view` (as the session said it
+/// when the drag began) said the drag carried, noted in `files` before the page hears of it, with
+/// the name the terminal gives the file. `target` is where the application asked for it to be
+/// written, `size` the length the view said, and `settle` the promise the file keeps when it is
+/// named.
+///
+/// `None` where there is no place: the view that carried the file is not the one that runs (a
+/// place made for another view's drag would have the running view's program write the earlier one's
+/// file), or nothing is left of the name. The promise is then ended: failed, in words the person
+/// can read.
+pub fn place_dropped(
+    session: &Session,
+    files: &ViewFiles,
+    view: ViewId,
+    name: &str,
+    target: PathBuf,
+    size: u64,
+    settle: Settle,
+) -> Option<Saving> {
+    let Some(dropped) = session.grant_dropped(view, name) else {
+        settle.end(Ending::Failed(
+            "The view that carried the file has ended.".to_owned(),
+        ));
+        return None;
+    };
+    files.keep_dropped(&dropped.handle, target, size, settle);
+    Some(Saving {
+        handle: dropped.handle,
+        name: dropped.name,
+    })
+}
+
+/// The terminal gives up the place `handle` names, which an application asked for (the promise ends
+/// as `ending` says, with nothing written left): the session is told first, so that the program is
+/// refused what it sends for it and told `cancelled` for a fetch that was under way, and then the
+/// fetches that were under way are answered. `false` where the place is over already or its file
+/// has its name: the promise is kept and the place is not given up.
+pub fn give_up_place(session: &Session, files: &ViewFiles, handle: &str, ending: Ending) -> bool {
+    let Some(fetches) = files.stop_place(handle, ending) else {
+        return false;
+    };
+    session.abandon_save(handle);
+    for fetch in fetches {
+        session.fetched(fetch, Err(FetchError::Io));
+    }
+    true
+}
+
 /// The thread that does the jobs, in the order they came. It ends when the pane's files are
 /// dropped, after the jobs that are in its queue, and deletes the parts that were not finished.
 struct Worker {
@@ -553,15 +679,39 @@ impl Worker {
                     end,
                 } => {
                     let result = self.write(&handle, offset, &bytes, end);
-                    if result.is_err() {
+                    if let Err(error) = result {
                         lock(&self.parts).remove(&handle);
+                        self.fail_place(&handle, error);
                     }
                     self.outcomes.file_written(write, result);
                 }
                 Job::Abort { handle } => {
                     lock(&self.parts).remove(&handle);
+                    // Whoever asked for the file has no file coming.
+                    if let Some(landing) = self.landing(&handle) {
+                        landing.close(Ending::Cancelled);
+                    }
                 }
             }
+        }
+    }
+
+    /// The place of an application's promise `handle` names, if it names one.
+    fn landing(&self, handle: &str) -> Option<Arc<Landing>> {
+        match lock(&self.table).get(handle)? {
+            Row::Save(place) => place.landing.clone(),
+            Row::Given(_) => None,
+        }
+    }
+
+    /// A write that failed ends the promise of the application that asked for the file, if there
+    /// is one: the program is told it failed and cannot send the file again.
+    fn fail_place(&self, handle: &str, error: FileError) {
+        if let Some(landing) = self.landing(handle) {
+            landing.close(Ending::Failed(match error {
+                FileError::Space => "The disk is full on this Mac.".to_owned(),
+                _ => "The file could not be written.".to_owned(),
+            }));
         }
     }
 
@@ -572,15 +722,23 @@ impl Worker {
         bytes: &[u8],
         end: bool,
     ) -> Result<(), FileError> {
-        let target = match lock(&self.table).get(handle) {
-            Some(Row::Save(target)) => target.clone(),
+        let place = match lock(&self.table).get(handle) {
+            Some(Row::Save(place)) => place.clone(),
             _ => return Err(FileError::Io),
         };
+        // What the program sends once the place is over is refused.
+        if place
+            .landing
+            .as_ref()
+            .is_some_and(|landing| !landing.begin())
+        {
+            return Err(FileError::Io);
+        }
         let mut parts = lock(&self.parts);
         if offset == 0 && !parts.contains_key(handle) {
             parts.insert(
                 handle.to_owned(),
-                Part::create(&target, handle).map_err(write_error)?,
+                Part::create(&place.target, handle).map_err(write_error)?,
             );
         }
         let part = parts.get_mut(handle).ok_or(FileError::Io)?;
@@ -592,8 +750,12 @@ impl Worker {
         part.file.write_all_at(bytes, offset).map_err(write_error)?;
         part.length = part.length.saturating_add(bytes.len() as u64);
         if end && let Some(part) = parts.remove(handle) {
-            part.keep(&target).map_err(write_error)?;
-            (self.quarantine)(&target);
+            place
+                .keep(part, &self.quarantine)
+                .map_err(|error| match error {
+                    Naming::Io(error) => write_error(error),
+                    Naming::Size | Naming::Over => FileError::Io,
+                })?;
         }
         Ok(())
     }
@@ -651,7 +813,8 @@ impl Part {
         })
     }
 
-    /// Gives the part the name of its place.
+    /// Gives the part the name of its place; what is there is replaced (the person chose the
+    /// place and was asked about replacing).
     pub(super) fn keep(mut self, target: &Path) -> io::Result<()> {
         self.file.sync_all()?;
         fs::rename(&self.path, target)?;
@@ -659,6 +822,52 @@ impl Part {
         self.kept = true;
         Ok(())
     }
+
+    /// Gives the part the name of its place if nothing is at that name: a file that is there is
+    /// never replaced (`AlreadyExists`).
+    pub(super) fn keep_new(mut self, target: &Path) -> io::Result<()> {
+        self.file.sync_all()?;
+        rename_new(&self.path, target)?;
+        self.kept = true;
+        Ok(())
+    }
+}
+
+/// Renames `from` to `to` only if nothing is at `to`, as one step: another process that puts a file
+/// there between a look and a rename is not replaced either. Where the file system cannot do that
+/// (it has no such rename) a hard link, which fails where the name is taken, and then the part's
+/// own name is let go.
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let from_c = CString::new(from.as_os_str().as_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let to_c = CString::new(to.as_os_str().as_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: two NUL-terminated paths that live through the call.
+        let done = unsafe { libc::renamex_np(from_c.as_ptr(), to_c.as_ptr(), libc::RENAME_EXCL) };
+        if done == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        // Not every file system has the rename; the others have said what they think.
+        if !matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL)
+        ) {
+            return Err(error);
+        }
+    }
+    rename_new_by_link(from, to)
+}
+
+/// [`rename_new`] by a hard link, which fails where the name is taken, and then the part's own name
+/// is let go.
+pub(super) fn rename_new_by_link(from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)?;
+    fs::remove_file(from)
 }
 
 impl Drop for Part {
@@ -1136,5 +1345,260 @@ mod tests {
         fs::write(dir.join("f"), b"abc").unwrap();
         let source = GivenFile::of(&dir.join("f")).unwrap();
         assert_eq!(source.size, 3);
+    }
+
+    // --- The place an application asked for of a drag out of a view ---------------------------
+
+    /// How the promises ended, in order, on a channel.
+    fn settle() -> (Settle, Receiver<Ending>) {
+        let (sender, receiver) = mpsc::channel();
+        let settle = Settle::new(move |ending| {
+            let _ = sender.send(ending);
+        });
+        (settle, receiver)
+    }
+
+    fn ended(receiver: &Receiver<Ending>) -> Ending {
+        receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the promise ended")
+    }
+
+    fn no_more(receiver: &Receiver<Ending>) {
+        // Nothing more comes: not on a channel whose sender went with the promise, either.
+        assert!(
+            receiver.recv_timeout(Duration::from_millis(50)).is_err(),
+            "a promise ends once"
+        );
+    }
+
+    /// A place an application asked for, `size` bytes long, under `name`.
+    fn dropped(files: &ViewFiles, dir: &Dir, name: &str, size: u64) -> (String, Receiver<Ending>) {
+        let handle = format!("{:032x}", 0xd0d0_0000 + name.len());
+        let (settle, receiver) = settle();
+        files.keep_dropped(&handle, dir.join(name), size, settle);
+        (handle, receiver)
+    }
+
+    fn parts(dir: &Dir) -> usize {
+        fs::read_dir(&dir.0)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(PART_SUFFIX)
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_place_an_application_asked_for_is_named_once_and_the_promise_is_kept_then() {
+        let dir = Dir::new("dropped");
+        let (files, receiver, marked) = files();
+        let (handle, ending) = dropped(&files, &dir, "report.pdf", 12);
+        files.write(1, &handle, 0, b"hello, ".to_vec(), false);
+        assert_eq!(told(&receiver), Told::Written(1, Ok(())));
+        assert!(
+            !dir.join("report.pdf").exists() && parts(&dir) == 1,
+            "a part, until the last is in"
+        );
+        no_more(&ending);
+        files.write(2, &handle, 7, b"world".to_vec(), true);
+        assert_eq!(told(&receiver), Told::Written(2, Ok(())));
+        assert_eq!(fs::read(dir.join("report.pdf")).unwrap(), b"hello, world");
+        assert_eq!(parts(&dir), 0);
+        assert_eq!(ended(&ending), Ending::Done);
+        assert_eq!(*lock(&marked), vec![dir.join("report.pdf")]);
+        // It is named and kept: it cannot be given up now, and nothing ends it twice.
+        assert_eq!(files.stop_place(&handle, Ending::Cancelled), None);
+        assert_eq!(files.watch(&handle, 0), Watch::Over);
+        drop(files);
+        no_more(&ending);
+    }
+
+    #[test]
+    fn a_file_that_is_where_the_place_is_is_never_replaced() {
+        let dir = Dir::new("exists");
+        let (files, receiver, marked) = files();
+        fs::write(dir.join("report.pdf"), b"the one the person had").unwrap();
+        let (handle, ending) = dropped(&files, &dir, "report.pdf", 3);
+        files.write(1, &handle, 0, b"new".to_vec(), true);
+        assert_eq!(told(&receiver), Told::Written(1, Err(FileError::Io)));
+        assert_eq!(
+            fs::read(dir.join("report.pdf")).unwrap(),
+            b"the one the person had"
+        );
+        assert_eq!(parts(&dir), 0, "no part is left");
+        assert!(lock(&marked).is_empty(), "no file of ours to mark");
+        match ended(&ending) {
+            Ending::Failed(reason) => assert!(reason.contains("report.pdf"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        // The place is over: what the program sends after is refused, not written.
+        files.write(2, &handle, 0, b"again".to_vec(), true);
+        assert_eq!(told(&receiver), Told::Written(2, Err(FileError::Io)));
+        assert_eq!(parts(&dir), 0);
+        // A place the person chose in the Save panel is replaced, as the person was asked.
+        let chosen = save(&files, &dir, "chosen.txt");
+        fs::write(dir.join("chosen.txt"), b"old").unwrap();
+        files.write(3, &chosen, 0, b"new".to_vec(), true);
+        assert_eq!(told(&receiver), Told::Written(3, Ok(())));
+        assert_eq!(fs::read(dir.join("chosen.txt")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_file_that_is_not_as_long_as_the_view_said_is_not_named() {
+        let dir = Dir::new("size");
+        let (files, receiver, _) = files();
+        let (short, short_ending) = dropped(&files, &dir, "short.bin", 10);
+        files.write(1, &short, 0, b"12345".to_vec(), true);
+        assert_eq!(told(&receiver), Told::Written(1, Err(FileError::Io)));
+        assert!(!dir.join("short.bin").exists());
+        assert!(matches!(ended(&short_ending), Ending::Failed(_)));
+        let (long, long_ending) = dropped(&files, &dir, "long.bin", 2);
+        files.write(2, &long, 0, b"12345".to_vec(), true);
+        assert_eq!(told(&receiver), Told::Written(2, Err(FileError::Io)));
+        assert!(!dir.join("long.bin").exists());
+        assert!(matches!(ended(&long_ending), Ending::Failed(_)));
+        assert_eq!(parts(&dir), 0);
+    }
+
+    #[test]
+    fn a_place_given_up_before_it_is_named_is_never_named_and_leaves_no_part() {
+        let dir = Dir::new("given-up");
+        let (files, receiver, marked) = files();
+        let (handle, ending) = dropped(&files, &dir, "a.txt", 4);
+        files.write(1, &handle, 0, b"ha".to_vec(), false);
+        assert_eq!(told(&receiver), Told::Written(1, Ok(())));
+        assert_eq!(parts(&dir), 1);
+        assert_eq!(
+            files.stop_place(&handle, Ending::Cancelled),
+            Some(Vec::new()),
+            "no fetch was under way"
+        );
+        assert_eq!(parts(&dir), 0, "what was written is thrown away at once");
+        assert_eq!(ended(&ending), Ending::Cancelled);
+        // The last of it comes late: the place is not named, whatever the bytes.
+        files.write(2, &handle, 2, b"lf".to_vec(), true);
+        assert_eq!(told(&receiver), Told::Written(2, Err(FileError::Io)));
+        assert!(!dir.join("a.txt").exists());
+        assert_eq!(parts(&dir), 0);
+        assert!(lock(&marked).is_empty());
+        // And it is given up once.
+        assert_eq!(files.stop_place(&handle, Ending::Cancelled), None);
+        no_more(&ending);
+    }
+
+    /// The time a program is given is for a program that sends nothing: one that goes on sending
+    /// is not cut off by it, and a place that is over is not watched.
+    #[test]
+    fn a_place_the_program_sends_nothing_for_is_the_only_one_that_stalls() {
+        let dir = Dir::new("idle");
+        let (files, receiver, _) = files();
+        let (handle, ending) = dropped(&files, &dir, "slow.txt", 6);
+        assert_eq!(files.watch(&handle, 0), Watch::Stalled, "nothing was sent");
+        files.write(1, &handle, 0, b"ab".to_vec(), false);
+        assert_eq!(told(&receiver), Told::Written(1, Ok(())));
+        assert_eq!(files.watch(&handle, 0), Watch::Moving(1));
+        assert_eq!(files.watch(&handle, 1), Watch::Stalled, "nothing since");
+        files.write(2, &handle, 2, b"cd".to_vec(), false);
+        assert_eq!(told(&receiver), Told::Written(2, Ok(())));
+        assert_eq!(files.watch(&handle, 1), Watch::Moving(2));
+        // The terminal gives a stalled place up: the promise fails, the part goes.
+        let failed = Ending::Failed("stalled".to_owned());
+        assert_eq!(files.stop_place(&handle, failed.clone()), Some(Vec::new()));
+        assert_eq!(ended(&ending), failed);
+        assert_eq!(parts(&dir), 0);
+        assert_eq!(files.watch(&handle, 2), Watch::Over);
+        // A handle that names no place of an application's is none to watch or give up.
+        let chosen = save(&files, &dir, "chosen.txt");
+        assert_eq!(files.stop_place(&chosen, Ending::Cancelled), None);
+        assert_eq!(files.watch(&chosen, 0), Watch::Over);
+        assert_eq!(files.stop_place(&"9".repeat(32), Ending::Cancelled), None);
+    }
+
+    #[test]
+    fn the_promises_that_wait_are_cancelled_when_the_view_ends_or_the_files_are_let_go() {
+        let dir = Dir::new("cancelled");
+        let (files, receiver, _) = files();
+        let (first, first_ending) = dropped(&files, &dir, "first.txt", 4);
+        let (_second, second_ending) = dropped(&files, &dir, "second.txt!", 4);
+        files.write(1, &first, 0, b"ab".to_vec(), false);
+        assert_eq!(told(&receiver), Told::Written(1, Ok(())));
+        files.end_places();
+        assert_eq!(ended(&first_ending), Ending::Cancelled);
+        assert_eq!(ended(&second_ending), Ending::Cancelled);
+        assert_eq!(parts(&dir), 0);
+        // The files let go of with a place waiting: the promise is cancelled, not left hanging.
+        let (_third, third_ending) = dropped(&files, &dir, "third.txt!!", 4);
+        drop(files);
+        assert_eq!(ended(&third_ending), Ending::Cancelled);
+        no_more(&third_ending);
+    }
+
+    #[test]
+    fn a_session_that_aborts_the_write_of_a_place_ends_its_promise() {
+        let dir = Dir::new("aborted");
+        let (files, receiver, _) = files();
+        let (handle, ending) = dropped(&files, &dir, "a.txt", 4);
+        files.write(1, &handle, 0, b"ab".to_vec(), false);
+        assert_eq!(told(&receiver), Told::Written(1, Ok(())));
+        files.abort(&handle);
+        assert_eq!(ended(&ending), Ending::Cancelled);
+        assert_eq!(parts(&dir), 0);
+    }
+
+    #[test]
+    fn a_promise_never_said_is_cancelled_when_it_is_dropped_and_said_once_when_it_is_said() {
+        let (promise, ending) = settle();
+        drop(promise);
+        assert_eq!(ended(&ending), Ending::Cancelled);
+        no_more(&ending);
+        let (promise, ending) = settle();
+        promise.end(Ending::Failed("no room".to_owned()));
+        assert_eq!(ended(&ending), Ending::Failed("no room".to_owned()));
+        no_more(&ending);
+    }
+
+    /// A file of no bytes is a file (an empty note, a lock file a browser lists): its place is named
+    /// at the program's last write, which carries no bytes.
+    #[test]
+    fn a_file_of_no_bytes_is_written_and_named_like_any_other() {
+        let dir = Dir::new("empty");
+        let (files, receiver, marked) = files();
+        let (handle, ending) = dropped(&files, &dir, "empty.txt", 0);
+        files.write(1, &handle, 0, Vec::new(), true);
+        assert_eq!(told(&receiver), Told::Written(1, Ok(())));
+        assert_eq!(fs::read(dir.join("empty.txt")).unwrap(), b"");
+        assert_eq!(ended(&ending), Ending::Done);
+        assert_eq!(*lock(&marked), vec![dir.join("empty.txt")]);
+        assert_eq!(parts(&dir), 0);
+        // And one that is said to have no bytes is not named by a write that has some.
+        let (handle, ending) = dropped(&files, &dir, "not-empty.txt", 0);
+        files.write(2, &handle, 0, b"x".to_vec(), true);
+        assert_eq!(told(&receiver), Told::Written(2, Err(FileError::Io)));
+        assert!(!dir.join("not-empty.txt").exists());
+        assert!(matches!(ended(&ending), Ending::Failed(_)));
+    }
+
+    #[test]
+    fn a_place_with_the_longest_name_an_application_asked_for_is_written_to() {
+        let dir = Dir::new("dropped-long");
+        let (files, receiver, _) = files();
+        let name = format!("{}.txt", "é".repeat(125));
+        assert!(name.len() <= NAME_MAX);
+        let (handle, ending) = dropped(&files, &dir, &name, 4);
+        files.write(1, &handle, 0, b"long".to_vec(), true);
+        assert_eq!(told(&receiver), Told::Written(1, Ok(())));
+        assert_eq!(fs::read(dir.join(&name)).unwrap(), b"long");
+        assert_eq!(ended(&ending), Ending::Done);
+        let part = part_path(&dir.join(&name), &handle).unwrap();
+        assert!(part.file_name().unwrap().len() <= NAME_MAX);
+        // The handle is in the part's name: two places under one name do not share a part.
+        let other = "f".repeat(32);
+        assert_ne!(part, part_path(&dir.join(&name), &other).unwrap());
     }
 }

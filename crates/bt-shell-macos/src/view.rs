@@ -2354,8 +2354,13 @@ define_class!(
         fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
             match crate::carry::taken(sender) {
                 // bateri's own carry first, then files: the one rule of the order. An address that
-                // is no file goes to a page, or nowhere.
-                Some(carry) => self.take_carry(&carry),
+                // is no file goes to a page, or nowhere. The files it promised are of no use to a
+                // terminal pane, and nobody else will ask for them: they are let go of.
+                Some(carry) => {
+                    let taken = self.take_carry(&carry);
+                    crate::carry::release(sender);
+                    taken
+                }
                 None => match self.drop_address(sender) {
                     Some(taken) => taken,
                     None => self.drop_files(sender),
@@ -4574,6 +4579,12 @@ mod tests {
         let perform = body("        fn perform_drag_operation(", "\n        }\n");
         assert!(
             perform.find("crate::carry::taken(sender)") < perform.find("self.drop_files(sender)")
+        );
+        // The files a carry promised are let go of where a terminal pane took the drop: nobody
+        // will ask for them, and the drop ended with an operation.
+        assert!(
+            perform.contains("crate::carry::release(sender)"),
+            "{perform}"
         );
         // A web address that is no file goes to a page of the kit (`link_dropped`) and nowhere
         // else: not typed or pasted into a terminal, not uploaded; and it is looked at before
