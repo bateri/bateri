@@ -583,6 +583,7 @@ fn only_what_shows_of_an_element_is_boxed() {
             hidden,
             overlay: false,
             exiting: false,
+            opacity: 1.0,
             parent: None,
             placing: None,
             accessible: Vec::new(),

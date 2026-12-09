@@ -17,6 +17,7 @@ of every installed copy. A version without a section is not released.
 - **`bateri ls` shows what each program is doing** (working, waiting for you, done). At the `full` level it also lists your other machines' terminals, such as `p1@rasp`.
 - **`bateri events`** tells a program what changes in bateri as it happens: windows, tabs, panes, where the keyboard is, and what the program in a terminal reports.
 - **Programs can offer more ways to pick and move things.** A program's lists and trees can now mark a range with shift, let you drag a row onto another (a file onto a folder, say), and show items as large tiles that wrap with the width of the pane.
+- **Dragging in a program's view shows what you drag.** A card with the names follows the pointer, the rows you drag fade, a plus shows a copy when you hold Option, and a long list scrolls as you near its edge.
 
 ### Changed
 
