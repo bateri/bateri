@@ -214,7 +214,12 @@ impl Place {
             quarantine(&self.target);
             return Ok(());
         };
-        match landing.name(part, &self.target) {
+        // The file is made durable before the place is looked at under its lock, which a big file takes a while to be.
+        let named = match part.sync() {
+            Ok(()) => landing.name(part, &self.target),
+            Err(error) => Err(Naming::Io(error)),
+        };
+        match named {
             Ok(()) => {
                 quarantine(&self.target);
                 landing.say(Ending::Done);
@@ -364,14 +369,38 @@ mod tests {
     /// taken is not replaced there either.
     #[test]
     fn the_name_that_is_taken_is_never_replaced_by_the_fallback_either() {
+        use super::super::files::{link_rename, rename_new_through};
         let dir = Dir::new("link");
         let (from, to) = (dir.0.join("from"), dir.0.join("to"));
         fs::write(&from, b"new").expect("a file");
         fs::write(&to, b"old").expect("a file");
-        assert!(super::super::files::rename_new_by_link(&from, &to).is_err());
+        assert!(rename_new_through(&from, &to, &[link_rename]).is_err());
         assert_eq!(fs::read(&to).expect("the file"), b"old");
         fs::remove_file(&to).expect("removed");
-        super::super::files::rename_new_by_link(&from, &to).expect("a free name");
+        rename_new_through(&from, &to, &[link_rename]).expect("a free name");
+        assert_eq!(fs::read(&to).expect("the file"), b"new");
+        assert!(!from.exists());
+    }
+
+    /// A disk that has neither (FAT, exFAT and some shares do not link) is given a name by reserving
+    /// it with a file of its own, which fails where the name is taken.
+    #[test]
+    fn a_disk_with_no_exclusive_rename_and_no_link_names_the_file_by_reserving_the_name() {
+        use super::super::files::rename_new_through;
+        fn unsupported(_: &Path, _: &Path) -> io::Result<bool> {
+            Ok(false)
+        }
+        let dir = Dir::new("reserve");
+        let (from, to) = (dir.0.join("from"), dir.0.join("to"));
+        fs::write(&from, b"new").expect("a file");
+        fs::write(&to, b"old").expect("a file");
+        let taken = rename_new_through(&from, &to, &[unsupported, unsupported])
+            .expect_err("a name that is taken");
+        assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&to).expect("the file"), b"old");
+        assert!(from.exists(), "the part is the caller's to throw away");
+        fs::remove_file(&to).expect("removed");
+        rename_new_through(&from, &to, &[unsupported, unsupported]).expect("a free name");
         assert_eq!(fs::read(&to).expect("the file"), b"new");
         assert!(!from.exists());
     }

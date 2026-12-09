@@ -214,6 +214,9 @@ impl Refusal {
 pub struct Drags<V = ViewId> {
     next: u64,
     list: Vec<(u64, Drag<V>)>,
+    /// The drags that were let go of for want of room, which the one who keeps what belongs to them
+    /// (the delegates of the promises) has not been told of yet ([`Self::take_evicted`]).
+    evicted: Vec<u64>,
 }
 
 impl<V> Default for Drags<V> {
@@ -221,6 +224,7 @@ impl<V> Default for Drags<V> {
         Self {
             next: 0,
             list: Vec::new(),
+            evicted: Vec::new(),
         }
     }
 }
@@ -250,9 +254,16 @@ impl<V: Copy> Drags<V> {
             },
         ));
         if self.list.len() > KEPT {
-            self.list.remove(0);
+            let (gone, _) = self.list.remove(0);
+            self.evicted.push(gone);
         }
         (drag, names)
+    }
+
+    /// The drags [`Self::begin`] let go of for want of room since the last time: nobody can ask for
+    /// their files any more, so what is kept for them is let go of too.
+    pub fn take_evicted(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.evicted)
     }
 
     /// An application asks for the file `index` of the drag `drag`: what the terminal kept of it,
@@ -514,5 +525,11 @@ mod tests {
         }
         assert_eq!(drags.len(), KEPT);
         assert_eq!(drags.ask(first, 0), Err(Refusal::Unknown));
+        assert_eq!(
+            drags.take_evicted(),
+            vec![first],
+            "the one that was let go of"
+        );
+        assert!(drags.take_evicted().is_empty(), "told once");
     }
 }

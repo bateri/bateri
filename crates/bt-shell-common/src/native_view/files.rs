@@ -726,15 +726,17 @@ impl Worker {
             Some(Row::Save(place)) => place.clone(),
             _ => return Err(FileError::Io),
         };
-        // What the program sends once the place is over is refused.
-        if place
-            .landing
-            .as_ref()
-            .is_some_and(|landing| !landing.begin())
+        // The parts are locked before the place is asked, so that a place that is given up between the two
+        // does not get a part made for it after its own was thrown away ([`ViewFiles::stop_place`] closes
+        // the place first and then takes the part).
+        let mut parts = lock(&self.parts);
+        // What the program sends once the place is over is refused, and so is more than the file was said
+        // to be: the part is in the person's folder, and a program must not fill the disk through it.
+        if let Some(landing) = &place.landing
+            && (!landing.begin() || offset.saturating_add(bytes.len() as u64) > landing.size())
         {
             return Err(FileError::Io);
         }
-        let mut parts = lock(&self.parts);
         if offset == 0 && !parts.contains_key(handle) {
             parts.insert(
                 handle.to_owned(),
@@ -749,7 +751,12 @@ impl Worker {
         }
         part.file.write_all_at(bytes, offset).map_err(write_error)?;
         part.length = part.length.saturating_add(bytes.len() as u64);
-        if end && let Some(part) = parts.remove(handle) {
+        let finished = if end { parts.remove(handle) } else { None };
+        // The name is given with the parts unlocked: the file is made durable first, which a big file
+        // takes a while to be, and the view that ends or the terminal that looks at the place
+        // ([`ViewFiles::stop_place`], [`ViewFiles::watch`]) is not to wait for it.
+        drop(parts);
+        if let Some(part) = finished {
             place
                 .keep(part, &self.quarantine)
                 .map_err(|error| match error {
@@ -823,51 +830,109 @@ impl Part {
         Ok(())
     }
 
+    /// Makes what was written durable: a name is given to a part that has been through it
+    /// (`Self::keep_new` does not do it, so that the one who names does so with no lock held).
+    pub(super) fn sync(&self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+
     /// Gives the part the name of its place if nothing is at that name: a file that is there is
     /// never replaced (`AlreadyExists`).
     pub(super) fn keep_new(mut self, target: &Path) -> io::Result<()> {
-        self.file.sync_all()?;
         rename_new(&self.path, target)?;
         self.kept = true;
         Ok(())
     }
 }
 
-/// Renames `from` to `to` only if nothing is at `to`, as one step: another process that puts a file
-/// there between a look and a rename is not replaced either. Where the file system cannot do that
-/// (it has no such rename) a hard link, which fails where the name is taken, and then the part's
-/// own name is let go.
+/// One way of giving a file a name that is free: `Ok(true)` where it is done, `Ok(false)` where the file
+/// system cannot do it that way (the next way is tried), the error where the name is taken or the
+/// file could not be named.
+type Step = fn(&Path, &Path) -> io::Result<bool>;
+
+/// Renames `from` to `to` only if nothing is at `to`: a file that is there is never replaced, and
+/// another process that puts one there meanwhile is not replaced either where the file system can
+/// do it as one step. The ways are the rename that fails where the name is taken, a hard link
+/// (which does too), and then the name reserved by a file of its own that the part is renamed over.
 fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    #[cfg(target_vendor = "apple")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let from_c = CString::new(from.as_os_str().as_bytes())
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let to_c = CString::new(to.as_os_str().as_bytes())
-            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        // SAFETY: two NUL-terminated paths that live through the call.
-        let done = unsafe { libc::renamex_np(from_c.as_ptr(), to_c.as_ptr(), libc::RENAME_EXCL) };
-        if done == 0 {
-            return Ok(());
-        }
-        let error = io::Error::last_os_error();
-        // Not every file system has the rename; the others have said what they think.
-        if !matches!(
-            error.raw_os_error(),
-            Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL)
-        ) {
-            return Err(error);
-        }
-    }
-    rename_new_by_link(from, to)
+    rename_new_through(from, to, &[rename_excl, link_rename])
 }
 
-/// [`rename_new`] by a hard link, which fails where the name is taken, and then the part's own name
-/// is let go.
-pub(super) fn rename_new_by_link(from: &Path, to: &Path) -> io::Result<()> {
-    fs::hard_link(from, to)?;
-    fs::remove_file(from)
+/// [`rename_new`] with the ways it may be given: the one that is not allowed by the file system
+/// goes on to the next, and the last way is the reservation.
+pub(super) fn rename_new_through(from: &Path, to: &Path, steps: &[Step]) -> io::Result<()> {
+    for step in steps {
+        if step(from, to)? {
+            return Ok(());
+        }
+    }
+    reserve_rename(from, to)
+}
+
+/// The rename that does not replace (`RENAME_EXCL`, one step in the file system).
+#[cfg(target_vendor = "apple")]
+fn rename_excl(from: &Path, to: &Path) -> io::Result<bool> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let from_c = CString::new(from.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let to_c = CString::new(to.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: two NUL-terminated paths that live through the call.
+    let done = unsafe { libc::renamex_np(from_c.as_ptr(), to_c.as_ptr(), libc::RENAME_EXCL) };
+    if done == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    // Not every file system has the rename; the others have said what they think.
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL)
+    ) {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+/// Where there is no such rename the next way is tried.
+#[cfg(not(target_vendor = "apple"))]
+fn rename_excl(_from: &Path, _to: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// A hard link, which fails where the name is taken, and then the part's own name is let go (it is
+/// the part's to remove again if that fails: the file has its name).
+pub(super) fn link_rename(from: &Path, to: &Path) -> io::Result<bool> {
+    match fs::hard_link(from, to) {
+        Ok(()) => {
+            let _ = fs::remove_file(from);
+            Ok(true)
+        }
+        // A disk with no hard links (FAT, exFAT, some network shares) says so in one of these.
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ENOTSUP | libc::ENOSYS | libc::EPERM)
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The name is reserved by a file of its own, created where nothing is (it fails where the name is
+/// taken), and the part is renamed over it.
+fn reserve_rename(from: &Path, to: &Path) -> io::Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(to)?;
+    fs::rename(from, to).inspect_err(|_| {
+        let _ = fs::remove_file(to);
+    })
 }
 
 impl Drop for Part {
@@ -1374,7 +1439,12 @@ mod tests {
 
     /// A place an application asked for, `size` bytes long, under `name`.
     fn dropped(files: &ViewFiles, dir: &Dir, name: &str, size: u64) -> (String, Receiver<Ending>) {
-        let handle = format!("{:032x}", 0xd0d0_0000 + name.len());
+        // A handle of its own for each, whatever the names' lengths are.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let handle = format!(
+            "{:032x}",
+            0xd0d0_0000 + NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
         let (settle, receiver) = settle();
         files.keep_dropped(&handle, dir.join(name), size, settle);
         (handle, receiver)
@@ -1463,6 +1533,38 @@ mod tests {
         assert_eq!(told(&receiver), Told::Written(2, Err(FileError::Io)));
         assert!(!dir.join("long.bin").exists());
         assert!(matches!(ended(&long_ending), Ending::Failed(_)));
+        assert_eq!(parts(&dir), 0);
+    }
+
+    #[test]
+    fn a_program_that_sends_more_than_the_file_was_said_to_be_is_refused_at_once() {
+        let dir = Dir::new("more");
+        let (files, receiver, _) = files();
+        let (handle, ending) = dropped(&files, &dir, "big.bin", 2);
+        // Not the last write: the disk is not filled while the program goes on.
+        files.write(1, &handle, 0, b"12345".to_vec(), false);
+        assert_eq!(told(&receiver), Told::Written(1, Err(FileError::Io)));
+        assert!(matches!(ended(&ending), Ending::Failed(_)));
+        assert_eq!(parts(&dir), 0, "no part holds what was too much");
+    }
+
+    /// A place that is given up while a write for it waits for the parts is not given a part when the
+    /// write has its turn: the part would be nobody's, in the person's folder, until the view ended.
+    #[test]
+    fn a_write_that_waits_while_its_place_is_given_up_makes_no_part() {
+        let dir = Dir::new("waits");
+        let (files, receiver, _) = files();
+        let (handle, ending) = dropped(&files, &dir, "late.bin", 4);
+        let held = lock(&files.parts);
+        files.write(1, &handle, 0, b"ha".to_vec(), false);
+        std::thread::sleep(Duration::from_millis(200));
+        files
+            .landing(&handle)
+            .expect("a place")
+            .close(Ending::Cancelled);
+        drop(held);
+        assert_eq!(told(&receiver), Told::Written(1, Err(FileError::Io)));
+        assert_eq!(ended(&ending), Ending::Cancelled);
         assert_eq!(parts(&dir), 0);
     }
 

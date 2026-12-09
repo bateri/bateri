@@ -528,12 +528,16 @@ impl TerminalPane {
             return None;
         }
         let view = self.session()?.view_id()?;
-        Some(
-            self.finder_drops()
-                .borrow_mut()
-                .drags
-                .begin(view, element, carry),
-        )
+        let (kept, evicted) = {
+            let mut drops = self.finder_drops().borrow_mut();
+            let kept = drops.drags.begin(view, element, carry);
+            (kept, drops.drags.take_evicted())
+        };
+        // The drags that were let go of for want of room are asked of no more: nor are their delegates kept.
+        for drag in evicted {
+            self.forget_drag(drag);
+        }
+        Some(kept)
     }
 
     /// Nobody will ask for the files of the drag `drag`: it ended with nothing taking it, or a
@@ -618,9 +622,14 @@ impl TerminalPane {
         // The page is told only where the view that carried the file is the one that runs: a
         // view that was begun in its place is not the page that asked for the drag.
         let same = session.view_id() == Some(wanted.view);
+        // Told is told: a page that is up but has no handle to be told by (it is being made) has heard nothing.
+        let heard = std::cell::Cell::new(false);
         let told = same && {
             let (element, index) = (wanted.element, wanted.index);
-            self.page_touch(|page| page.page().delivering(element, index, saving))
+            self.page_touch(|page| {
+                page.page().delivering(element, index, saving);
+                heard.set(true);
+            }) && heard.get()
         };
         let Some(handle) = handle else {
             return;
@@ -1015,8 +1024,9 @@ mod tests {
             "{deliver}"
         );
         assert!(
-            deliver.contains(".delivering(element, index, saving)"),
-            "{deliver}"
+            deliver.contains(".delivering(element, index, saving)")
+                && deliver.contains("heard.get()"),
+            "a page that was not told is not counted as told: {deliver}"
         );
         assert!(
             deliver.contains("give_up_place(session, &files, &handle, Ending::Cancelled)"),

@@ -148,6 +148,7 @@ impl Transfers {
         size: u64,
         pipe: &str,
     ) {
+        let place = handle.clone();
         let started = if stage::is_pipe_name(pipe) {
             match ground.way.clone() {
                 Way::Here(dir) => {
@@ -189,6 +190,9 @@ impl Transfers {
             None
         };
         if started.is_none() {
+            // A fetch that never began ends the place it was for, or the application that asked for the file
+            // waits for it until the program is told it has been silent.
+            end_place(&ground, &place, Some(&Err(FetchError::Io)));
             ground.outcomes.fetched(transfer, Err(FetchError::Io));
         }
     }
@@ -1404,6 +1408,19 @@ exec sh -c "$last"
         rig.files.fetch(3, &"8".repeat(32), 0, 100, PIPE);
         assert_eq!(rig.next(), Told::Fetched(3, Err(FetchError::Io)));
         assert_eq!(rig.left_in_folder(), Vec::<String>::new());
+        assert_eq!(rig.parts(), Vec::<String>::new());
+    }
+
+    /// A fetch that never began is the end of its place: the application that asked for the file is
+    /// told at once, not when the program has been silent long enough.
+    #[test]
+    fn a_fetch_that_never_began_ends_the_promise_of_its_place() {
+        let rig = Rig::new("fetch-not-begun");
+        let (handle, _target, ending) = asked_for(&rig, "out.bin", 100);
+        // A name that is no pipe's is never made a pipe of.
+        rig.files.fetch(1, &handle, 0, 100, "not-a-pipe");
+        assert_eq!(rig.next(), Told::Fetched(1, Err(FetchError::Io)));
+        assert!(matches!(promise_end(&ending), Ending::Failed(_)));
         assert_eq!(rig.parts(), Vec::<String>::new());
     }
 
