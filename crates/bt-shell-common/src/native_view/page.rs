@@ -3014,6 +3014,70 @@ return {
             &place.handle,
             crate::native_view::Ending::Cancelled,
         ));
+        // The name of a place that is taken (a file is at it): the program sends as it did, with
+        // `write` messages and no folder offered, and the file is given the next free name, which
+        // the application hears as the file kept; what was there stays.
+        let (settle, again_end) = promise();
+        let place = crate::native_view::place_dropped(
+            &session,
+            &files,
+            view,
+            "landed.txt",
+            landed.clone(),
+            5,
+            settle,
+        )
+        .expect("a place");
+        let wrote = played.ask(
+            "write",
+            &format!(
+                r#"{{"handle":"{}","offset":0,"text":"again","end":true}}"#,
+                place.handle
+            ),
+        );
+        assert!(!wrote.contains(r#""error""#), "{wrote}");
+        assert_eq!(
+            again_end
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the promise ended"),
+            crate::native_view::Ending::Done
+        );
+        assert_eq!(std::fs::read(&landed).expect("the file"), b"landed");
+        assert_eq!(
+            std::fs::read(dir.join("landed 2.txt")).expect("the file"),
+            b"again"
+        );
+        assert_eq!(parts(&dir), 0);
+        // A file that is not as long as the view said: the program is told on its last write, the
+        // promise fails and nothing is left.
+        let short = dir.join("short.txt");
+        let (settle, short_end) = promise();
+        let place = crate::native_view::place_dropped(
+            &session,
+            &files,
+            view,
+            "short.txt",
+            short.clone(),
+            10,
+            settle,
+        )
+        .expect("a place");
+        let wrote = played.ask(
+            "write",
+            &format!(
+                r#"{{"handle":"{}","offset":0,"text":"12345","end":true}}"#,
+                place.handle
+            ),
+        );
+        assert!(wrote.contains(r#""code":"io""#), "{wrote}");
+        assert!(matches!(
+            short_end
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the promise ended"),
+            crate::native_view::Ending::Failed(_)
+        ));
+        assert!(!short.exists());
+        assert_eq!(parts(&dir), 0);
         // A place the terminal gives up before the program has sent it: the promise is cancelled,
         // and what the program sends after is refused and written nowhere.
         let given_up = dir.join("given-up.txt");
@@ -3445,6 +3509,96 @@ return {
             (1, 0),
             "through the pipe"
         );
+        wait_until("the pipe to be gone", || in_folder().is_empty());
+        assert_eq!(parts(), 0);
+
+        // A file an application asked for of a drag out of the view comes through a pipe too, and
+        // where a file is at its name it is given the next free one: the application hears it is
+        // kept, the program that it is sent, and what was there stays.
+        let view = session.view_id().expect("a view runs");
+        let promise = || {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let settle = crate::native_view::Settle::new(move |ending| {
+                let _ = sender.send(ending);
+            });
+            (settle, receiver)
+        };
+        let ended = |receiver: &std::sync::mpsc::Receiver<crate::native_view::Ending>| {
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the promise ended")
+        };
+        let landing = dir.join("dropped.bin");
+        std::fs::write(&landing, b"the person's own").expect("a file");
+        let (settle, kept) = promise();
+        let place = crate::native_view::place_dropped(
+            &session,
+            &files,
+            view,
+            "dropped.bin",
+            landing.clone(),
+            sent.len() as u64,
+            settle,
+        )
+        .expect("a place");
+        played.call(
+            4,
+            "send",
+            &format!(
+                r#"{{"handle":"{}","from":"{}"}}"#,
+                place.handle,
+                outgoing.display()
+            ),
+        );
+        let answer = played.answer(4);
+        assert!(
+            answer.contains(&format!(r#""size":{}"#, sent.len())),
+            "{answer}"
+        );
+        assert_eq!(ended(&kept), crate::native_view::Ending::Done);
+        assert_eq!(
+            std::fs::read(&landing).expect("the file"),
+            b"the person's own"
+        );
+        assert!(
+            std::fs::read(dir.join("dropped 2.bin")).is_ok_and(|bytes| bytes == sent),
+            "the next free name"
+        );
+        assert_eq!(
+            (played.fetched, played.in_the_stream),
+            (2, 0),
+            "through the pipe"
+        );
+        // A file that is not as long as the view said is told to the program, which is sent no
+        // more of it than a pipe asks for; the promise fails and nothing is left.
+        let (settle, failed) = promise();
+        let short = dir.join("short.bin");
+        let place = crate::native_view::place_dropped(
+            &session,
+            &files,
+            view,
+            "short.bin",
+            short.clone(),
+            sent.len() as u64 + 1,
+            settle,
+        )
+        .expect("a place");
+        played.call(
+            5,
+            "send",
+            &format!(
+                r#"{{"handle":"{}","from":"{}"}}"#,
+                place.handle,
+                outgoing.display()
+            ),
+        );
+        let answer = played.answer(5);
+        assert!(answer.contains(r#""code":"size""#), "{answer}");
+        assert!(matches!(
+            ended(&failed),
+            crate::native_view::Ending::Failed(_)
+        ));
+        assert!(!short.exists());
         wait_until("the pipe to be gone", || in_folder().is_empty());
         assert_eq!(parts(), 0);
 

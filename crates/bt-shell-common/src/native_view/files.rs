@@ -836,9 +836,10 @@ impl Part {
         self.file.sync_all()
     }
 
-    /// Gives the part the name of its place if nothing is at that name: a file that is there is
-    /// never replaced (`AlreadyExists`).
-    pub(super) fn keep_new(mut self, target: &Path) -> io::Result<()> {
+    /// Gives the part the name `target` if nothing is at that name: a file that is there is never
+    /// replaced (`AlreadyExists`), and the part is still the caller's, to give another name or to
+    /// throw away.
+    pub(super) fn keep_new(&mut self, target: &Path) -> io::Result<()> {
         rename_new(&self.path, target)?;
         self.kept = true;
         Ok(())
@@ -1489,34 +1490,65 @@ mod tests {
         no_more(&ending);
     }
 
+    /// A file that is where the place is stays what it was; the file the program sends is given the
+    /// next free name, and the program and the application are told it is there.
     #[test]
-    fn a_file_that_is_where_the_place_is_is_never_replaced() {
+    fn a_file_that_is_where_the_place_is_is_never_replaced_and_the_new_one_takes_the_next_name() {
         let dir = Dir::new("exists");
         let (files, receiver, marked) = files();
         fs::write(dir.join("report.pdf"), b"the one the person had").unwrap();
         let (handle, ending) = dropped(&files, &dir, "report.pdf", 3);
         files.write(1, &handle, 0, b"new".to_vec(), true);
-        assert_eq!(told(&receiver), Told::Written(1, Err(FileError::Io)));
+        assert_eq!(told(&receiver), Told::Written(1, Ok(())));
         assert_eq!(
             fs::read(dir.join("report.pdf")).unwrap(),
             b"the one the person had"
         );
+        assert_eq!(fs::read(dir.join("report 2.pdf")).unwrap(), b"new");
         assert_eq!(parts(&dir), 0, "no part is left");
-        assert!(lock(&marked).is_empty(), "no file of ours to mark");
-        match ended(&ending) {
-            Ending::Failed(reason) => assert!(reason.contains("report.pdf"), "{reason}"),
-            other => panic!("{other:?}"),
-        }
-        // The place is over: what the program sends after is refused, not written.
+        assert_eq!(ended(&ending), Ending::Done);
+        assert_eq!(
+            *lock(&marked),
+            vec![dir.join("report 2.pdf")],
+            "the file of ours is marked, not the one that was there"
+        );
+        // The place is named: what the program sends after is refused, not written.
         files.write(2, &handle, 0, b"again".to_vec(), true);
         assert_eq!(told(&receiver), Told::Written(2, Err(FileError::Io)));
         assert_eq!(parts(&dir), 0);
+        assert!(!dir.join("report 3.pdf").exists());
+        // The next one that is dropped there takes the next name after that.
+        let (handle, ending) = dropped(&files, &dir, "report.pdf", 4);
+        files.write(3, &handle, 0, b"newe".to_vec(), true);
+        assert_eq!(told(&receiver), Told::Written(3, Ok(())));
+        assert_eq!(fs::read(dir.join("report 3.pdf")).unwrap(), b"newe");
+        assert_eq!(ended(&ending), Ending::Done);
         // A place the person chose in the Save panel is replaced, as the person was asked.
         let chosen = save(&files, &dir, "chosen.txt");
         fs::write(dir.join("chosen.txt"), b"old").unwrap();
-        files.write(3, &chosen, 0, b"new".to_vec(), true);
-        assert_eq!(told(&receiver), Told::Written(3, Ok(())));
+        files.write(4, &chosen, 0, b"new".to_vec(), true);
+        assert_eq!(told(&receiver), Told::Written(4, Ok(())));
         assert_eq!(fs::read(dir.join("chosen.txt")).unwrap(), b"new");
+    }
+
+    /// A name that is taken and cannot be numbered (it is the longest a name may be) is the one
+    /// failure of naming after the last byte: the program is told, the promise fails, no part is left
+    /// and what is there stays.
+    #[test]
+    fn a_taken_name_that_cannot_be_numbered_fails_the_promise_and_tells_the_program() {
+        let dir = Dir::new("unnumbered");
+        let (files, receiver, marked) = files();
+        let name = format!("{}.txt", "a".repeat(251));
+        assert!(name.len() <= NAME_MAX);
+        fs::write(dir.join(&name), b"theirs").unwrap();
+        let (handle, ending) = dropped(&files, &dir, &name, 3);
+        files.write(1, &handle, 0, b"new".to_vec(), true);
+        assert_eq!(told(&receiver), Told::Written(1, Err(FileError::Io)));
+        assert!(matches!(ended(&ending), Ending::Failed(_)));
+        assert_eq!(fs::read(dir.join(&name)).unwrap(), b"theirs");
+        assert_eq!(parts(&dir), 0);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        assert!(lock(&marked).is_empty());
     }
 
     #[test]

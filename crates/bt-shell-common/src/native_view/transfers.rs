@@ -1237,10 +1237,33 @@ exec sh -c "$last"
     }
 
     #[test]
-    fn a_file_that_is_at_the_place_is_not_replaced_by_a_fetch_and_the_promise_fails() {
+    fn a_file_that_is_at_the_place_is_not_replaced_by_a_fetch_and_the_new_one_takes_the_next_name()
+    {
         let rig = Rig::new("exists");
         let file = bytes(1000);
         let (handle, target, ending) = asked_for(&rig, "out.bin", file.len() as u64);
+        fs::write(&target, b"the person's own").expect("a file");
+        rig.files.fetch(1, &handle, 0, file.len() as u64, PIPE);
+        assert_eq!(rig.next(), Told::PipeReady(1));
+        let program = fill(&rig, file.clone());
+        assert_eq!(rig.next(), Told::Fetched(1, Ok(file.len() as u64)));
+        program.join().expect("the program");
+        assert_eq!(fs::read(&target).expect("the file"), b"the person's own");
+        let landed = rig.home.join("out 2.bin");
+        assert!(fs::read(&landed).expect("the file") == file);
+        assert_eq!(promise_end(&ending), Ending::Done);
+        assert_eq!(rig.parts(), Vec::<String>::new());
+        assert_eq!(*lock(&rig.marked), [landed]);
+    }
+
+    /// A name that is taken and cannot be numbered (the longest a name may be) is a failure of naming
+    /// after the last byte: the program is told on the pipe's way too, and nothing is left.
+    #[test]
+    fn a_taken_name_that_cannot_be_numbered_is_told_to_the_program_by_a_fetch() {
+        let rig = Rig::new("unnumbered");
+        let file = bytes(1000);
+        let name = format!("{}.bin", "a".repeat(251));
+        let (handle, target, ending) = asked_for(&rig, &name, file.len() as u64);
         fs::write(&target, b"the person's own").expect("a file");
         rig.files.fetch(1, &handle, 0, file.len() as u64, PIPE);
         assert_eq!(rig.next(), Told::PipeReady(1));
@@ -1251,6 +1274,7 @@ exec sh -c "$last"
         assert!(matches!(promise_end(&ending), Ending::Failed(_)));
         assert_eq!(rig.parts(), Vec::<String>::new());
         assert!(lock(&rig.marked).is_empty());
+        assert_eq!(rig.left_in_folder(), Vec::<String>::new());
     }
 
     /// A program that says another length than the view did is not sent for: it is told `size`

@@ -320,10 +320,17 @@ fn replace_aside(item: &Path, landing: &Path, old_dir: bool) -> Result<PathBuf, 
 /// `name 3` … — Finder's form, the number before the **last** extension
 /// (`a.tar 2.gz`). A folder and a dot file (`.bashrc`) have no extension.
 pub fn keep_both_name(path: &Path, dir: bool, taken: impl Fn(&Path) -> bool) -> PathBuf {
-    if !taken(path) {
-        return path.to_owned();
-    }
-    let parent = path.parent().unwrap_or(Path::new(""));
+    keep_both_names(path, dir)
+        .find(|candidate| !taken(candidate))
+        .unwrap_or_else(|| path.to_owned())
+}
+
+/// The names "keep both" goes through, in its order and without end: `path` itself, then `name 2`,
+/// `name 3` … The one numbering there is: whoever names a file beside one that is there (a
+/// download, a file an application asked for) takes this sequence and says for itself what makes
+/// a name free and how far it goes.
+pub fn keep_both_names(path: &Path, dir: bool) -> impl Iterator<Item = PathBuf> {
+    let parent = path.parent().unwrap_or(Path::new("")).to_owned();
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -332,14 +339,9 @@ pub fn keep_both_name(path: &Path, dir: bool, taken: impl Fn(&Path) -> bool) -> 
         Some(at) if at > 0 && !dir => name.split_at(at),
         _ => (name.as_str(), ""),
     };
-    let mut number: u64 = 2;
-    loop {
-        let candidate = parent.join(format!("{stem} {number}{extension}"));
-        if !taken(&candidate) {
-            return candidate;
-        }
-        number += 1;
-    }
+    let (stem, extension) = (stem.to_owned(), extension.to_owned());
+    std::iter::once(path.to_owned())
+        .chain((2u64..).map(move |number| parent.join(format!("{stem} {number}{extension}"))))
 }
 
 /// Free bytes on the volume that holds `dir` (`statvfs`: the blocks an

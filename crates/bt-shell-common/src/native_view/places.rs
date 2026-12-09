@@ -8,23 +8,27 @@
 //! thread that gave up) leaves an application waiting for a file that will never come.
 //!
 //! **The file is named once and it is never another's**: the program's bytes are written to a part
-//! beside the place ([`super::files`]), and the part is given the place's name only if the place
-//! is still wanted, the file is as long as the view said it would be, and nothing is at the
-//! place's name: a file that is there is not replaced (the person chose nothing here, an
-//! application did, and the person never saw this name). The decision and the naming are one step
+//! beside the place ([`super::files`]), and the part is given a name only if the place is still
+//! wanted and the file is as long as the view said it would be. A file that is at the place's name
+//! is not replaced (the person chose nothing here, an application did, and the person never saw
+//! this name): the new file takes the next free one in Finder's form (`name 2.ext`), each name
+//! tried as a step that fails where it is taken, and the one that fails after the last byte is
+//! told to the program and to the application. The decision and the naming are one step
 //! under one lock ([`Landing`]), so that **a terminal that has given a place up never names its
 //! part, and one that has named it has kept its promise and cannot give the place up**.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::files::{Part, Quarantine, lock};
+use crate::download::keep_both_names;
 
 /// How the promise of an application that asked for a file ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ending {
-    /// The file is there, under the name the application was given.
+    /// The file is there: under the name the application was given or, where a file was at that
+    /// name, the next free one (`name 2.ext`).
     Done,
     /// The file will not be: the reason, in words the person can read.
     Failed(String),
@@ -79,7 +83,8 @@ struct State {
 /// Why a part was not given its place's name.
 #[derive(Debug)]
 pub(super) enum Naming {
-    /// The disk would not (no room, a file is there already, no right).
+    /// The disk would not (no room, no right, no name left: `AlreadyExists` is every one of the
+    /// names tried being taken).
     Io(io::Error),
     /// The file is not as long as the view said it would be.
     Size,
@@ -160,10 +165,12 @@ impl Landing {
         }
     }
 
-    /// Gives `part` the name `target`: only while the place is wanted, only if the file has the
-    /// length the view said, and never over a file that is there. The decision and the naming are
-    /// one step under the state's lock, so that [`Self::close`] is before it or after it.
-    fn name(&self, part: Part, target: &Path) -> Result<(), Naming> {
+    /// Gives `part` the name `target` or the next free one ([`keep_next_free`]), and says the
+    /// name it has: only while the place is wanted, only if the file has the length the view said,
+    /// and never over a file that is there. The decision and the naming are one step under the
+    /// state's lock, so that [`Self::close`] is before it or after it; the names tried are a
+    /// handful of steps in the file system, with nothing else waited for.
+    fn name(&self, mut part: Part, target: &Path) -> Result<PathBuf, Naming> {
         let mut state = lock(&self.state);
         if state.phase != Phase::Waiting {
             return Err(Naming::Over);
@@ -171,10 +178,31 @@ impl Landing {
         if part.length != self.size {
             return Err(Naming::Size);
         }
-        part.keep_new(target).map_err(Naming::Io)?;
+        let landed = keep_next_free(&mut part, target, MOST_NAMES).map_err(Naming::Io)?;
         state.phase = Phase::Named;
-        Ok(())
+        Ok(landed)
     }
+}
+
+/// How many names are tried for one file: the place's own and the numbered ones after it.
+const MOST_NAMES: usize = 1000;
+
+/// Gives `part` the name `target` or, where something is there, the next free one in Finder's form
+/// (`name 2.ext`, `name 3.ext`: [`keep_both_names`], the numbering a download is given too). Each
+/// name is tried as the one step that fails where it is taken, with no look beforehand, so that a
+/// name another process takes meanwhile is gone on from, and never replaced. Only a name taken goes
+/// on to the next: any other failure is the file's. Where none of the first `most` is free the
+/// error says the name is taken.
+fn keep_next_free(part: &mut Part, target: &Path, most: usize) -> io::Result<PathBuf> {
+    let mut taken = io::Error::from(io::ErrorKind::AlreadyExists);
+    for name in keep_both_names(target, false).take(most) {
+        match part.keep_new(&name) {
+            Ok(()) => return Ok(name),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => taken = error,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(taken)
 }
 
 /// What a handle that names a place to write to leads to: where the file goes and, for the place
@@ -205,8 +233,8 @@ impl Place {
     }
 
     /// Gives `part` its place's name and marks the file: a place the person chose is replaced
-    /// as it always was, one an application asked for is named once ([`Landing`]) and its promise
-    /// is kept when the name is there. What is not named ends the promise, with what the person
+    /// as it always was, one an application asked for is named once ([`Landing`], under the next
+    /// free name where a file is at its own) and its promise is kept when the name is there. What is not named ends the promise, with what the person
     /// can read.
     pub(super) fn keep(&self, part: Part, quarantine: &Quarantine) -> Result<(), Naming> {
         let Some(landing) = &self.landing else {
@@ -220,8 +248,8 @@ impl Place {
             Err(error) => Err(Naming::Io(error)),
         };
         match named {
-            Ok(()) => {
-                quarantine(&self.target);
+            Ok(landed) => {
+                quarantine(&landed);
                 landing.say(Ending::Done);
                 Ok(())
             }
@@ -265,7 +293,6 @@ pub(super) fn no_file_text(error: &io::Error) -> String {
 mod tests {
     use std::fs;
     use std::io::Write as _;
-    use std::path::PathBuf;
     use std::sync::mpsc;
 
     use super::*;
@@ -335,10 +362,10 @@ mod tests {
         assert_eq!(ending.try_recv(), Ok(Ending::Done));
     }
 
-    /// Where the part is not as long as the view said it would be, nothing is named, and a
-    /// file already at the name stays what it was.
+    /// Where the part is not as long as the view said it would be, nothing is named, and no part
+    /// is left.
     #[test]
-    fn a_part_that_is_not_the_length_said_or_a_name_that_is_taken_is_not_named() {
+    fn a_part_that_is_not_the_length_said_is_not_named() {
         let dir = Dir::new("refused");
         let target = dir.0.join("a.txt");
         let (short, _ending) = landing(5);
@@ -347,21 +374,74 @@ mod tests {
             Err(Naming::Size)
         ));
         assert!(!target.exists());
+        assert_eq!(
+            fs::read_dir(&dir.0).expect("a folder").count(),
+            0,
+            "no part is left"
+        );
+    }
+
+    /// A name that is taken is never replaced: the file is given the next free one, in Finder's form
+    /// (`a 2.txt`, `a 3.txt`), each tried as the one step that fails where the name is taken, and
+    /// what is there stays what it was.
+    #[test]
+    fn a_name_that_is_taken_is_given_the_next_free_one_and_what_is_there_stays() {
+        let dir = Dir::new("taken");
+        let target = dir.0.join("a.txt");
         fs::write(&target, b"theirs").expect("a file");
+        fs::write(dir.0.join("a 2.txt"), b"theirs too").expect("a file");
         let (taken, _ending) = landing(3);
-        match taken.name(part(&target, b"abc"), &target) {
-            Err(Naming::Io(error)) => assert_eq!(error.kind(), io::ErrorKind::AlreadyExists),
-            other => panic!("{other:?}"),
-        }
+        let landed = taken
+            .name(part(&target, b"abc"), &target)
+            .expect("the next free name");
+        assert_eq!(landed, dir.0.join("a 3.txt"));
+        assert_eq!(fs::read(&landed).expect("the file"), b"abc");
         assert_eq!(fs::read(&target).expect("the file"), b"theirs");
+        assert_eq!(
+            fs::read(dir.0.join("a 2.txt")).expect("the file"),
+            b"theirs too"
+        );
         assert!(
             !taken.is_over(),
             "the place is over when the one who named it says so (`Place::keep`)"
         );
         assert_eq!(
             fs::read_dir(&dir.0).expect("a folder").count(),
-            1,
+            3,
             "no part is left"
+        );
+        // A name that is free is the one given, and one with no extension is numbered at its end.
+        let (free, _ending) = landing(3);
+        let own = dir.0.join("b");
+        assert_eq!(free.name(part(&own, b"abc"), &own).expect("a name"), own);
+        let (again, _ending) = landing(3);
+        assert_eq!(
+            again.name(part(&own, b"xyz"), &own).expect("a name"),
+            dir.0.join("b 2")
+        );
+    }
+
+    /// The names tried are not without end: where none of the first `most` is free the file is not
+    /// named, the error says the name is taken, and no part is left.
+    #[test]
+    fn the_names_tried_have_an_end() {
+        let dir = Dir::new("most");
+        let target = dir.0.join("a.txt");
+        for name in ["a.txt", "a 2.txt", "a 3.txt"] {
+            fs::write(dir.0.join(name), name).expect("a file");
+        }
+        let mut kept = part(&target, b"abc");
+        match keep_next_free(&mut kept, &target, 3) {
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::AlreadyExists),
+            other => panic!("{other:?}"),
+        }
+        assert!(!dir.0.join("a 4.txt").exists(), "no more than `most`");
+        drop(kept);
+        assert_eq!(fs::read_dir(&dir.0).expect("a folder").count(), 3);
+        let mut kept = part(&target, b"abc");
+        assert_eq!(
+            keep_next_free(&mut kept, &target, 4).expect("the fourth"),
+            dir.0.join("a 4.txt")
         );
     }
 
