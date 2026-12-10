@@ -27,6 +27,7 @@ of every installed copy. A version without a section is not released.
 
 ### Fixed
 
+- **A program's shortcuts work on every keyboard layout.** A key a program asks for, like `⌘?`, is now the key that types it on your keyboard, so shortcuts that could not be pressed on a Turkish layout, for one, can be.
 - **`bateri ls` lists a floating pane under its tab.** It used to show it as belonging to no tab.
 - **Server panes show their terminals again after an update.** Since 0.34 a pane that showed a server's terminal could come back as the shell on your Mac, while the programs on the server kept running out of sight.
 - **The running ring only spins while something is working.** Claude Code waiting for your reply, or a full-screen program after bateri restarts, no longer looks busy.

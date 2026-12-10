@@ -360,7 +360,7 @@ impl Containers {
                 self.pointer = Some(at);
                 self.reply(false)
             }
-            Input::Key { key, mods } => self.key(key, mods, laid),
+            Input::Key { key, mods, .. } => self.key(key, mods, laid),
             // The list reads no key that goes up, nor the modifiers alone, nor a button at the
             // side, a pinch, a rotation, a swipe or the force of a press: they are the host's to
             // tell and nothing of the list's.

@@ -46,8 +46,8 @@ use bt_gpu::{Renderer, UiContext, UiList, UiPage};
 use pencere_drive::{FrameAt, Host, Outline, Page, Painted, Placement, Route, Setup};
 use pencere_sandbox::{Assets, ModuleLimits, Program, Script};
 use pencere_view::{
-    Drawing as Drawn, Font, GesturePhase, Id, Input, Key, Measure, Menu, MenuEntry, Metrics, Mods,
-    Phase, Point, Rect, TerminalLook, WallTime,
+    Drawing as Drawn, Font, GesturePhase, Id, Input, Measure, Menu, MenuEntry, Metrics, Mods,
+    Phase, Point, Press, Rect, TerminalLook, WallTime,
 };
 
 use super::containers::Demo;
@@ -876,9 +876,9 @@ impl PageHandle {
 
     /// A key went up while the page has the keyboard: the drive takes its modifiers as it takes a
     /// key's.
-    pub fn key_up(&self, key: Key, mods: Mods) {
-        self.told.set(mods);
-        self.guard("a key", || self.page().key_up(key, mods));
+    pub fn key_up(&self, press: Press) {
+        self.told.set(press.mods);
+        self.guard("a key", || self.page().key_up(press));
     }
 
     /// Whether the host's keyboard is in the page: an editor's caret is drawn, and blinks, only
@@ -1148,8 +1148,8 @@ impl PageEditors {
     /// A key pressed while an editor has the keyboard, and where it went ([`Route`]): the page's
     /// command for it first, then the editor's own, then the text — the system's to type, the
     /// pasteboard's to copy, cut or paste.
-    pub fn key(&self, key: Key, mods: Mods) -> Route {
-        self.page.borrow_mut().editors().key(key, mods)
+    pub fn key(&self, press: Press) -> Route {
+        self.page.borrow_mut().editors().key(press)
     }
 
     /// Text typed, from the system's handling of text: in place of what an input method composed,
@@ -1224,7 +1224,7 @@ pub(super) mod tests {
     use pencere_drive::Host;
     use pencere_sandbox::Fault;
     use pencere_view::{
-        Button, Cursor, DrawList, Fill, Input, KeyConvention, Keyboard, Menu, Paint, Phase,
+        Button, Cursor, DrawList, Fill, Input, Key, KeyConvention, Keyboard, Menu, Paint, Phase,
         ZOOM_TEXT,
     };
     use std::sync::mpsc::{Receiver, channel};
@@ -1481,13 +1481,14 @@ pub(super) mod tests {
         /// takes it.
         pub(in crate::native_view) fn key(&mut self, key: Key, mods: Mods) {
             let editors = self.handle.editors();
+            let press = Press::new(key, mods);
             let route = if editors.focused().is_some() {
-                editors.key(key, mods)
+                editors.key(press)
             } else {
                 Route::NotEditor
             };
             if route == Route::NotEditor {
-                self.handle.input(Input::Key { key, mods }, self.held);
+                self.handle.input(Input::key(press), self.held);
             }
             self.log
                 .borrow_mut()
@@ -1496,7 +1497,7 @@ pub(super) mod tests {
 
         /// A key went up: nobody's while an editor has the keyboard.
         pub(in crate::native_view) fn key_up(&mut self, key: Key, mods: Mods) {
-            self.handle.key_up(key, mods);
+            self.handle.key_up(Press::new(key, mods));
         }
 
         pub(in crate::native_view) fn wheel(&mut self, at: Point, dx: f32, dy: f32, phase: Phase) {
@@ -3994,6 +3995,7 @@ return {
         // next frame shows it.
         page.input(Input::Key {
             key: Key::End,
+            base: None,
             mods: Mods::default(),
         });
         settle(&mut page);

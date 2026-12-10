@@ -83,6 +83,7 @@ mod tests {
         let mut demo = Demo::new();
         let escape = Input::Key {
             key: Key::Escape,
+            base: None,
             mods: Mods::default(),
         };
         assert!(demo.handle(Event::Input(escape)).expect("a reply").close);

@@ -15,7 +15,7 @@ use super::words;
 use super::{Ctx, Env};
 use crate::agent::message::{Failure, Kind};
 use crate::native_view::{
-    Button, Id, Input, Key, KeyConvention, Mods, Phase, Point, Route, Shortcut, ShownMenu,
+    Button, Id, Input, Key, KeyConvention, Mods, Phase, Point, Press, Route, Shortcut, ShownMenu,
 };
 use kablo_bateri::view::{Action, Way};
 
@@ -663,7 +663,9 @@ fn press_one(ctx: &Ctx<'_>, env: &Env<'_>, key: Key, mods: Mods) {
             None => {}
         }
     }
-    let route = ctx.handle.page().key(key, mods);
+    // An agent names a key, not a place on a keyboard: it is the key as named, and has no second
+    // character ([`Press::new`]).
+    let route = ctx.handle.page().key(Press::new(key, mods));
     match route {
         Route::Type => {
             if let Key::Character(letter) = key {

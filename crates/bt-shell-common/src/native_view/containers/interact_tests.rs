@@ -66,6 +66,7 @@ fn key(page: &mut Containers, key: Key) -> Reply {
     page.input(
         Input::Key {
             key,
+            base: None,
             mods: Mods::default(),
         },
         &laid,
@@ -568,6 +569,7 @@ fn the_dot_key_opens_the_menu_under_the_cursors_row() {
     let reply = page.input(
         Input::Key {
             key: Key::Character('.'),
+            base: None,
             mods: Mods::default(),
         },
         &laid,
@@ -662,6 +664,7 @@ fn escape_closes_the_slash_and_tab_go_to_the_filter_and_chords_are_not_read() {
         let reply = page.input(
             Input::Key {
                 key: Key::Character('d'),
+                base: None,
                 mods,
             },
             &laid,
@@ -740,6 +743,7 @@ fn key_in(page: &mut Containers, key: Key, height: f32) -> Reply {
     page.input(
         Input::Key {
             key,
+            base: None,
             mods: Mods::default(),
         },
         &laid,

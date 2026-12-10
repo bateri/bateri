@@ -16,7 +16,7 @@ use std::fmt::Debug;
 
 use super::{
     Accessible, Bars, Button, Command, Cursor, Fill, Id, Input, Key, Keyboard, Menu, MenuEntry,
-    Mods, Phase, Point, Scrolling,
+    Mods, Phase, Point, Press, Route, Scrolling,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -243,6 +243,34 @@ fn expect(rig: &mut PaneRig, expected: &[&str]) {
             .map(|line| format!("        {line:?},"))
             .collect();
         panic!("the transcript is\n{}", written.join("\n"));
+    }
+}
+
+/// A dead key (⌥E on a US keyboard, ⌥ and the comma on a Turkish one) is told as the key it is
+/// alone, with ⌥, and in an editor with the keyboard that is the system's text: its event is what
+/// the pane gives the system's handling of text, so that the accent is composed as it was when such
+/// a key was told as none.
+#[test]
+fn a_dead_key_in_the_editor_with_the_keyboard_is_the_systems_text() {
+    let mut rig = opened();
+    let (key, mods) = command(Key::Enter);
+    rig.key(key, mods);
+    let (key, mods) = plain('g');
+    rig.key(key, mods);
+    rig.key_up(key, mods);
+    rig.settle(0.1);
+    let (key, mods) = plain('l');
+    rig.key(key, mods);
+    rig.settle(0.2);
+    let editors = rig.editors().expect("the page's editors");
+    assert!(editors.focused().is_some(), "the editor has the keyboard");
+    let alt = Mods {
+        alt: true,
+        ..Mods::default()
+    };
+    for base in ['e', ','] {
+        let press = Press::new(Key::Character(base), alt).with_base(base);
+        assert_eq!(editors.key(press), Route::Type, "{base}");
     }
 }
 

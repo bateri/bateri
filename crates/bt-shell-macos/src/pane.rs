@@ -93,8 +93,8 @@ use bt_shell_common::native_view::{
     Bars, CarryOut, Cursor as PageCursor, Fault as PageFault, Fill as PageFill, GesturePhase,
     Host as PageDriveHost, Id as PageId, Input, Key as PageKey, Keyboard, LookSlot,
     Menu as PageMenu, Mods as PageMods, Opening, PageEditors, PageHandle, Panel as PagePanel,
-    Phase, Point as PagePoint, Rect as PageRect, Route, Scrolling, TerminalLook, caret_width_pt,
-    copy_key, terminal_look,
+    Phase, Point as PagePoint, Press as PagePress, Rect as PageRect, Route, Scrolling,
+    TerminalLook, caret_width_pt, copy_key, terminal_look,
 };
 use bt_shell_common::view_strip;
 use objc2_app_kit::{NSEvent, NSEventType};
@@ -1259,8 +1259,8 @@ fn announce_copy(pending: &PendingCopy, host: &dyn PaneHost, pane: u64) {
 /// system's own copy and cut keys only ([`copy_key`]) — a key the page chose for a copy
 /// (`keymap = { a = "copy" }`) is a program's word, not the person's. No key (the system's
 /// text commands) is the person's own.
-fn editor_key_may_copy(mode: Osc52, key: Option<(PageKey, PageMods)>) -> bool {
-    mode.lets_a_page_copy(key.is_none_or(|(key, mods)| copy_key(key, mods)))
+fn editor_key_may_copy(mode: Osc52, key: Option<PagePress>) -> bool {
+    mode.lets_a_page_copy(key.is_none_or(|press| copy_key(press.key, press.mods)))
 }
 
 /// Text on the system's find pasteboard (⌘E's cross-application
@@ -7682,8 +7682,8 @@ impl TerminalPane {
                 }
             }
             Some(handle) => {
-                if let Some((key, mods)) = crate::native_page::event_key_of(event) {
-                    handle.input(Input::Key { key, mods }, mods);
+                if let Some(press) = crate::native_page::event_key_of(event) {
+                    handle.input(Input::key(press), press.mods);
                     self.drain_page();
                 }
             }
@@ -7734,16 +7734,17 @@ impl TerminalPane {
     /// the editor's own, then the text ([`PageEditors::key`]), and the pane's part of where it went
     /// done here — the text to the system's handling of it (`interpretKeyEvents:`, an input method
     /// and the dead keys, which come back through the view's text input to the editor), a copy or
-    /// a cut to the pasteboard, the pasteboard to a paste. A key that makes no key of the page's
-    /// (a dead key's first stroke has no characters) is the system's text too. `false` when no
-    /// editor has the keyboard.
+    /// a cut to the pasteboard, the pasteboard to a paste. A dead key's first stroke is told as the
+    /// key it is alone (⌥E is `e` with ⌥), which the editor sends to the text as it does any
+    /// character with ⌥; a key that makes no press (it types nothing and has nothing alone) is the
+    /// system's text too. `false` when no editor has the keyboard.
     fn page_editor_key(&self, event: &NSEvent) -> bool {
         let Some(editors) = self.page_editing() else {
             return false;
         };
         let key = crate::native_page::event_key_of(event);
         let route = match key {
-            Some((key, mods)) => editors.key(key, mods),
+            Some(press) => editors.key(press),
             None => Route::Type,
         };
         match route {
@@ -7759,12 +7760,7 @@ impl TerminalPane {
     /// went there. A copy or a cut writes the pasteboard under `[clipboard] osc52` as a page's
     /// copy does ([`editor_key_may_copy`]): a key the page chose for one (`keymap = { a = "copy" }`)
     /// is the page's word and not the person's, and `"off"` keeps it from the pasteboard.
-    fn page_editor_route(
-        &self,
-        editors: &PageEditors,
-        route: Route,
-        key: Option<(PageKey, PageMods)>,
-    ) {
+    fn page_editor_route(&self, editors: &PageEditors, route: Route, key: Option<PagePress>) {
         match route {
             Route::Copy(text) | Route::Cut(text) => {
                 let mode = self.session().map_or(Osc52::Off, |session| session.osc52());
@@ -7798,11 +7794,11 @@ impl TerminalPane {
         if event.r#type() != NSEventType::KeyDown {
             return;
         }
-        let Some((key, mods)) = crate::native_page::event_key_of(&event) else {
+        let Some(press) = crate::native_page::event_key_of(&event) else {
             return;
         };
-        let route = editors.key(key, mods);
-        self.page_editor_route(&editors, route, Some((key, mods)));
+        let route = editors.key(press);
+        self.page_editor_route(&editors, route, Some(press));
         self.page_edited();
     }
 
@@ -7825,8 +7821,10 @@ impl TerminalPane {
             command: true,
             ..PageMods::default()
         };
-        let route = editors.key(PageKey::Character(key), command);
-        self.page_editor_route(&editors, route, Some((PageKey::Character(key), command)));
+        // The key of a menu item, as the item names it: no keyboard says what else it types.
+        let press = PagePress::new(PageKey::Character(key), command);
+        let route = editors.key(press);
+        self.page_editor_route(&editors, route, Some(press));
         self.page_edited();
         true
     }
@@ -8277,10 +8275,10 @@ impl TerminalPane {
         }
         // An editor with the keyboard took the keys that went down: the page heard none of
         // them go down, and the drive tells it none going up.
-        if let (Some(handle), Some((key, mods))) =
+        if let (Some(handle), Some(press)) =
             (self.page_handle(), crate::native_page::event_key_of(event))
         {
-            handle.key_up(key, mods);
+            handle.key_up(press);
             self.drain_page();
         }
         true
@@ -8387,7 +8385,7 @@ impl TerminalPane {
             .as_ref()
             .filter(|event| event.r#type() == NSEventType::KeyDown)
             .and_then(|event| crate::native_page::event_key_of(event));
-        let Some((key, mods)) =
+        let Some(press) =
             crate::native_page::field_command_key(command.name().to_str().unwrap_or(""), pressed)
         else {
             return false;
@@ -8403,7 +8401,7 @@ impl TerminalPane {
         let Some(state) = state else {
             return false;
         };
-        if state.takes(key, mods) {
+        if state.takes(press.key, press.mods) {
             if kind == bt_shell_common::native_view::FieldKind::Lines
                 && command == sel!(insertNewline:)
             {
@@ -8417,7 +8415,7 @@ impl TerminalPane {
             return false;
         }
         if let Some(handle) = self.page_handle() {
-            handle.input(Input::Key { key, mods }, mods);
+            handle.input(Input::key(press), press.mods);
             self.drain_page();
         }
         true
@@ -12150,7 +12148,7 @@ mod tests {
     /// pasteboard; the system's own copy and cut keys, and the Edit menu's, are the person's.
     #[test]
     fn under_off_an_editors_copy_reaches_the_pasteboard_only_on_the_system_copy_keys() {
-        use bt_shell_common::native_view::{Key, Mods};
+        use bt_shell_common::native_view::{Key, Mods, Press};
         let command = Mods {
             command: true,
             ..Mods::default()
@@ -12174,6 +12172,7 @@ mod tests {
             ),
         ];
         for (key, person) in keys {
+            let key = key.map(|(key, mods)| Press::new(key, mods));
             assert_eq!(
                 super::editor_key_may_copy(super::Osc52::Off, key),
                 person,

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use browser_ipc::message::{DownloadState, MenuItem, Profile};
-use pencere_view::{BrowserOptions, Rect};
+use pencere_view::{BrowserOptions, Rect, Shortcut};
 
 use super::*;
 use crate::browser::helper::tests::{Behaviour, World, world};
@@ -724,7 +724,7 @@ fn a_key_nobody_used_is_the_pages_on_its_press_and_its_release_follows_only_a_pr
         .effects
         .iter()
         .filter_map(|e| match e {
-            Effect::UnusedKey(_, key, mods, down) => Some((*key, *mods, *down)),
+            Effect::UnusedKey(_, key, mods, _, down) => Some((*key, *mods, *down)),
             _ => None,
         })
         .collect();
@@ -795,7 +795,7 @@ fn an_edit_key_the_engine_gives_back_is_the_menus_command_and_is_not_the_pages()
         .effects
         .iter()
         .filter_map(|e| match e {
-            Effect::UnusedKey(_, key, _, true) => Some(*key),
+            Effect::UnusedKey(_, key, _, _, true) => Some(*key),
             _ => None,
         })
         .collect();
@@ -810,7 +810,7 @@ fn an_edit_key_the_engine_gives_back_is_the_menus_command_and_is_not_the_pages()
     assert!(
         !rig.effects
             .iter()
-            .any(|e| matches!(e, Effect::UnusedKey(_, _, _, false))),
+            .any(|e| matches!(e, Effect::UnusedKey(_, _, _, _, false))),
         "the release of an edit key is the page's"
     );
 }
@@ -831,10 +831,46 @@ fn a_key_is_the_pages_before_the_browsers_where_the_page_asked_for_it() {
         command: true,
         ..Mods::default()
     };
-    assert!(rig.rooms.page_key(Id::new(1), Key::Left, command));
-    assert!(!rig.rooms.page_key(Id::new(1), Key::Right, command));
-    assert!(!rig.rooms.page_key(Id::new(1), Key::Left, Mods::default()));
-    assert!(!rig.rooms.page_key(Id::new(2), Key::Left, command));
+    let press = |key, mods| Press::new(key, mods);
+    assert!(rig.rooms.page_key(Id::new(1), press(Key::Left, command)));
+    assert!(!rig.rooms.page_key(Id::new(1), press(Key::Right, command)));
+    assert!(
+        !rig.rooms
+            .page_key(Id::new(1), press(Key::Left, Mods::default()))
+    );
+    assert!(!rig.rooms.page_key(Id::new(2), press(Key::Left, command)));
+}
+
+/// The keys a page asked for are read as the kit reads every shortcut, from the two characters of a
+/// press: `cmd+?` is the key that types `?` with shift, wherever the keyboard has it, and
+/// `cmd+shift+.` the key of `.`.
+#[test]
+fn the_keys_the_page_asked_for_are_read_by_the_kits_rule() {
+    let mut rig = rig("pagekeys_two", true);
+    let mut page = room(1, None, (100.0, 100.0));
+    page.options.keys = ["cmd+?", "cmd+shift+."]
+        .map(|words| Shortcut::parse(words).expect("keys"))
+        .to_vec();
+    rig.apply(&[page], 1.0);
+    let command = Mods {
+        command: true,
+        ..Mods::default()
+    };
+    let shifted = Mods {
+        shift: true,
+        ..command
+    };
+    let press = |typed, base, mods| Press::new(Key::Character(typed), mods).with_base(base);
+    // ⌘⇧ and the key right of 0 on a Turkish keyboard: `?` typed, `*` alone.
+    assert!(rig.rooms.page_key(Id::new(1), press('?', '*', shifted)));
+    // ⌘⇧/ on a US keyboard.
+    assert!(rig.rooms.page_key(Id::new(1), press('?', '/', shifted)));
+    // ⌘⇧ and the key of `.`: `>` typed on a US keyboard, `:` on a Turkish one.
+    assert!(rig.rooms.page_key(Id::new(1), press('>', '.', shifted)));
+    assert!(rig.rooms.page_key(Id::new(1), press(':', '.', shifted)));
+    // ⌘ and the key of `.` alone is not `cmd+shift+.`, and `,` is another key.
+    assert!(!rig.rooms.page_key(Id::new(1), press('.', '.', command)));
+    assert!(!rig.rooms.page_key(Id::new(1), press('<', ',', shifted)));
 }
 
 #[test]

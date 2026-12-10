@@ -766,4 +766,84 @@ mod tests {
         let split = by_name("split_right").expect("a command");
         assert_eq!(split.items(&Shortcut::Mods(Mods::CMD)), Vec::new());
     }
+
+    /// A chord as pencere writes a key (`cmd+alt+shift+[`): the modifiers in the order ⌘ ⌃ ⌥ ⇧, the
+    /// names `enter`, `escape`, `page_up`, `page_down`, and the plus key as itself.
+    fn written(chord: &Chord) -> String {
+        let mut words: Vec<String> = Vec::new();
+        for (held, name) in [
+            (chord.mods.cmd, "cmd"),
+            (chord.mods.ctrl, "ctrl"),
+            (chord.mods.option, "alt"),
+            (chord.mods.shift, "shift"),
+        ] {
+            if held {
+                words.push(name.to_owned());
+            }
+        }
+        words.push(match chord.key {
+            Key::Char(c) => c.to_string(),
+            Key::Named(NamedKey::Return) => "enter".to_owned(),
+            Key::Named(NamedKey::PageUp) => "page_up".to_owned(),
+            Key::Named(NamedKey::PageDown) => "page_down".to_owned(),
+            Key::Named(named) => named.to_string(),
+        });
+        words.join("+")
+    }
+
+    /// The keys pencere warns a page of (`pencere_drive::keyboards::kept`, written by pencere's
+    /// `tools/kept-keys.mjs` from this table and pinned with the rest of pencere) are the default
+    /// keys of the commands the menu takes before a page: every command that is not a content
+    /// command, with the families spread, but not the commands whose menu item is enabled only
+    /// while the application asks something or does something that takes a moment (a key pressed at
+    /// any other time reaches the page: `validateMenuItem:` of the application and of the pane), and
+    /// the system's own ⌃Space. The list is a warning, not a promise: a person can change every key
+    /// of it in `[keys]`. A new pencere pin whose list is another is an edit to the file with the
+    /// tool, in pencere.
+    #[test]
+    fn the_keys_pencere_warns_a_page_of_are_the_defaults_of_the_menu_items_that_take_a_key_first() {
+        use pencere_drive::keyboards::kept;
+        use pencere_view::Shortcut as Written;
+
+        /// Enabled only while the card of a new server asks (`installProgramsHere:`,
+        /// `programsNotHere:`) or an upload goes on (`cancelUpload:`).
+        const SOMETIMES: [&str; 3] = [
+            "install_programs_here",
+            "programs_not_here",
+            "cancel_upload",
+        ];
+        let mut expected: Vec<(String, &str)> = vec![("ctrl+space".to_owned(), "input_source")];
+        for command in COMMANDS {
+            if command.content || SOMETIMES.contains(&command.name) {
+                continue;
+            }
+            for shortcut in command.default_shortcuts() {
+                for item in command.items(&shortcut) {
+                    expected.push((written(&item.chord), command.name));
+                }
+            }
+        }
+        let expected: Vec<(Written, &str)> = expected
+            .iter()
+            .map(|(words, name)| (Written::parse(words).expect(words), *name))
+            .collect();
+        let kept = kept();
+        for (shortcut, name) in &expected {
+            assert!(
+                kept.contains(&(*shortcut, *name)),
+                "{name} {shortcut:?} is bateri's and is not in pencere's list"
+            );
+        }
+        for (shortcut, name) in kept {
+            assert!(
+                expected.contains(&(*shortcut, *name)),
+                "{name} {shortcut:?} is in pencere's list and is not bateri's"
+            );
+        }
+        assert_eq!(kept.len(), expected.len());
+        // The ones left out are in the table, and are the ones a page may have.
+        for name in SOMETIMES {
+            assert!(by_name(name).is_some(), "{name}");
+        }
+    }
 }

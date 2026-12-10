@@ -23,7 +23,7 @@ use browser_ipc::message::{
 use browser_ipc::{Frame, Surface};
 use pencere_view::{
     BrowserAsk, BrowserError, BrowserFound, BrowserOptions, BrowserState, BrowserWindows, Id, Key,
-    Mods, Rect, Shortcut,
+    Mods, Press, Rect,
 };
 
 use super::depot::Depot;
@@ -53,9 +53,11 @@ pub trait Shell {
     fn state(&mut self, room: Id, state: BrowserState);
     /// A link opens a window and the page said it decides ([`BrowserWindows::Page`]).
     fn window(&mut self, room: Id, url: &str, background: bool);
-    /// A key the browser and its page had no use for: the page's. `down` is false for the
-    /// release of a key whose press was the page's.
-    fn unused_key(&mut self, room: Id, key: Key, mods: Mods, down: bool);
+    /// A key the browser and its page had no use for: the page's. `native` is the key's code, by
+    /// which a shell that kept what it pressed finds the press again (the engine says what the key
+    /// made, and not what it makes alone: [`key_of`]). `down` is false for the release of a key
+    /// whose press was the page's.
+    fn unused_key(&mut self, room: Id, key: Key, mods: Mods, native: i32, down: bool);
     /// The pointer's shape over the room.
     fn cursor(&mut self, room: Id, cursor: Cursor);
     /// A context menu is asked for.
@@ -93,7 +95,7 @@ pub trait Shell {
 pub enum Effect {
     State(Id, BrowserState),
     Window(Id, String, bool),
-    UnusedKey(Id, Key, Mods, bool),
+    UnusedKey(Id, Key, Mods, i32, bool),
     Cursor(Id, Cursor),
     Menu(Id, Menu),
     Dialog(Id, Dialog),
@@ -117,8 +119,8 @@ impl Shell for Vec<Effect> {
     fn window(&mut self, room: Id, url: &str, background: bool) {
         self.push(Effect::Window(room, url.to_owned(), background));
     }
-    fn unused_key(&mut self, room: Id, key: Key, mods: Mods, down: bool) {
-        self.push(Effect::UnusedKey(room, key, mods, down));
+    fn unused_key(&mut self, room: Id, key: Key, mods: Mods, native: i32, down: bool) {
+        self.push(Effect::UnusedKey(room, key, mods, native, down));
     }
     fn cursor(&mut self, room: Id, cursor: Cursor) {
         self.push(Effect::Cursor(room, cursor));
@@ -838,14 +840,15 @@ impl Rooms {
         engine.send(command).map_err(|_| Unclear::NotOpen)
     }
 
-    /// Whether `key` with `mods` is one the page asked to have itself (the room's
-    /// [`BrowserOptions::keys`]) and not the browser.
-    pub fn page_key(&self, id: Id, key: Key, mods: Mods) -> bool {
+    /// Whether `press` is a key the page asked to have itself (the room's
+    /// [`BrowserOptions::keys`]) and not the browser, read as the page reads every shortcut
+    /// ([`Shortcut::matches`]).
+    pub fn page_key(&self, id: Id, press: Press) -> bool {
         self.rooms.get(&id).is_some_and(|room| {
             room.options
                 .keys
                 .iter()
-                .any(|shortcut| shortcut_is(shortcut, key, mods))
+                .any(|shortcut| shortcut.matches(press))
         })
     }
 
@@ -1110,13 +1113,13 @@ impl Rooms {
                     KeyKind::Down | KeyKind::Char => {
                         if kind == KeyKind::Down {
                             room.pressed.insert(key.vk);
-                            shell.unused_key(id, page_key, mods, true);
+                            shell.unused_key(id, page_key, mods, key.native, true);
                         }
                     }
                     // Only the release of a press the page was given is the page's.
                     KeyKind::Up => {
                         if room.pressed.remove(&key.vk) {
-                            shell.unused_key(id, page_key, mods, false);
+                            shell.unused_key(id, page_key, mods, key.native, false);
                         }
                     }
                 }
@@ -1460,14 +1463,6 @@ pub fn key_of(key: &KeyData) -> Option<Key> {
             Key::Character(character.to_lowercase().next().unwrap_or(character))
         }
     })
-}
-
-fn shortcut_is(shortcut: &Shortcut, key: Key, mods: Mods) -> bool {
-    let same = |a: Key, b: Key| match (a, b) {
-        (Key::Character(a), Key::Character(b)) => a.to_lowercase().eq(b.to_lowercase()),
-        (a, b) => a == b,
-    };
-    same(shortcut.key, key) && shortcut.mods == mods
 }
 
 #[cfg(test)]

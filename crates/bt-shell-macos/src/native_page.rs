@@ -34,8 +34,8 @@ use bt_core::Theme;
 use bt_shell_common::native_view::ax::{self, AxNode};
 use bt_shell_common::native_view::{
     Accessible, AccessibleRole, Command, Family, Field, FieldKind, FieldLine, FieldState, Fill,
-    Font, Id, Key, Mods, Outline, PageHandle, Point, Rect, Role, Shortcut, Sort, Tip, ViewFiles,
-    ZOOM_TEXT, tone_linear,
+    Font, Id, Key, Mods, Outline, PageHandle, Point, Press, Rect, Role, Shortcut, Sort, Tip,
+    ViewFiles, ZOOM_TEXT, tone_linear,
 };
 use objc2::rc::{Retained, Weak as WeakId};
 use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
@@ -3108,9 +3108,9 @@ pub(crate) fn key_of(characters: &str) -> Option<Key> {
 /// is ↑ in a line). The rest are the event's key. `None` where the field keeps the command whatever
 /// the rule says: a chord of ⌃ and a character that AppKit's text binds to an editing command (⌃A,
 /// ⌃E, ⌃K, ⌃D, ⌃F, ⌃B, ⌃H, ⌃T, ⌃Y: a Mac's own, which the rule allows a host to keep as well),
-/// and a command made by no key (`event` is `None`: a dead key's first stroke).
-pub(crate) fn field_command_key(command: &str, event: Option<(Key, Mods)>) -> Option<(Key, Mods)> {
-    let mods = event.map(|(_, mods)| mods).unwrap_or_default();
+/// and a command made by no key (`event` is `None`: a key that is none of the page's).
+pub(crate) fn field_command_key(command: &str, event: Option<Press>) -> Option<Press> {
+    let mods = event.map(|press| press.mods).unwrap_or_default();
     let named = match command {
         "cancelOperation:" => Some(Key::Escape),
         "insertTab:" | "insertBacktab:" => Some(Key::Tab),
@@ -3136,13 +3136,14 @@ pub(crate) fn field_command_key(command: &str, event: Option<(Key, Mods)>) -> Op
             shift: mods.shift || command == "insertBacktab:",
             ..mods
         };
-        return Some((key, mods));
+        return Some(Press::new(key, mods));
     }
-    let (key, mods) = event?;
-    if mods.control && !mods.command && matches!(key, Key::Character(_)) && command != "noop:" {
+    let press = event?;
+    if mods.control && !mods.command && matches!(press.key, Key::Character(_)) && command != "noop:"
+    {
         return None;
     }
-    Some((key, mods))
+    Some(press)
 }
 
 /// The keys of a menu's entry as AppKit's menu items have them: the characters of the key
@@ -3201,29 +3202,86 @@ pub(crate) fn held_mods() -> Mods {
     mods_of(NSEvent::modifierFlags_class())
 }
 
-/// The key `event` is for a page, or for an editor of it, and the modifiers held ([`event_key`]).
-/// `None` for a key that makes none (the first stroke of a dead key has no characters): in an
-/// editor it is the system's handling of text's.
-pub(crate) fn event_key_of(event: &NSEvent) -> Option<(Key, Mods)> {
+/// The key `event` is for a page, or for an editor of it: the two characters the kit reads a
+/// shortcut by and the modifiers held ([`event_press`]). `None` for a key that makes none and has
+/// none alone (a key that is no key of a keyboard's main block): in an editor it is the system's
+/// handling of text's.
+///
+/// The characters are the event's own, asked of AppKit, which knows the layout in use: what the key
+/// types alone, with no modifier (`characters(byApplyingModifiers: [])`), and what it typed, which is
+/// `characters` with everything held for a press that is text and `charactersIgnoringModifiers`
+/// (shift alone) for one with ⌘ or ⌃ held.
+pub(crate) fn event_key_of(event: &NSEvent) -> Option<Press> {
     let mods = mods_of(event.modifierFlags());
-    let characters = event.characters().map(|text| text.to_string());
-    let ignoring = event
-        .charactersIgnoringModifiers()
-        .map(|text| text.to_string());
-    let key = event_key(characters.as_deref(), ignoring.as_deref(), mods)?;
-    Some((key, mods))
+    let text = |text: Option<Retained<NSString>>| text.map(|text| text.to_string());
+    let characters = text(event.characters());
+    let ignoring = text(event.charactersIgnoringModifiers());
+    let alone = text(event.charactersByApplyingModifiers(NSEventModifierFlags::empty()));
+    event_press(
+        characters.as_deref(),
+        ignoring.as_deref(),
+        alone.as_deref(),
+        mods,
+    )
+}
+
+/// The press the characters of a key event make for a page or an editor of it, with `mods` held:
+/// what the key typed (`key`, [`event_key`]) and what it types alone (`base`: `characters` of the
+/// event with no modifier applied), which the kit reads a shortcut by as it says ([`Press`]).
+///
+/// A key that types no character with the modifiers held (⌥E on a US keyboard, which is a dead
+/// key, or ⌥ and the comma on a Turkish one) is told as what it types alone, so that the keys that
+/// name those modifiers (`alt+e`) read it as the key it is; the editor takes it for text as the
+/// system's handling of text, which is where its event goes (`Route::Type`). `None` where the key
+/// types nothing and has nothing alone.
+fn event_press(
+    characters: Option<&str>,
+    ignoring: Option<&str>,
+    alone: Option<&str>,
+    mods: Mods,
+) -> Option<Press> {
+    let base = match alone.and_then(key_of) {
+        Some(Key::Character(base)) => Some(base),
+        _ => None,
+    };
+    match event_key(characters, ignoring, mods) {
+        Some(Key::Character(typed)) => Some(Press {
+            key: Key::Character(typed),
+            base,
+            mods,
+        }),
+        Some(named) => Some(Press::new(named, mods)),
+        None => {
+            let typed = if mods.command || mods.control {
+                ignoring
+            } else {
+                characters
+            };
+            let dead = typed.is_none_or(str::is_empty);
+            let base = base.filter(|_| dead)?;
+            Some(Press {
+                key: Key::Character(base),
+                base: Some(base),
+                mods,
+            })
+        }
+    }
 }
 
 /// The key `characters` make for a page or an editor of it ([`key_of`]), with `mods` held: ⇧⇥
-/// makes the backtab character, which is ⌃Y's too, and is the tab with ⇧; where ⌃ makes a control
-/// character (⌃W, ⌃K), the key is the one without the modifiers (`ignoring`), so that a page's
-/// command on `ctrl+w` is done wherever the keyboard is on the page.
+/// makes the backtab character, which is ⌃Y's too, and is the tab with ⇧. A press with ⌘ or ⌃
+/// held is a command and its key is what the key typed with shift alone (`ignoring`: `?` for the
+/// key that types `?` with shift, and the letter for ⌃W, whose `characters` is a control
+/// character), so that a page's command on `cmd+?` or `ctrl+w` is done wherever the keyboard is on
+/// the page; one with neither is text, and is what the key typed with everything held (`[` for ⌥8
+/// on a Turkish keyboard).
 fn event_key(characters: Option<&str>, ignoring: Option<&str>, mods: Mods) -> Option<Key> {
-    let key = match characters {
+    let command = mods.command || mods.control;
+    let typed = if command { ignoring } else { characters };
+    match typed {
         Some("\u{19}") if mods.shift && !mods.control => Some(Key::Tab),
         other => other.and_then(key_of),
-    };
-    key.or_else(|| mods.control.then(|| ignoring.and_then(key_of)).flatten())
+    }
 }
 
 /// `place_field`, with the fixture's font put at the page's own size at `zoom` (the tests' fixtures
@@ -5502,8 +5560,8 @@ mod tests {
         event: Option<(Key, Mods)>,
         state: &FieldState,
     ) -> Option<(Key, Mods)> {
-        let (key, mods) = field_command_key(command, event)?;
-        (!state.takes(key, mods)).then_some((key, mods))
+        let press = field_command_key(command, event.map(|(key, mods)| Press::new(key, mods)))?;
+        (!state.takes(press.key, press.mods)).then_some((press.key, press.mods))
     }
 
     fn said_item(role: AccessibleRole, words: &str, parent: Option<usize>) -> Accessible {
@@ -5849,7 +5907,10 @@ mod tests {
             .find("    fn page_field_command(")
             .expect("page_field_command");
         let command = &pane[at..at + pane[at..].find("\n    }\n").expect("its end")];
-        assert!(command.contains("state.takes(key, mods)"), "{command}");
+        assert!(
+            command.contains("state.takes(press.key, press.mods)"),
+            "{command}"
+        );
         assert!(command.contains("field_command_key("), "{command}");
         assert!(command.contains("field.state(kind)"), "{command}");
     }
@@ -6051,6 +6112,250 @@ mod tests {
             event_key(Some("\u{7f}"), Some("\u{7f}"), alt),
             Some(Key::Backspace)
         );
+    }
+
+    /// What AppKit says of a key event, written from a keyboard layout's data and not read from the
+    /// keyboard the machine has in use (a test cannot choose that one): `characters` is what the key
+    /// types with every modifier held, but not for ⌘ (which leaves shift out: ⌘⇧ and the key right of
+    /// 0 on a Turkish keyboard makes `*`) and not for ⌃ (a control character), `charactersIgnoringModifiers`
+    /// is shift alone, and what the key types with no modifier is `characters(byApplyingModifiers: [])`.
+    fn appkit_says(
+        cap: &bt_shell_common::native_view::keyboards::Cap,
+        mods: Mods,
+    ) -> (String, String, String) {
+        let layer = |shift: bool, alt: bool| match (shift, alt) {
+            (false, false) => cap.plain,
+            (true, false) => cap.shift,
+            (false, true) => cap.alt,
+            (true, true) => cap.alt_shift,
+        };
+        let text = |c: Option<char>| c.map(String::from).unwrap_or_default();
+        let characters = if mods.control {
+            "\u{1}".to_owned()
+        } else if mods.command {
+            text(layer(false, mods.alt))
+        } else {
+            text(layer(mods.shift, mods.alt))
+        };
+        (characters, text(layer(mods.shift, false)), text(cap.plain))
+    }
+
+    /// Whether AppKit makes a key of the page's of a character: not a control character, and not
+    /// its private-use range (Home, F1 …, which have their names; ⌥⇧K types U+F8FF on a US keyboard).
+    fn is_a_key_character(c: char) -> bool {
+        !c.is_control() && !('\u{f700}'..='\u{f8ff}').contains(&c)
+    }
+
+    /// A page reads a key by two characters whatever the keyboard: for every key of the US and the
+    /// Turkish-QWERTY-PC layouts, with every combination of the four modifiers, what is told is
+    /// what the kit's own model of the layout says a host tells (`Layout::press_of`): the character
+    /// the key typed (with shift alone for ⌘ and ⌃, with everything held for text) and the one it
+    /// types alone; a key that types nothing is its character alone.
+    #[test]
+    fn a_key_is_told_to_the_page_as_the_two_characters_it_types_on_every_layout() {
+        use bt_shell_common::native_view::keyboards::Layout;
+        let mut told = 0;
+        for layout in Layout::all() {
+            for cap in layout.caps() {
+                for bits in 0..16u8 {
+                    let mods = Mods {
+                        shift: bits & 1 != 0,
+                        control: bits & 2 != 0,
+                        alt: bits & 4 != 0,
+                        command: bits & 8 != 0,
+                    };
+                    let (characters, ignoring, alone) = appkit_says(cap, mods);
+                    let got = event_press(Some(&characters), Some(&ignoring), Some(&alone), mods);
+                    let expected = match layout.press_of(cap, mods) {
+                        Some(press) => match press.key {
+                            Key::Character(c) if !is_a_key_character(c) => None,
+                            _ => Some(press),
+                        },
+                        None => cap
+                            .plain
+                            .filter(|c| is_a_key_character(*c))
+                            .map(|base| Press {
+                                key: Key::Character(base),
+                                base: Some(base),
+                                mods,
+                            }),
+                    };
+                    assert_eq!(
+                        got,
+                        expected,
+                        "{} code {} {mods:?}",
+                        layout.name(),
+                        cap.code
+                    );
+                    told += 1;
+                }
+            }
+        }
+        // Every key of both layouts was held to every combination of the four modifiers.
+        let keys: usize = Layout::all().iter().map(|layout| layout.caps().len()).sum();
+        assert_eq!(told, keys * 16);
+    }
+
+    /// The keys a person cannot press where their keyboard has no such key, and the ones a page
+    /// bound by the character that is written on them (the ones of the day: `cmd+?` on a Turkish
+    /// keyboard), as the layouts' data says them.
+    #[test]
+    fn the_key_that_types_a_question_mark_with_shift_is_told_as_one_on_both_keyboards() {
+        use bt_shell_common::native_view::keyboards::{Cap, Layout};
+        let turkish = Layout::named("turkish-q").expect("the Turkish layout");
+        let us = Layout::us();
+        let cap = |layout: &Layout, code: u8| -> Cap {
+            *layout
+                .caps()
+                .iter()
+                .find(|cap| cap.code == code)
+                .expect("a key")
+        };
+        let told = |layout: &Layout, code: u8, mods: Mods| {
+            let (characters, ignoring, alone) = appkit_says(&cap(layout, code), mods);
+            event_press(Some(&characters), Some(&ignoring), Some(&alone), mods)
+        };
+        let command = Mods {
+            command: true,
+            ..Mods::default()
+        };
+        let command_shift = Mods {
+            shift: true,
+            ..command
+        };
+        let alt = Mods {
+            alt: true,
+            ..Mods::default()
+        };
+        // ⌘⇧ and the key right of 0: `?` typed and `*` alone on a Turkish keyboard (what AppKit
+        // says there is `*` for `characters` and `?` for `charactersIgnoringModifiers`).
+        assert_eq!(
+            appkit_says(&cap(turkish, 27), command_shift),
+            ("*".into(), "?".into(), "*".into())
+        );
+        let question = Shortcut::parse("cmd+?").expect("a shortcut");
+        let press = told(turkish, 27, command_shift).expect("a key");
+        assert_eq!(
+            press,
+            Press::new(Key::Character('?'), command_shift).with_base('*')
+        );
+        assert!(question.matches(press));
+        // ⌘⇧/ on a US keyboard: `?` typed and `/` alone.
+        let press = told(us, 44, command_shift).expect("a key");
+        assert_eq!(
+            press,
+            Press::new(Key::Character('?'), command_shift).with_base('/')
+        );
+        assert!(question.matches(press));
+        // ⌥8 with no ⌘ is text on a Turkish keyboard: `[` typed, `8` alone; with ⌘ it is a command and
+        // ⌥ a modifier, so that `[` is not what a command is on that keyboard.
+        let press = told(turkish, 28, alt).expect("a key");
+        assert_eq!(press, Press::new(Key::Character('['), alt).with_base('8'));
+        assert!(Shortcut::parse("[").expect("a key").matches(press));
+        let with_command = Mods {
+            alt: true,
+            ..command
+        };
+        let press = told(turkish, 28, with_command).expect("a key");
+        assert_eq!(
+            press,
+            Press::new(Key::Character('8'), with_command).with_base('8')
+        );
+        assert!(!Shortcut::parse("cmd+[").expect("a key").matches(press));
+        // ⌘⇧ and the key of `.` on both: the key that types `.`, whatever shift makes of it.
+        let dot = Shortcut::parse("cmd+shift+.").expect("a shortcut");
+        assert!(dot.matches(told(us, 47, command_shift).expect("a key")));
+        assert!(dot.matches(told(turkish, 44, command_shift).expect("a key")));
+        // A dead key (⌥E on a US keyboard, ⌥ and the comma on a Turkish one) is its key alone.
+        let press = told(us, 14, alt).expect("a key");
+        assert_eq!(press, Press::new(Key::Character('e'), alt).with_base('e'));
+        assert!(Shortcut::parse("alt+e").expect("a shortcut").matches(press));
+        let press = told(turkish, 42, alt).expect("a key");
+        assert_eq!(press, Press::new(Key::Character(','), alt).with_base(','));
+        // The named keys stay named, whatever is held, and have no second character.
+        assert_eq!(
+            event_press(
+                Some("\u{f702}"),
+                Some("\u{f702}"),
+                Some("\u{f702}"),
+                command
+            ),
+            Some(Press::new(Key::Left, command))
+        );
+        assert_eq!(
+            event_press(
+                Some("\u{19}"),
+                Some("\t"),
+                Some("\t"),
+                Mods {
+                    shift: true,
+                    ..Mods::default()
+                }
+            ),
+            Some(Press::new(
+                Key::Tab,
+                Mods {
+                    shift: true,
+                    ..Mods::default()
+                }
+            ))
+        );
+        // A key with nothing to say, with or without a base, is none.
+        assert_eq!(event_press(Some(""), Some(""), Some(""), alt), None);
+        assert_eq!(event_press(None, None, None, Mods::default()), None);
+    }
+
+    /// The event is read as the rule says, by a source scan: what the key types alone is AppKit's
+    /// `characters(byApplyingModifiers: [])`, which asks the keyboard in use through the system's
+    /// text services and so is not asked on a test's thread (a test that did came back never, most
+    /// likely waiting for the main queue, which the harness holds), and the rest is the pure
+    /// function above, held to the layouts' data.
+    #[test]
+    fn an_event_is_read_for_what_it_typed_and_for_what_appkit_says_its_key_types_alone() {
+        let source = include_str!("native_page.rs");
+        let code = &source[..source.find("#[cfg(test)]").expect("the tests follow")];
+        let at = code
+            .find("pub(crate) fn event_key_of(")
+            .expect("event_key_of");
+        let body = &code[at..at + code[at..].find("\n}\n").expect("its end")];
+        for word in [
+            "event.characters()",
+            "event.charactersIgnoringModifiers()",
+            "event.charactersByApplyingModifiers(NSEventModifierFlags::empty())",
+            "event_press(",
+        ] {
+            assert!(body.contains(word), "{word}: {body}");
+        }
+    }
+
+    /// The three menu items that are enabled only at times are the ones the list of keys pencere
+    /// warns a page of leaves out (`shortcuts::table`'s test holds the list to the table): the
+    /// card of a new server asks (`installProgramsHere:`, `programsNotHere:`) or an upload goes on
+    /// (`cancelUpload:`) — then the menu takes their key, and at any other time a page has it. A
+    /// source scan of what enables each; the other items of the list are enabled whenever a page
+    /// is in front (the palette's and the new group's grey only without a window or while a
+    /// question is up on it).
+    #[test]
+    fn the_menu_items_enabled_only_at_times_are_the_ones_pencere_does_not_list() {
+        let between = |source: &'static str, from: &str, to: &str| -> &'static str {
+            let code = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+            let at = code.find(from).expect(from);
+            let rest = &code[at..];
+            &rest[..rest.find(to).expect(to)]
+        };
+        let card = between(
+            include_str!("app.rs"),
+            "item.action() == Some(sel!(installProgramsHere:))",
+            "item.action() == Some(sel!(openSettingsFile:))",
+        );
+        assert!(card.contains("sel!(programsNotHere:)"), "{card}");
+        assert!(card.contains("asking.is_some()"), "{card}");
+        let upload = between(
+            include_str!("pane.rs"),
+            "action == Some(sel!(cancelUpload:))",
+            "action == Some(sel!(forgetPassword:))",
+        );
+        assert!(upload.contains("uploads.borrow().active()"), "{upload}");
     }
 
     #[test]

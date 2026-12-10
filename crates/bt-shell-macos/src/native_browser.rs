@@ -49,8 +49,8 @@ use bt_gpu::{Renderer, UiBitmap, UiImage, UiList, UiQuad, UiRect};
 use bt_shell_common::browser::helper::Manager;
 use bt_shell_common::browser::rooms::{Effect, Frames, Rooms};
 use bt_shell_common::native_view::{
-    BrowserAsk, BrowserSlot, BrowserState, Button, GesturePhase, Id, Input, Mods, Outline, Phase,
-    Point, Surfaces, browser_room,
+    BrowserAsk, BrowserSlot, BrowserState, Button, GesturePhase, Id, Input, Key, Mods, Outline,
+    Phase, Point, Press, Surfaces, browser_room,
 };
 use objc2_app_kit::NSEvent;
 
@@ -363,6 +363,10 @@ pub(crate) struct PageBrowsers {
     shape: Cell<Cursor>,
     /// The keys that are down, by the Mac's key code.
     down: RefCell<HashMap<u16, KeyData>>,
+    /// What the key of each code was when it last went down, as the page reads a key
+    /// ([`crate::native_page::event_key_of`]): the engine gives a key nobody used back by its code,
+    /// and says what it made, not what it makes alone, which the page's shortcuts are read by.
+    pressed: RefCell<HashMap<u16, Press>>,
     typing: RefCell<Typing>,
     /// A key event is being interpreted by the system's text handling: its text is the key's.
     interpreting: Cell<bool>,
@@ -414,6 +418,7 @@ impl PageBrowsers {
             over: Cell::new(None),
             shape: Cell::new(Cursor::Arrow),
             down: RefCell::new(HashMap::new()),
+            pressed: RefCell::new(HashMap::new()),
             typing: RefCell::new(Typing::default()),
             interpreting: Cell::new(false),
             pressed_at: Cell::new(Point::new(0.0, 0.0)),
@@ -509,11 +514,29 @@ impl PageBrowsers {
                 handle.page().browser_window(id, &url, background);
                 true
             }
-            Effect::UnusedKey(_, key, mods, down) => {
+            Effect::UnusedKey(_, key, mods, native, down) => {
+                // The press of the key's code, where it is the press the engine gave back (it says
+                // the key as what the key made with shift alone, in lower case, so the press agrees
+                // by that or by what the key types alone); else the key as it came.
+                let same = |a: Key, b: Key| match (a, b) {
+                    (Key::Character(a), Key::Character(b)) => a.to_lowercase().eq(b.to_lowercase()),
+                    (a, b) => a == b,
+                };
+                let press = u16::try_from(native)
+                    .ok()
+                    .and_then(|code| self.pressed.borrow().get(&code).copied())
+                    .filter(|press| {
+                        press.mods == mods
+                            && (same(press.key, key)
+                                || press
+                                    .base
+                                    .is_some_and(|base| same(Key::Character(base), key)))
+                    })
+                    .unwrap_or(Press::new(key, mods));
                 if down {
-                    handle.input(Input::Key { key, mods }, mods);
+                    handle.input(Input::key(press), press.mods);
                 } else {
-                    handle.key_up(key, mods);
+                    handle.key_up(press);
                 }
                 true
             }
@@ -979,8 +1002,8 @@ impl PageBrowsers {
         let Some(room) = self.focused.get() else {
             return false;
         };
-        if let Some((key, mods)) = crate::native_page::event_key_of(event)
-            && self.rooms.borrow().page_key(room, key, mods)
+        if let Some(press) = crate::native_page::event_key_of(event)
+            && self.rooms.borrow().page_key(room, press)
             && self.typing.borrow().marked.is_empty()
         {
             return false;
@@ -1051,11 +1074,20 @@ impl PageBrowsers {
         }
     }
 
+    /// What the key of `event` is, as the page reads a key, kept by its code for the engine's
+    /// answer ([`Self::pressed`]).
+    fn remember_press(&self, event: &NSEvent) {
+        if let Some(press) = crate::native_page::event_key_of(event) {
+            self.pressed.borrow_mut().insert(event.keyCode(), press);
+        }
+    }
+
     /// A key that is no text: down (with the commands the system named for it), its character
     /// where it makes one, and (when it comes) up.
     fn raw(&self, room: Id, event: &NSEvent, characters: &str, commands: Vec<String>) {
         let key = key_data(event, characters, event.keyCode());
         self.down.borrow_mut().insert(event.keyCode(), key);
+        self.remember_press(event);
         self.send(room, |browser| Command::Key {
             browser,
             kind: KeyKind::Down,
@@ -1077,6 +1109,7 @@ impl PageBrowsers {
         let mut key = key_data(event, text, event.keyCode());
         key.character = input::unit_of(text);
         self.down.borrow_mut().insert(event.keyCode(), key);
+        self.remember_press(event);
         self.send(room, |browser| Command::Key {
             browser,
             kind: KeyKind::Down,

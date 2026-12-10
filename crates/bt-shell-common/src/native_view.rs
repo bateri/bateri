@@ -63,6 +63,9 @@ pub use page::{
     Contain, FieldLine, MenuUp, Opening, PageEditors, PageHandle, ShownMenu, contain_with,
     contained, containers_demo, script_page,
 };
+// The keyboards the kit holds a page's keys to (US and Turkish-QWERTY-PC, written from macOS's) and
+// the keys it warns a page of: what the shell's tests read a key's two characters against.
+pub use pencere_drive::keyboards;
 pub use pencere_drive::{
     CarryOut, Drained, Field, Held, Host, Outline, Painted, Placement, Reading, ReadingInput,
     Route, Scrolling, Tip, ZOOM_TEXT, carriable,
@@ -76,7 +79,7 @@ pub use pencere_view::{
     Accessible, AccessibleRole, Action, Bars, BrowserAsk, BrowserSlot, BrowserState, Button, Carry,
     CarryFile, Command, Cursor, FieldKind, FieldState, FileEntry, FileSource, Fill, GesturePhase,
     Id, Input, Key, KeyConvention, Keyboard, Menu, MenuEntry, Mods, Panel, Payload, Phase, Point,
-    Rect, Role, Saving, Shortcut, Sort, State, TerminalLook, WallTime, copy_key, go_refusal,
+    Press, Rect, Role, Saving, Shortcut, Sort, State, TerminalLook, WallTime, copy_key, go_refusal,
 };
 use pencere_view::{
     Clip, Color, DrawList, Figure, Measure, Metrics, Paint, Picture, Quad, Run, Source,
