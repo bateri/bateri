@@ -347,6 +347,12 @@ impl ViewFiles {
         }
     }
 
+    /// How many places the table holds (a test asks what is left of what a program was let make).
+    #[cfg(test)]
+    pub(super) fn rows(&self) -> usize {
+        lock(&self.table).len()
+    }
+
     /// The place `handle` names, an application's promise, is given up with `ending`, and what the
     /// program had sent for it is thrown away. `None` where `handle` names no such place or it is
     /// over already or its file has its name (the promise is kept: it cannot be given up); else
@@ -850,15 +856,20 @@ impl Worker {
                     self.outcomes.entry_made(make, result);
                 }
                 Job::Finish { finish, folder } => {
-                    let result = match self.folder(&folder) {
+                    let found = self.folder(&folder);
+                    let result = match &found {
                         Some(folder) => folder.finish(),
                         None => Err(FileError::Io),
                     };
+                    if let Some(folder) = &found {
+                        self.let_go_of_children(folder);
+                    }
                     self.outcomes.folder_finished(finish, result);
                 }
                 Job::AbortFolder { folder } => {
                     if let Some(folder) = self.folder(&folder) {
                         folder.abort();
+                        self.let_go_of_children(&folder);
                     }
                 }
             }
@@ -879,6 +890,16 @@ impl Worker {
         match lock(&self.table).get(handle)? {
             Row::Folder(folder) => Some(Arc::clone(folder)),
             _ => None,
+        }
+    }
+
+    /// The places of the files of a folder that is over are held no more: a file the program made
+    /// and never wrote, or gave up without a word the terminal hears, would otherwise stay in the
+    /// table for as long as the view does, and a program can make files as long as it likes.
+    fn let_go_of_children(&self, folder: &Folder) {
+        for handle in folder.take_children() {
+            lock(&self.parts).remove(&handle);
+            forget_child(&self.table, &handle);
         }
     }
 

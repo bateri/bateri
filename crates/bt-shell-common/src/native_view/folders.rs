@@ -123,6 +123,13 @@ impl Folder {
         lock(&self.children).remove(handle);
     }
 
+    /// The files the folder still holds the places of, and holds them no more.
+    pub(super) fn take_children(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.children))
+            .into_iter()
+            .collect()
+    }
+
     /// Whether a fetch of the place of any file of the folder is under way.
     pub(super) fn fetching(&self, transfers: &Transfers) -> bool {
         lock(&self.children)
@@ -701,6 +708,31 @@ mod tests {
         fn pipe_ready(&self, _: u32) {}
         fn staged(&self, _: u32, _: Result<u64, StageError>) {}
         fn fetched(&self, _: u32, _: Result<u64, FetchError>) {}
+    }
+
+    /// A file the program was let make and never wrote is a place the folder holds until the folder is
+    /// over, and not for as long as the view: a program that makes a file and gives it up (the terminal
+    /// hears nothing of a place that was never written) cannot grow the table by doing it again.
+    #[test]
+    fn the_places_of_files_a_folder_never_got_are_let_go_of_when_the_folder_is_over() {
+        let rig = Rig::new("photos");
+        let alone = rig.files().rows();
+        for index in 0..8 {
+            assert_eq!(
+                rig.file(&format!("never {index}"), &format!("c10{index}")),
+                Ok(None)
+            );
+        }
+        assert_eq!(rig.files().rows(), alone + 8);
+        rig.files().abort_folder(FOLDER);
+        wait_until("the places to be let go of", || rig.files().rows() == alone);
+        // A folder that is named holds none either.
+        let rig = Rig::new("photos");
+        let alone = rig.files().rows();
+        rig.put("one.txt", "c001", b"one");
+        assert_eq!(rig.file("never.txt", "c002"), Ok(None));
+        assert_eq!(rig.finish(), Ok(()));
+        wait_until("the places to be let go of", || rig.files().rows() == alone);
     }
 
     /// A folder the program is asked to build in a folder of the test's, and what the terminal
