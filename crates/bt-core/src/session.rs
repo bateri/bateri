@@ -12733,11 +12733,38 @@ impl Session {
             .flatten()
     }
 
-    /// The person or the terminal gave up the place `handle` names (a file an application asked
-    /// for of a drag out of the view): the program is refused what it sends for it from now on.
-    pub fn abandon_save(&self, handle: &str) {
+    /// An application the person let a drag out of the view go on asks for the **folder** called
+    /// `name` that the drag said it carried (§8.12): the place the program builds the folder's
+    /// tree by, or `None` as for [`Self::grant_dropped`].
+    pub fn grant_dropped_folder(
+        &self,
+        view: pencere::ViewId,
+        name: &str,
+    ) -> Option<pencere::Dropped> {
         self.adapter
-            .view(|conversation| conversation.abandon_save(handle));
+            .view(|conversation| conversation.grant_dropped_folder(view, name))
+            .flatten()
+    }
+
+    /// The person or the terminal gave up the place `handle` names (a file or a folder an
+    /// application asked for of a drag out of the view): the program is refused what it sends for
+    /// it from now on. What this says to the program (a `finish` of a folder that was out is
+    /// answered `cancelled`) takes the lane the view's words take, so that it is dropped with the
+    /// view and never typed at the shell that has the tty next.
+    pub fn abandon_save(&self, handle: &str) {
+        self.view_words(|conversation| conversation.abandon_save(handle));
+    }
+
+    /// What came of the [`pencere::Action::MakeEntry`] whose `make` this is: the program is told
+    /// (§8.12). `Ok(Some(name))` says a link landed under another name than the one asked.
+    pub fn entry_made(&self, make: u32, result: Result<Option<String>, pencere::EntryError>) {
+        self.view_words(|conversation| conversation.entry_made(make, result));
+    }
+
+    /// What came of the [`pencere::Action::FinishFolder`] whose `finish` this is: the folder has its
+    /// name, or it did not get it and why.
+    pub fn folder_finished(&self, finish: u32, result: Result<(), pencere::FileError>) {
+        self.view_words(|conversation| conversation.folder_finished(finish, result));
     }
 
     /// What came of the [`pencere::Action::ReadFile`] whose `read` this is: the bytes, or what went

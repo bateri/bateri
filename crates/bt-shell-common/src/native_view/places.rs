@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::files::{Part, Quarantine, lock};
+use super::folders::Folder;
 use crate::download::keep_both_names;
 
 /// How the promise of an application that asked for a file ended.
@@ -157,7 +158,7 @@ impl Landing {
         lock(&self.state).phase == Phase::Over
     }
 
-    fn say(&self, ending: Ending) {
+    pub(super) fn say(&self, ending: Ending) {
         // The promise is called with no lock held: what it does is the system's.
         let settle = lock(&self.settle).take();
         if let Some(settle) = settle {
@@ -182,10 +183,32 @@ impl Landing {
         state.phase = Phase::Named;
         Ok(landed)
     }
+
+    /// Does `name`, which gives the thing the place promised its name, only while the place is
+    /// wanted, and under the state's lock, so that [`Self::close`] is before it or after it; the
+    /// place is named when it succeeds. What a folder is given its name by (the file system's
+    /// exclusive rename of its tree) is the one step.
+    pub(super) fn name_with<R>(&self, name: impl FnOnce() -> io::Result<R>) -> Result<R, Naming> {
+        let mut state = lock(&self.state);
+        if state.phase != Phase::Waiting {
+            return Err(Naming::Over);
+        }
+        let named = name().map_err(Naming::Io)?;
+        state.phase = Phase::Named;
+        Ok(named)
+    }
+
+    /// Does `act` only while the place is wanted, under the state's lock, as [`Self::name_with`]
+    /// does: `None` where the place is over or named. A file of a folder is given its name this
+    /// way, so that the folder that is given up or named never has a file land in it after.
+    pub(super) fn while_waiting<R>(&self, act: impl FnOnce() -> R) -> Option<R> {
+        let state = lock(&self.state);
+        (state.phase == Phase::Waiting).then(act)
+    }
 }
 
 /// How many names are tried for one file: the place's own and the numbered ones after it.
-const MOST_NAMES: usize = 1000;
+pub(super) const MOST_NAMES: usize = 1000;
 
 /// Gives `part` the name `target` or, where something is there, the next free one in Finder's form
 /// (`name 2.ext`, `name 3.ext`: [`keep_both_names`], the numbering a download is given too). Each
@@ -213,6 +236,18 @@ pub(super) struct Place {
     /// The place an application asked for of a drag out of a view; none for one the person chose
     /// in the Save panel.
     pub(super) landing: Option<Arc<Landing>>,
+    /// The place of a file of a folder the application asked for (§8.12): the folder it goes in
+    /// and where in it. It has **no landing of its own**: the promise is the folder's, which the
+    /// file may touch and ask whether it is still wanted, and never end.
+    pub(super) child: Option<Child>,
+}
+
+/// Where a file of a folder goes: the folder, the folders on the way to it and the name it asks for.
+#[derive(Clone)]
+pub(super) struct Child {
+    pub(super) folder: Arc<Folder>,
+    pub(super) parent: Vec<String>,
+    pub(super) name: String,
 }
 
 impl Place {
@@ -221,6 +256,20 @@ impl Place {
         Self {
             target,
             landing: None,
+            child: None,
+        }
+    }
+
+    /// The place of the file `name` of the folders `parent` of `folder`.
+    pub(super) fn of_folder(folder: Arc<Folder>, parent: Vec<String>, name: String) -> Self {
+        Self {
+            target: std::path::PathBuf::new(),
+            landing: None,
+            child: Some(Child {
+                folder,
+                parent,
+                name,
+            }),
         }
     }
 
@@ -229,6 +278,7 @@ impl Place {
         Self {
             target,
             landing: Some(landing),
+            child: None,
         }
     }
 
@@ -237,6 +287,13 @@ impl Place {
     /// free name where a file is at its own) and its promise is kept when the name is there. What is not named ends the promise, with what the person
     /// can read.
     pub(super) fn keep(&self, part: Part, quarantine: &Quarantine) -> Result<(), Naming> {
+        // A file of a folder is named by the folder, in the folder, when it lands: never by a path
+        // (and never a place the person chose, which is replaced).
+        if let Some(child) = &self.child {
+            return child
+                .folder
+                .land(part, &child.parent, &child.name, quarantine);
+        }
         let Some(landing) = &self.landing else {
             part.keep(&self.target).map_err(Naming::Io)?;
             quarantine(&self.target);

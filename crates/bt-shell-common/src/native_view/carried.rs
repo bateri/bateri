@@ -32,14 +32,16 @@ const EXTENSION_MAX: usize = 16;
 /// anything of is not kept for ever.
 const KEPT: usize = 8;
 
-/// A file another application is promised: which of the carry's files it is (a file whose name
-/// leaves nothing is not promised and the others keep their numbers), what it is called and its
-/// type, where the view said one.
+/// A file or a folder another application is promised: which of the carry's files it is (a file
+/// whose name leaves nothing is not promised and the others keep their numbers), what it is called
+/// and its type, where the view said one, and whether it is a folder (a promise of the type
+/// `public.folder`: the program builds its tree where the application asked for it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Promise {
     pub index: usize,
     pub name: String,
     pub media_type: Option<String>,
+    pub folder: bool,
 }
 
 /// What a drag hands the applications other than a terminal pane.
@@ -92,6 +94,7 @@ pub fn offer(carry: &Carry, names: &[Option<String>]) -> Offer {
                     index,
                     name: name.clone(),
                     media_type: file.media_type.clone(),
+                    folder: file.folder,
                 })
             })
             .collect();
@@ -161,6 +164,8 @@ fn unique(name: String, given: &[String]) -> String {
 struct Slot {
     name: Option<String>,
     size: u64,
+    /// It is a folder: the application is given a place the tree is built in.
+    folder: bool,
     /// An application has asked for it: it is asked for once.
     asked: bool,
 }
@@ -170,6 +175,9 @@ struct Slot {
 struct Drag<V> {
     view: V,
     element: Id,
+    /// The number the page counted the drag under ([`pencere_drive::CarryOut::drag`]): the page is
+    /// told which of its drags a place is for by it, not by the terminal's own number.
+    page_drag: u64,
     slots: Vec<Slot>,
 }
 
@@ -180,12 +188,16 @@ pub struct Wanted<V = ViewId> {
     pub view: V,
     /// The element that carried: the page is told which of its drags this is.
     pub element: Id,
+    /// The number the page counted the drag under, which the page is told with the element.
+    pub page_drag: u64,
     /// Which of the carry's files it is.
     pub index: usize,
     /// What it is promised under.
     pub name: String,
-    /// How long the view said it is.
+    /// How long the view said it is (a folder has no length).
     pub size: u64,
+    /// It is a folder.
+    pub folder: bool,
 }
 
 /// Why a file asked for is not kept.
@@ -230,9 +242,16 @@ impl<V> Default for Drags<V> {
 }
 
 impl<V: Copy> Drags<V> {
-    /// A drag of `carry` out of the view `view`, from the element `element`, begins: the number
-    /// the drag is kept under and the names of its files ([`dropped_names`]).
-    pub fn begin(&mut self, view: V, element: Id, carry: &Carry) -> (u64, Vec<Option<String>>) {
+    /// A drag of `carry` out of the view `view`, from the element `element`, which the page counts
+    /// as its drag `page_drag`, begins: the number the drag is kept under and the names of its
+    /// files ([`dropped_names`]).
+    pub fn begin(
+        &mut self,
+        view: V,
+        element: Id,
+        page_drag: u64,
+        carry: &Carry,
+    ) -> (u64, Vec<Option<String>>) {
         let names = dropped_names(&carry.files);
         let slots = names
             .iter()
@@ -240,6 +259,7 @@ impl<V: Copy> Drags<V> {
             .map(|(name, file)| Slot {
                 name: name.clone(),
                 size: file.size,
+                folder: file.folder,
                 asked: false,
             })
             .collect();
@@ -250,6 +270,7 @@ impl<V: Copy> Drags<V> {
             Drag {
                 view,
                 element,
+                page_drag,
                 slots,
             },
         ));
@@ -278,7 +299,7 @@ impl<V: Copy> Drags<V> {
             .iter_mut()
             .find(|(number, _)| *number == drag)
             .ok_or(Refusal::Unknown)?;
-        let (view, element) = (kept.view, kept.element);
+        let (view, element, page_drag) = (kept.view, kept.element, kept.page_drag);
         let slot = kept.slots.get_mut(index).ok_or(Refusal::Unknown)?;
         let name = slot.name.clone().ok_or(Refusal::Unknown)?;
         if slot.asked {
@@ -288,9 +309,11 @@ impl<V: Copy> Drags<V> {
         Ok(Wanted {
             view,
             element,
+            page_drag,
             index,
             name,
             size: slot.size,
+            folder: slot.folder,
         })
     }
 
@@ -321,6 +344,7 @@ mod tests {
             name: name.to_owned(),
             size,
             media_type: media_type.map(str::to_owned),
+            folder: false,
         }
     }
 
@@ -386,11 +410,13 @@ mod tests {
                     index: 1,
                     name: "ok.txt".to_owned(),
                     media_type: Some("text/plain".to_owned()),
+                    folder: false,
                 },
                 Promise {
                     index: 3,
                     name: "fine.png".to_owned(),
                     media_type: Some("image/png".to_owned()),
+                    folder: false,
                 },
             ])
         );
@@ -490,16 +516,21 @@ mod tests {
             file("b.txt", 20, None),
         ]);
         let mut drags: Drags<u8> = Drags::default();
-        let (drag, named) = drags.begin(view, element, &carry);
+        // The page counts its own drags: the number it said is the one an asker is given back,
+        // not the terminal's (the two are told apart by being different here).
+        let (drag, named) = drags.begin(view, element, 41, &carry);
         assert_eq!(named.len(), 3);
+        assert_ne!(drag, 41);
         assert_eq!(
             drags.ask(drag, 2),
             Ok(Wanted {
                 view,
                 element,
+                page_drag: 41,
                 index: 2,
                 name: "b.txt".to_owned(),
                 size: 20,
+                folder: false,
             })
         );
         assert_eq!(
@@ -519,9 +550,9 @@ mod tests {
         assert!(drags.is_empty());
         assert_eq!(drags.ask(drag, 0), Err(Refusal::Unknown));
         // The first of more than are kept is let go of.
-        let first = drags.begin(view, element, &carry).0;
+        let first = drags.begin(view, element, 1, &carry).0;
         for _ in 0..KEPT {
-            drags.begin(view, element, &carry);
+            drags.begin(view, element, 1, &carry);
         }
         assert_eq!(drags.len(), KEPT);
         assert_eq!(drags.ask(first, 0), Err(Refusal::Unknown));
@@ -531,5 +562,31 @@ mod tests {
             "the one that was let go of"
         );
         assert!(drags.take_evicted().is_empty(), "told once");
+    }
+
+    /// A folder the view carries is promised as a folder, under one part of its name as a file is,
+    /// and is asked for once like a file: what is asked for says it is one.
+    #[test]
+    fn a_folder_is_promised_as_a_folder_and_asked_for_once() {
+        let (view, element) = (7_u8, Id::new(7));
+        let folder = CarryFile {
+            folder: true,
+            ..file("photos", 0, None)
+        };
+        let carry = Carry::path("/a").files(vec![file("a.txt", 3, None), folder]);
+        let named = dropped_names(&carry.files);
+        let Offer::Files(promises) = offer(&carry, &named) else {
+            panic!("a promise for each");
+        };
+        assert_eq!(
+            promises.iter().map(|p| p.folder).collect::<Vec<_>>(),
+            [false, true]
+        );
+        let mut drags: Drags<u8> = Drags::default();
+        let (drag, _) = drags.begin(view, element, 5, &carry);
+        let asked = drags.ask(drag, 1).expect("asked");
+        assert!(asked.folder && asked.name == "photos" && asked.page_drag == 5);
+        assert_eq!(drags.ask(drag, 1), Err(Refusal::Again));
+        assert!(!drags.ask(drag, 0).expect("the file").folder);
     }
 }

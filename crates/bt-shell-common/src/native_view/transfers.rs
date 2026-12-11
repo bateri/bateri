@@ -30,7 +30,9 @@ use std::time::{Duration, Instant};
 
 use bt_core::pencere::{FetchError, FileError, StageError};
 
-use super::files::{GivenFile, Outcomes, Part, Quarantine, Row, lock, read_error, write_error};
+use super::files::{
+    GivenFile, Outcomes, Part, Quarantine, Row, forget_child, lock, read_error, write_error,
+};
 use super::places::{Ending, Naming, Place};
 use crate::stage::{self, Way};
 
@@ -487,12 +489,26 @@ fn fetch_error(error: io::Error) -> FetchError {
 /// (`route`) is one the program goes on with, and one taken back is the session's or ours to
 /// answer.
 fn end_place(ground: &Ground, handle: &str, ended: Option<&Result<u64, FetchError>>) {
-    let Some(Err(error)) = ended else {
+    let Some(ended) = ended else {
         return;
     };
-    if matches!(error, FetchError::Route { .. }) {
+    if matches!(ended, Err(FetchError::Route { .. })) {
         return;
     }
+    // A file of a folder is held no more once its fetch is over, and a disk with no room says so
+    // for the folder; the file's failure ends no promise but its own (a file of a folder has none:
+    // the program goes on with the rest, and the file is left out).
+    if matches!(ended, Err(FetchError::Space))
+        && let Some(Row::Save(Place {
+            child: Some(child), ..
+        })) = lock(&ground.table).get(handle)
+    {
+        child.folder.note_full();
+    }
+    forget_child(&ground.table, handle);
+    let Err(error) = ended else {
+        return;
+    };
     let landing = match lock(&ground.table).get(handle) {
         Some(Row::Save(place)) => place.landing.clone(),
         _ => None,
@@ -530,6 +546,13 @@ fn take_part(
     if offset > size {
         return Err(FetchError::Size);
     }
+    // A file of a folder has no length said: what it fetches is the folder's silence, and is refused
+    // once the folder is over.
+    if let Some(child) = &place.child
+        && !child.folder.touch()
+    {
+        return Err(FetchError::Io);
+    }
     // A file an application asked for has the length the view said, and a program that says
     // another sends bytes that are not that file's: it is told before they come.
     if let Some(landing) = &place.landing {
@@ -546,7 +569,11 @@ fn take_part(
     let earlier = lock(&ground.parts).remove(handle);
     let part = if offset == 0 {
         drop(earlier);
-        Part::create(&place.target, handle).map_err(fetch_error)?
+        match &place.child {
+            Some(child) => child.folder.create_part(handle),
+            None => Part::create(&place.target, handle),
+        }
+        .map_err(fetch_error)?
     } else {
         match earlier {
             Some(part) if part.length == offset => part,
@@ -665,6 +692,8 @@ mod tests {
     impl Outcomes for Tell {
         fn file_read(&self, _: u32, _: Result<Vec<u8>, FileError>) {}
         fn file_written(&self, _: u32, _: Result<(), FileError>) {}
+        fn entry_made(&self, _: u32, _: Result<Option<String>, bt_core::pencere::EntryError>) {}
+        fn folder_finished(&self, _: u32, _: Result<(), FileError>) {}
         fn pipe_ready(&self, transfer: u32) {
             let _ = lock(&self.0).send(Told::PipeReady(transfer));
         }

@@ -3641,6 +3641,465 @@ return {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The pane's side of a folder a program builds for an application that asked for it: what the
+    /// session asks of the pane, done as the pane does it, with a count of what asked for bytes in
+    /// the stream and of what went through the pipe.
+    struct FolderPane {
+        session: Arc<bt_core::Session>,
+        files: Arc<crate::native_view::ViewFiles>,
+        started: bool,
+        said: Vec<String>,
+        in_the_stream: u32,
+        fetched: u32,
+        unstaged: u32,
+        made: u32,
+        finished: u32,
+        aborted: u32,
+        calls: u32,
+    }
+
+    impl FolderPane {
+        fn new(
+            session: &Arc<bt_core::Session>,
+            files: &Arc<crate::native_view::ViewFiles>,
+        ) -> Self {
+            let mut pane = Self {
+                session: Arc::clone(session),
+                files: Arc::clone(files),
+                started: false,
+                said: Vec::new(),
+                in_the_stream: 0,
+                fetched: 0,
+                unstaged: 0,
+                made: 0,
+                finished: 0,
+                aborted: 0,
+                calls: 0,
+            };
+            crate::child::wait_until("the view to start", || {
+                pane.pump();
+                pane.started
+            });
+            pane
+        }
+
+        fn pump(&mut self) {
+            use bt_core::pencere::Action;
+            for action in self.session.take_view_actions() {
+                match action {
+                    Action::StartView(_) => self.started = true,
+                    Action::ToView(text) => self.said.push(text),
+                    Action::WriteFile {
+                        write,
+                        handle,
+                        offset,
+                        bytes,
+                        end,
+                    } => {
+                        self.in_the_stream += 1;
+                        self.files.write(write, &handle, offset, bytes, end);
+                    }
+                    Action::AbortWrite { handle } => self.files.abort(&handle),
+                    Action::MakeEntry {
+                        make,
+                        folder,
+                        parts,
+                        entry,
+                    } => {
+                        self.made += 1;
+                        self.files.make_entry(make, &folder, parts, entry);
+                    }
+                    Action::FinishFolder { finish, folder } => {
+                        self.finished += 1;
+                        self.files.finish_folder(finish, &folder);
+                    }
+                    Action::AbortFolder { folder } => {
+                        self.aborted += 1;
+                        self.files.abort_folder(&folder);
+                    }
+                    Action::FetchFile {
+                        fetch,
+                        handle,
+                        offset,
+                        size,
+                        pipe,
+                    } => {
+                        self.fetched += 1;
+                        self.files.fetch(fetch, &handle, offset, size, &pipe);
+                    }
+                    Action::Unstage { transfer } => {
+                        self.unstaged += 1;
+                        self.files.unstage(transfer);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        /// The page calls the program; the number of the call.
+        fn call(&mut self, method: &str, params: &str) -> u32 {
+            self.calls += 1;
+            let id = self.calls;
+            let text = format!(r#"{{"call":{{"id":{id},"method":"{method}","params":{params}}}}}"#);
+            assert!(self.session.module_message(&text), "the view is open");
+            id
+        }
+
+        /// The answer to call `id`, once it is said.
+        fn answer(&mut self, id: u32) -> String {
+            let wanted = format!(r#""response":{{"id":{id},"#);
+            let since = std::time::Instant::now();
+            loop {
+                self.pump();
+                if let Some(text) = self.said.iter().find(|text| text.contains(&wanted)) {
+                    return text.clone();
+                }
+                assert!(
+                    since.elapsed() < std::time::Duration::from_secs(60),
+                    "no answer to call {id}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        /// Pumps until `ready` says it is so.
+        fn until(&mut self, message: &str, mut ready: impl FnMut(&mut Self) -> bool) {
+            let since = std::time::Instant::now();
+            loop {
+                self.pump();
+                if ready(self) {
+                    return;
+                }
+                assert!(
+                    since.elapsed() < std::time::Duration::from_secs(60),
+                    "{message}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// What a tree is, for comparing two: each entry by its path below the root, with what it is
+    /// (a folder, a file with its bytes, a link with its target, which is never read).
+    fn tree_of(root: &std::path::Path) -> Vec<(String, String)> {
+        use std::os::unix::ffi::OsStrExt;
+        fn walk(dir: &std::path::Path, rel: &str, into: &mut Vec<(String, String)>) {
+            let mut names: Vec<_> = std::fs::read_dir(dir)
+                .expect("a folder")
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name())
+                .collect();
+            names.sort();
+            for name in names {
+                let path = dir.join(&name);
+                let here = format!("{rel}/{}", name.to_string_lossy());
+                let kind = std::fs::symlink_metadata(&path)
+                    .expect("an entry")
+                    .file_type();
+                if kind.is_symlink() {
+                    let target = std::fs::read_link(&path).expect("a link");
+                    into.push((
+                        here,
+                        format!(
+                            "link {}",
+                            String::from_utf8_lossy(target.as_os_str().as_bytes())
+                        ),
+                    ));
+                } else if kind.is_dir() {
+                    into.push((here.clone(), "folder".to_owned()));
+                    walk(&path, &here, into);
+                } else {
+                    let bytes = std::fs::read(&path).expect("a file");
+                    let sum = bytes.iter().fold(0u64, |sum, byte| {
+                        sum.wrapping_mul(31).wrapping_add(u64::from(*byte))
+                    });
+                    into.push((here, format!("file {} {sum}", bytes.len())));
+                }
+            }
+        }
+        let mut into = Vec::new();
+        walk(root, "", &mut into);
+        into
+    }
+
+    /// The names in `dir`, which nothing but the person's folders are to be among.
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("a folder")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A tree to send: files of every size the stream cuts in pieces, a name that starts with a dot,
+    /// an empty folder, a link that leads nowhere and one that leads outside (neither is read).
+    fn make_source(root: &std::path::Path, big: usize) {
+        use std::os::unix::fs::symlink;
+        let content = |len: usize, seed: usize| -> Vec<u8> {
+            (0..len)
+                .map(|at| u8::try_from((at * 7 + at / 251 + seed) % 256).unwrap_or(0))
+                .collect()
+        };
+        std::fs::create_dir_all(root.join("deep/er/est")).expect("folders");
+        std::fs::create_dir_all(root.join(".hidden")).expect("a folder");
+        std::fs::create_dir_all(root.join("empty")).expect("a folder");
+        std::fs::write(root.join("a.txt"), b"alpha").expect("a file");
+        std::fs::write(root.join("zero.dat"), b"").expect("an empty file");
+        std::fs::write(root.join(".hidden/inner.txt"), b"inner").expect("a file");
+        std::fs::write(root.join("deep/er/est/big.bin"), content(big, 3)).expect("a file");
+        std::fs::write(root.join("deep/er/mid.bin"), content(70_000, 9)).expect("a file");
+        symlink("a.txt", root.join("to-a")).expect("a link");
+        symlink("/no/such/place/at/all", root.join("to-nowhere")).expect("a link");
+    }
+
+    /// A folder an application asked for of a drag out of the view, built by a real program entry by
+    /// entry through the stream (`write` messages: no folder is offered the program), end to end:
+    /// the tree is the one the program has, named once, the application hears the folder kept; a
+    /// name that is taken lands as `name 2` and what was there stays; a folder given up in the
+    /// middle leaves nothing and the program is told; and the folder's own place was never named
+    /// before it was whole.
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_folder_a_real_program_builds_lands_whole_by_write_and_a_given_up_one_leaves_nothing() {
+        use crate::native_view::{Ending, Settle, ViewFiles, give_up_place, place_dropped_folder};
+
+        let session = demopen_session("--files");
+        let dir = std::env::temp_dir().join(format!("bateri-folders-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (source, out) = (dir.join("source"), dir.join("out"));
+        std::fs::create_dir_all(&source).expect("a directory");
+        std::fs::create_dir_all(&out).expect("a directory");
+        make_source(&source, 600_000);
+        let files = Arc::new(ViewFiles::new(
+            Arc::new(Arc::downgrade(&session)),
+            Arc::new(|_: &std::path::Path| {}),
+        ));
+        let mut pane = FolderPane::new(&session, &files);
+        let view = session.view_id().expect("a view runs");
+        let promise = || {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let settle = Settle::new(move |ending| {
+                let _ = sender.send(ending);
+            });
+            (settle, receiver)
+        };
+        let ended = |receiver: &std::sync::mpsc::Receiver<Ending>| {
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the promise ended")
+        };
+
+        // The whole tree lands, named once.
+        let (settle, kept) = promise();
+        let place =
+            place_dropped_folder(&session, &files, view, "photos", out.join("photos"), settle)
+                .expect("a place");
+        assert_eq!(place.name, "photos");
+        let id = pane.call(
+            "send_folder",
+            &format!(
+                r#"{{"handle":"{}","from":"{}"}}"#,
+                place.handle,
+                source.display()
+            ),
+        );
+        let answer = pane.answer(id);
+        assert!(
+            answer.contains(r#""files":5"#) && answer.contains(r#""links":2"#),
+            "{answer}"
+        );
+        assert_eq!(ended(&kept), Ending::Done);
+        assert_eq!(names_in(&out), ["photos"], "and nothing is left beside it");
+        assert_eq!(tree_of(&out.join("photos")), tree_of(&source));
+        assert!(pane.in_the_stream > 0, "by messages");
+        assert_eq!(pane.fetched, 0, "no pipe was offered");
+        // Kept: it cannot be given up.
+        assert!(!give_up_place(
+            &session,
+            &files,
+            &place.handle,
+            Ending::Cancelled
+        ));
+
+        // The name is taken: the folder is named `photos 2`, and what was there is as it was.
+        let before = tree_of(&out.join("photos"));
+        let (settle, again) = promise();
+        let place =
+            place_dropped_folder(&session, &files, view, "photos", out.join("photos"), settle)
+                .expect("a place");
+        let id = pane.call(
+            "send_folder",
+            &format!(
+                r#"{{"handle":"{}","from":"{}"}}"#,
+                place.handle,
+                source.display()
+            ),
+        );
+        let answer = pane.answer(id);
+        assert!(answer.contains(r#""files":5"#), "{answer}");
+        assert_eq!(ended(&again), Ending::Done);
+        assert_eq!(names_in(&out), ["photos", "photos 2"]);
+        assert_eq!(tree_of(&out.join("photos")), before);
+        assert_eq!(tree_of(&out.join("photos 2")), tree_of(&source));
+
+        // The person gives the folder up in the middle: the application hears it did not come,
+        // the program is refused what it sends next, and nothing is left, not even the hidden
+        // folder the tree was built in.
+        let many = dir.join("many");
+        std::fs::create_dir_all(&many).expect("a folder");
+        for at in 0..400 {
+            std::fs::write(many.join(format!("f{at:03}.txt")), format!("file {at}"))
+                .expect("a file");
+        }
+        let (settle, cancelled) = promise();
+        let place = place_dropped_folder(&session, &files, view, "many", out.join("many"), settle)
+            .expect("a place");
+        let id = pane.call(
+            "send_folder",
+            &format!(
+                r#"{{"handle":"{}","from":"{}"}}"#,
+                place.handle,
+                many.display()
+            ),
+        );
+        pane.until("some of the folder to be made", |pane| pane.made >= 20);
+        assert!(give_up_place(
+            &session,
+            &files,
+            &place.handle,
+            Ending::Cancelled
+        ));
+        let answer = pane.answer(id);
+        assert!(
+            answer.contains(r#""error""#),
+            "the program is told: {answer}"
+        );
+        assert_eq!(ended(&cancelled), Ending::Cancelled);
+        pane.until("the folder to be thrown away", |pane| {
+            pane.aborted >= 1 && names_in(&out) == ["photos", "photos 2"]
+        });
+        assert_eq!(names_in(&out), ["photos", "photos 2"]);
+        session.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same folder with the pipe a pane offers its program: every file's bytes cross through the
+    /// folder the pane prepared and **not a byte of a file is in the stream**, the tree is the
+    /// program's, and a view that ends in the middle of a large file leaves no folder, no pipe and no part.
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_folder_a_real_program_builds_lands_whole_through_the_pipe_and_the_views_end_leaves_nothing()
+     {
+        use crate::native_view::{Ending, Settle, ViewFiles, place_dropped_folder};
+        use crate::stage::{MARKER, Offered, prepare_here};
+
+        let dir = std::env::temp_dir().join(format!("bateri-folders-pipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let folder = prepare_here(&dir.join("home"), "c148d55b")
+            .or_else(|_| {
+                std::fs::create_dir_all(dir.join("home"))?;
+                prepare_here(&dir.join("home"), "c148d55b")
+            })
+            .expect("a folder");
+        let offered = Offered::here(&folder).expect("an offer");
+        let session = demopen_session_offering(
+            "--files",
+            Arc::new(crate::child::SilentWake),
+            Some(offered.dir.clone()),
+        );
+        let files = Arc::new(
+            ViewFiles::new(
+                Arc::new(Arc::downgrade(&session)),
+                Arc::new(|_: &std::path::Path| {}),
+            )
+            .with_way(offered.way.clone()),
+        );
+        let (source, out) = (dir.join("source"), dir.join("out"));
+        std::fs::create_dir_all(&source).expect("a directory");
+        std::fs::create_dir_all(&out).expect("a directory");
+        make_source(&source, (3 << 20) + 4321);
+        let mut pane = FolderPane::new(&session, &files);
+        let view = session.view_id().expect("a view runs");
+        let in_folder = || -> Vec<String> {
+            std::fs::read_dir(folder.dir())
+                .expect("the folder")
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name != MARKER)
+                .collect()
+        };
+        let (sender, kept) = std::sync::mpsc::channel();
+        let settle = Settle::new(move |ending| {
+            let _ = sender.send(ending);
+        });
+        let place =
+            place_dropped_folder(&session, &files, view, "photos", out.join("photos"), settle)
+                .expect("a place");
+        let id = pane.call(
+            "send_folder",
+            &format!(
+                r#"{{"handle":"{}","from":"{}"}}"#,
+                place.handle,
+                source.display()
+            ),
+        );
+        let answer = pane.answer(id);
+        assert!(answer.contains(r#""files":5"#), "{answer}");
+        assert_eq!(
+            kept.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the promise ended"),
+            Ending::Done
+        );
+        assert_eq!(names_in(&out), ["photos"]);
+        assert_eq!(tree_of(&out.join("photos")), tree_of(&source));
+        assert_eq!(pane.in_the_stream, 0, "not a byte of a file in the stream");
+        assert!(pane.fetched >= 4, "through the pipe: {}", pane.fetched);
+        crate::child::wait_until("the pipes to be gone", || in_folder().is_empty());
+
+        // The view ends in the middle of a large file: the folder, the pipe and the part are gone.
+        let large = dir.join("large");
+        std::fs::create_dir_all(&large).expect("a folder");
+        std::fs::write(large.join("a.txt"), b"first").expect("a file");
+        {
+            let file = std::fs::File::create(large.join("zz-large.bin")).expect("a file");
+            file.set_len(512 << 20).expect("a large file");
+        }
+        let (sender, cut) = std::sync::mpsc::channel();
+        let settle = Settle::new(move |ending| {
+            let _ = sender.send(ending);
+        });
+        let place =
+            place_dropped_folder(&session, &files, view, "large", out.join("large"), settle)
+                .expect("a place");
+        pane.call(
+            "send_folder",
+            &format!(
+                r#"{{"handle":"{}","from":"{}"}}"#,
+                place.handle,
+                large.display()
+            ),
+        );
+        let fetched = pane.fetched;
+        pane.until("the large file to begin", |pane| pane.fetched > fetched);
+        session.close_view();
+        pane.until("nothing to be left", |pane| {
+            names_in(&out) == ["photos"]
+                && in_folder().is_empty()
+                && pane.files.open_transfers() == 0
+        });
+        assert_eq!(
+            cut.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the promise ended"),
+            Ending::Cancelled
+        );
+        assert_eq!(pane.in_the_stream, 0);
+        session.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A session with no view of the kind that has files gives no handle for a file the person
     /// gives or a place they save in, and the pane tells the page of none (it takes the drop as
     /// it did): the program here shows a script, and this pane's desk opens none.

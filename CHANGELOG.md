@@ -18,6 +18,8 @@ of every installed copy. A version without a section is not released.
 - **`bateri events`** tells a program what changes in bateri as it happens: windows, tabs, panes, where the keyboard is, and what the program in a terminal reports.
 - **Programs can offer more ways to pick and move things.** A program's lists and trees can now mark a range with shift, let you drag a row onto another (a file onto a folder, say), and show items as large tiles that wrap with the width of the pane.
 - **A program's files can be dragged out as files.** Drop a file a program shows onto Finder or another application and it is written there as an ordinary file, under the name the program gave it; a file that is already there is never replaced, the new one lands beside it as `name 2.ext`. Dropped on a terminal pane it still enters the path.
+- **A program's folders can be dragged out as folders.** Drop a folder a program shows onto Finder or another application and it arrives as a whole folder; one that is already there is never replaced, the new one lands beside it as `name 2`.
+- **A program's text editor has more keys.** `⌃-` folds and `⌃+` unfolds, `⌃G` selects the next occurrence of the selected text, `⌃⇧↑` and `⌃⇧↓` add a caret above or below, and Tab and `⇧Tab` indent and outdent the lines you have selected.
 - **Dragging in a program's view shows what you drag.** A card with the names follows the pointer, the rows you drag fade, a plus shows a copy when you hold Option, and a long list scrolls as you near its edge.
 
 ### Changed

@@ -44,6 +44,7 @@ pub mod ax;
 mod carried;
 mod containers;
 mod files;
+mod folders;
 mod inspector;
 mod look;
 mod page;
@@ -55,7 +56,7 @@ mod transfers;
 pub use carried::{Drags, Offer, Promise, Refusal, Wanted, dropped_names, offer};
 pub use files::{
     DropWay, FILE_SCHEME, GivenFile, Outcomes, Quarantine, ViewFiles, Watch, drop_way,
-    entries_given, give_up_place, place_dropped, place_saved,
+    entries_given, give_up_place, place_dropped, place_dropped_folder, place_saved,
 };
 pub use inspector::{Asked, Inspect, Responder, Subject, Target, inspect, inspector_page, tell};
 pub use look::{LookSlot, caret_width_pt, terminal_look};

@@ -291,8 +291,11 @@ pub(crate) fn writers(
                     promise.name.clone(),
                     &queue,
                 );
-                let identifier =
-                    crate::promise::content_type_of(promise.media_type.as_deref(), &promise.name);
+                let identifier = if promise.folder {
+                    crate::promise::folder_type()
+                } else {
+                    crate::promise::content_type_of(promise.media_type.as_deref(), &promise.name)
+                };
                 let provider =
                     CarryProvider::new(&identifier, &delegate, (number == 0).then_some(kind));
                 writers.items.push(ProtocolObject::from_retained(provider));
@@ -461,7 +464,7 @@ pub(crate) fn begin(pane: &TerminalPane, out: &CarryOut, look: Look) -> bool {
     // for them after the drop, and by then the page has ended its own state of the drag. Where it
     // cannot be kept (no view runs) the files are not promised, and a terminal pane is all that
     // takes the drag.
-    let kept = pane.keep_drag(out.id, &carry);
+    let kept = pane.keep_drag(out.id, out.drag, &carry);
     let names = kept
         .as_ref()
         .map_or_else(|| vec![None; carry.files.len()], |(_, names)| names.clone());
@@ -613,6 +616,7 @@ mod tests {
                     name: (*name).to_owned(),
                     size: 3,
                     media_type: media_type.map(str::to_owned),
+                    folder: false,
                 },
             )
             .collect();

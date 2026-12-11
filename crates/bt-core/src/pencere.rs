@@ -71,9 +71,10 @@ pub use ::pencere_host::sandbox::{
     Consent, Declared, Directive, Domain, Grant, Locality, Permission,
 };
 pub use ::pencere_host::session::{
-    ATTACHED_SCHEME, Action, AttachedFiles, Dropped, Ended, Ending, FetchError, FileError,
-    FileGrant, MAX_BACKLOG, MAX_FILE_PIECE, MAX_OPEN_TRANSFERS, MAX_VIEW_MESSAGE, Offer, Size,
-    StageDir, StageError, State, ViewId, ViewKind, ViewStart, WEB_BRIDGE_VERSION, has_files,
+    ATTACHED_SCHEME, Action, AttachedFiles, Dropped, Ended, Ending, Entry, EntryError, FetchError,
+    FileError, FileGrant, MAX_BACKLOG, MAX_FILE_PIECE, MAX_OPEN_PLACES, MAX_OPEN_TRANSFERS,
+    MAX_PENDING_MAKES, MAX_VIEW_MESSAGE, Offer, Size, StageDir, StageError, State, ViewId,
+    ViewKind, ViewStart, WEB_BRIDGE_VERSION, has_files,
 };
 pub use ::pencere_host::take::{Kind as TakeKind, Take};
 
@@ -914,6 +915,9 @@ impl Desk {
         // The host can show where a way ends (§4.10), for the browsers of a page: a program that
         // wants one says so, and one that does not is not told.
         conversation.offer_probe(true);
+        // A folder an application is promised of a drag out of a view (§8.12): the pane builds the
+        // tree the program says, in a hidden folder beside where the application asked for it.
+        conversation.offer_folder_write(true);
         Self {
             inner: Mutex::new(Inner {
                 conversation,

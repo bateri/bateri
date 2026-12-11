@@ -42,7 +42,7 @@ use block2::{DynBlock, RcBlock};
 use bt_core::HostMark;
 use bt_shell_common::kablo::served::Served;
 use bt_shell_common::native_view::{
-    Carry, Drags, Ending, Id, Settle, Watch, give_up_place, place_dropped,
+    Carry, Drags, Ending, Id, Settle, Watch, give_up_place, place_dropped, place_dropped_folder,
 };
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::Message as _;
@@ -326,6 +326,9 @@ struct FinderDrop {
     /// The queue item, once it started (`spawn_transfer`).
     item: Option<u64>,
     shared: Option<Arc<Shared>>,
+    /// The place of a folder a program builds for the application that asked for it, if that is
+    /// what this is: Finder's cancel gives it up. Its promise is [`Settle`]'s, not `promised`.
+    place: Option<String>,
 }
 
 impl Drop for FinderDrop {
@@ -380,6 +383,11 @@ fn content_type(name: &str, dir: bool) -> Retained<NSString> {
             None => fallback(),
         }
     }
+}
+
+/// The content type identifier of a folder a view carries: `public.folder`, whatever the name.
+pub(crate) fn folder_type() -> Retained<NSString> {
+    content_type("", true)
 }
 
 /// The content type identifier of a file a view carries: the type the view said (a MIME type), and
@@ -522,6 +530,7 @@ impl TerminalPane {
     pub(crate) fn keep_drag(
         &self,
         element: Id,
+        page_drag: u64,
         carry: &Carry,
     ) -> Option<(u64, Vec<Option<String>>)> {
         if carry.files.is_empty() {
@@ -530,7 +539,7 @@ impl TerminalPane {
         let view = self.session()?.view_id()?;
         let (kept, evicted) = {
             let mut drops = self.finder_drops().borrow_mut();
-            let kept = drops.drags.begin(view, element, carry);
+            let kept = drops.drags.begin(view, element, page_drag, carry);
             (kept, drops.drags.take_evicted())
         };
         // The drags that were let go of for want of room are asked of no more: nor are their delegates kept.
@@ -575,7 +584,10 @@ impl TerminalPane {
     /// (main thread): a place is made for it in the view that carried it ([`place_dropped`]) and
     /// the page is told, which passes it to its program. The program writes the bytes; the promise
     /// is kept when the file has its name, and fails or is cancelled where it cannot be
-    /// (`promised` is ended exactly once, by [`Settle`]).
+    /// (`promised` is ended exactly once, by [`Settle`]). Where it is a **folder** the place is
+    /// the folder's ([`place_dropped_folder`]): the program builds the tree beside `landing` and the
+    /// promise is kept when the tree has its name, and Finder is shown a bar that does not know how
+    /// long it is, with the cancel that gives the place up.
     pub(crate) fn deliver_dropped(
         &self,
         drag: u64,
@@ -584,10 +596,29 @@ impl TerminalPane {
         promised: Promised,
     ) {
         self.release_asked();
-        let settle = Settle::new(move |ending| match ending {
-            Ending::Done => promised.finish(Ok(())),
-            Ending::Failed(reason) => promised.finish(Err(reason)),
-            Ending::Cancelled => promised.cancel(),
+        // Whether it is a folder, said once the drag has been asked: a folder's bar is taken down
+        // when its promise ends, on whichever thread that is.
+        let folder = Arc::new(AtomicBool::new(false));
+        let (id, lookup, at) = (self.id(), self.lookup(), landing.clone());
+        let settle = Settle::new({
+            let folder = Arc::clone(&folder);
+            move |ending| {
+                match ending {
+                    Ending::Done => promised.finish(Ok(())),
+                    Ending::Failed(reason) => promised.finish(Err(reason)),
+                    Ending::Cancelled => promised.cancel(),
+                }
+                if folder.load(Ordering::Acquire) {
+                    DispatchQueue::main().exec_async(move || {
+                        // audit: a block running on the main queue is by definition on the main thread.
+                        let mtm =
+                            MainThreadMarker::new().expect("the main queue is the main thread");
+                        if let Some(pane) = lookup(mtm, id) {
+                            pane.finder_folder_ended(&at);
+                        }
+                    });
+                }
+            }
         });
         let asked = self.finder_drops().borrow_mut().drags.ask(drag, index);
         let wanted = match asked {
@@ -609,25 +640,49 @@ impl TerminalPane {
             .file_name()
             .and_then(|name| name.to_str())
             .map_or_else(|| wanted.name.clone(), str::to_owned);
-        let saving = place_dropped(
-            session,
-            &files,
-            wanted.view,
-            &written,
-            landing,
-            wanted.size,
-            settle,
-        );
+        folder.store(wanted.folder, Ordering::Release);
+        let shown_at = landing.clone();
+        let saving = if wanted.folder {
+            place_dropped_folder(session, &files, wanted.view, &written, landing, settle)
+        } else {
+            place_dropped(
+                session,
+                &files,
+                wanted.view,
+                &written,
+                landing,
+                wanted.size,
+                settle,
+            )
+        };
         let handle = saving.as_ref().map(|saving| saving.handle.clone());
+        // Finder shows the folder coming, and may cancel it: the bar is the pane's, kept until the
+        // promise ends ([`Self::finder_folder_ended`]).
+        if wanted.folder
+            && let Some(handle) = &handle
+        {
+            let progress = self.finder_progress_for(&shown_at, None);
+            let stale = self.finder_drops().borrow_mut().drops.insert(
+                shown_at,
+                FinderDrop {
+                    promised: None,
+                    progress,
+                    item: None,
+                    shared: None,
+                    place: Some(handle.clone()),
+                },
+            );
+            drop(stale);
+        }
         // The page is told only where the view that carried the file is the one that runs: a
         // view that was begun in its place is not the page that asked for the drag.
         let same = session.view_id() == Some(wanted.view);
         // Told is told: a page that is up but has no handle to be told by (it is being made) has heard nothing.
         let heard = std::cell::Cell::new(false);
         let told = same && {
-            let (element, index) = (wanted.element, wanted.index);
+            let (element, page_drag, index) = (wanted.element, wanted.page_drag, wanted.index);
             self.page_touch(|page| {
-                page.page().delivering(element, index, saving);
+                page.page().delivering(element, page_drag, index, saving);
                 heard.set(true);
             }) && heard.get()
         };
@@ -838,7 +893,7 @@ impl TerminalPane {
             promised.finish(Err(format!("{remote} can't be downloaded safely.")));
             return;
         };
-        let progress = self.finder_progress_for(&landing, bytes);
+        let progress = self.finder_progress_for(&landing, Some(bytes));
         let stale = self.finder_drops().borrow_mut().drops.insert(
             landing.clone(),
             FinderDrop {
@@ -846,6 +901,7 @@ impl TerminalPane {
                 progress,
                 item: None,
                 shared: None,
+                place: None,
             },
         );
         drop(stale);
@@ -869,10 +925,11 @@ impl TerminalPane {
     }
 
     /// The `NSProgress` Finder reads on `landing`: kind file,
-    /// downloading, cancellable — its cancel stops the item.
-    fn finder_progress_for(&self, landing: &Path, bytes: u64) -> Retained<NSProgress> {
+    /// downloading, cancellable — its cancel stops the item. `None` for the total is a bar that
+    /// does not know it (a folder a program builds: nobody has counted it).
+    fn finder_progress_for(&self, landing: &Path, total: Option<u64>) -> Retained<NSProgress> {
         let progress = NSProgress::discreteProgressWithTotalUnitCount(
-            i64::try_from(bytes).unwrap_or(i64::MAX),
+            total.map_or(-1, |bytes| i64::try_from(bytes).unwrap_or(i64::MAX)),
         );
         // SAFETY: Foundation's constants for a file progress.
         unsafe {
@@ -956,15 +1013,42 @@ impl TerminalPane {
     /// Finder's cancel on the progress at `landing`: the item stops, without
     /// asking — the user pressed stop on that very item.
     fn finder_cancel(&self, landing: &Path) {
-        let item = self
-            .finder_drops()
-            .borrow()
-            .drops
-            .get(landing)
-            .and_then(|found| found.item);
+        let (item, place) = {
+            let drops = self.finder_drops().borrow();
+            let found = drops.drops.get(landing);
+            (
+                found.and_then(|found| found.item),
+                found.and_then(|found| found.place.clone()),
+            )
+        };
         if let Some(item) = item {
             self.apply_stop(Some(item), false);
         }
+        // A folder a program builds: the person's cancel is the person giving the place up, which
+        // leaves nothing and tells the program.
+        if let Some(handle) = place
+            && let (Some(session), Some(files)) = (self.session(), self.view_files())
+        {
+            give_up_place(session, &files, &handle, Ending::Cancelled);
+        }
+    }
+
+    /// The promise of the folder that was to land at `landing` is over, however it ended: its
+    /// progress is unpublished (main thread).
+    fn finder_folder_ended(&self, landing: &Path) {
+        let ended = {
+            let mut drops = self.finder_drops().borrow_mut();
+            if drops
+                .drops
+                .get(landing)
+                .is_some_and(|found| found.place.is_some())
+            {
+                drops.drops.remove(landing)
+            } else {
+                None
+            }
+        };
+        drop(ended);
     }
 
     /// The pane closes: every pending promise is cancelled and every progress
@@ -1024,7 +1108,8 @@ mod tests {
             "{deliver}"
         );
         assert!(
-            deliver.contains(".delivering(element, index, saving)")
+            deliver.contains(".delivering(element, page_drag, index, saving)")
+                && deliver.contains("wanted.page_drag")
                 && deliver.contains("heard.get()"),
             "a page that was not told is not counted as told: {deliver}"
         );
@@ -1037,6 +1122,33 @@ mod tests {
         // Another application's ask is the delegate's own, once it asks: the delegates of the
         // asked are let go before the work.
         assert!(deliver.contains("self.release_asked()"), "{deliver}");
+    }
+
+    /// A folder a view carries is typed as a folder whatever its name says (a name with an
+    /// extension is not a file's type), and the pane keeps its place for the application that
+    /// asked, which Finder can cancel, until the promise ends.
+    #[test]
+    fn a_folder_a_view_carries_is_typed_as_a_folder_and_has_its_bar_taken_down_with_its_promise() {
+        assert_eq!(folder_type().to_string(), "public.folder");
+        let source = include_str!("promise.rs");
+        let body = |start: &str| {
+            let at = source.find(start).expect("the function");
+            let rest = &source[at..];
+            let end = rest.find("\n    }\n").expect("its end");
+            &rest[..end]
+        };
+        let deliver = body("    pub(crate) fn deliver_dropped(");
+        assert!(
+            deliver.contains("place_dropped_folder(")
+                && deliver.contains("self.finder_progress_for(&shown_at, None)")
+                && deliver.contains("finder_folder_ended"),
+            "{deliver}"
+        );
+        let cancel = body("    fn finder_cancel(");
+        assert!(
+            cancel.contains("give_up_place(session, &files, &handle, Ending::Cancelled)"),
+            "{cancel}"
+        );
     }
 
     /// What a file a view carries is typed as: by the type it says where the system knows it as a

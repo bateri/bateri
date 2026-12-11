@@ -8583,6 +8583,27 @@ impl TerminalPane {
                         files.abort(&handle);
                     }
                 }
+                // A folder the program builds for an application that asked for it (§8.12): the
+                // entries are made, the folder is named and thrown away by the pane's files, off
+                // the main queue, and each is answered once, whatever happens to the files.
+                Action::MakeEntry {
+                    make,
+                    folder,
+                    parts,
+                    entry,
+                } => match self.view_files() {
+                    Some(files) => files.make_entry(make, &folder, parts, entry),
+                    None => session.entry_made(make, Err(bt_core::pencere::EntryError::Io)),
+                },
+                Action::FinishFolder { finish, folder } => match self.view_files() {
+                    Some(files) => files.finish_folder(finish, &folder),
+                    None => session.folder_finished(finish, Err(bt_core::pencere::FileError::Io)),
+                },
+                Action::AbortFolder { folder } => {
+                    if let Some(files) = self.view_files() {
+                        files.abort_folder(&folder);
+                    }
+                }
                 // The bytes of a file through the folder the pane's host keeps beside the
                 // program, each transfer on a thread of its own that tells the session what
                 // came of it.
@@ -13180,7 +13201,7 @@ mod tests {
         );
         assert!(started.contains("currentEvent()"), "{started}");
         assert!(
-            started.contains("pane.keep_drag(out.id, &carry)"),
+            started.contains("pane.keep_drag(out.id, out.drag, &carry)"),
             "{started}"
         );
         assert!(started.contains("offer(&carry, &names)"), "{started}");

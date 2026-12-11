@@ -34,10 +34,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::SystemTime;
 
 use bt_core::Session;
-use bt_core::pencere::{FetchError, FileError, FileGrant, StageError, ViewId};
+use bt_core::pencere::{Entry, EntryError, FetchError, FileError, FileGrant, StageError, ViewId};
 use pencere_sandbox::ImageLimits;
 use pencere_view::{FileEntry, Saving};
 
+use super::folders::Folder;
 use super::places::{Ending, Landing, Naming, Place, Settle};
 use super::transfers::{Ground, Transfers, Waits};
 use crate::stage::Way;
@@ -60,6 +61,11 @@ pub trait Outcomes: Send + Sync + 'static {
     fn file_read(&self, read: u32, result: Result<Vec<u8>, FileError>);
     /// What came of the write whose id this is.
     fn file_written(&self, write: u32, result: Result<(), FileError>);
+    /// What came of the entry of a folder whose `make` this is: where it landed if not under the
+    /// name asked, or why not.
+    fn entry_made(&self, make: u32, result: Result<Option<String>, EntryError>);
+    /// What came of the giving of its name to the folder whose `finish` this is.
+    fn folder_finished(&self, finish: u32, result: Result<(), FileError>);
     /// The pipe of the transfer whose id this is exists: the program may open it.
     fn pipe_ready(&self, transfer: u32);
     /// How the `stage` whose id this is ended: where in the file the end was, or why not.
@@ -79,6 +85,18 @@ impl Outcomes for Weak<Session> {
     fn file_written(&self, write: u32, result: Result<(), FileError>) {
         if let Some(session) = self.upgrade() {
             session.file_written(write, result);
+        }
+    }
+
+    fn entry_made(&self, make: u32, result: Result<Option<String>, EntryError>) {
+        if let Some(session) = self.upgrade() {
+            session.entry_made(make, result);
+        }
+    }
+
+    fn folder_finished(&self, finish: u32, result: Result<(), FileError>) {
+        if let Some(session) = self.upgrade() {
+            session.folder_finished(finish, result);
         }
     }
 
@@ -151,8 +169,11 @@ pub(super) enum Row {
     /// A file the person gave.
     Given(GivenFile),
     /// A place to save in: the person's choice in the Save panel, or the place an application
-    /// asked for of a drag out of the view.
+    /// asked for of a drag out of the view; or the place of a file of a folder.
     Save(Place),
+    /// A folder an application asked for of a drag out of the view, which the program builds the
+    /// tree of by the places it is given for the files of it.
+    Folder(Arc<Folder>),
 }
 
 enum Job {
@@ -171,6 +192,19 @@ enum Job {
     },
     Abort {
         handle: String,
+    },
+    Make {
+        make: u32,
+        folder: String,
+        parts: Vec<String>,
+        entry: Entry,
+    },
+    Finish {
+        finish: u32,
+        folder: String,
+    },
+    AbortFolder {
+        folder: String,
     },
 }
 
@@ -287,11 +321,29 @@ impl ViewFiles {
         lock(&self.table).insert(handle.to_owned(), Row::Save(place));
     }
 
-    /// The place of an application's promise `handle` names, if it names one.
+    /// `handle` names the folder an application the person let a drag out of the view go on asked
+    /// for, to be built where `target` is, and `settle` is the promise it keeps when its tree has
+    /// its name. Nothing is made on the disk yet. To be called before the handle is told to the page.
+    pub fn keep_dropped_folder(&self, handle: &str, target: PathBuf, settle: Settle) {
+        let folder = Folder::new(handle, target, settle);
+        lock(&self.table).insert(handle.to_owned(), Row::Folder(folder));
+    }
+
+    /// The place of an application's promise `handle` names, if it names one: a file's or a
+    /// folder's.
     fn landing(&self, handle: &str) -> Option<Arc<Landing>> {
         match lock(&self.table).get(handle)? {
             Row::Save(place) => place.landing.clone(),
+            Row::Folder(folder) => Some(folder.landing()),
             Row::Given(_) => None,
+        }
+    }
+
+    /// The folder `handle` names, if it names one.
+    fn folder(&self, handle: &str) -> Option<Arc<Folder>> {
+        match lock(&self.table).get(handle)? {
+            Row::Folder(folder) => Some(Arc::clone(folder)),
+            _ => None,
         }
     }
 
@@ -306,6 +358,13 @@ impl ViewFiles {
             return None;
         }
         lock(&self.parts).remove(handle);
+        // A folder that is given up is thrown away on the worker's thread, whether or not the
+        // session says so too (a view that ended has no session to say it).
+        if self.folder(handle).is_some() {
+            self.send(Job::AbortFolder {
+                folder: handle.to_owned(),
+            });
+        }
         Some(self.transfers.stop_handle(handle))
     }
 
@@ -318,7 +377,13 @@ impl ViewFiles {
         let Some(touches) = self.landing(handle).and_then(|landing| landing.touches()) else {
             return Watch::Over;
         };
-        if touches != seen || self.transfers.fetching(handle) {
+        // A folder's program is patient as long as a fetch of any file of it is: they run under
+        // the handles of the files and not the folder's.
+        let fetching = self.transfers.fetching(handle)
+            || self
+                .folder(handle)
+                .is_some_and(|folder| folder.fetching(&self.transfers));
+        if touches != seen || fetching {
             Watch::Moving(touches)
         } else {
             Watch::Stalled
@@ -330,11 +395,28 @@ impl ViewFiles {
     pub fn end_places(&self) {
         let waiting: Vec<String> = lock(&self.table)
             .iter()
-            .filter(|(_, row)| matches!(row, Row::Save(place) if place.landing.is_some()))
+            .filter(|(_, row)| {
+                matches!(row, Row::Save(place) if place.landing.is_some())
+                    || matches!(row, Row::Folder(_))
+            })
             .map(|(handle, _)| handle.clone())
             .collect();
         for handle in waiting {
             self.stop_place(&handle, Ending::Cancelled);
+        }
+        // The folders are thrown away here and not by the worker: the pane is going away, and
+        // what the worker has not done by the time the process ends is left in the person's folder
+        // (a folder whose place was given up before is thrown away again at no cost). Everything
+        // the person gave up at their own pace is the worker's, which keeps this thread free.
+        let folders: Vec<Arc<Folder>> = lock(&self.table)
+            .values()
+            .filter_map(|row| match row {
+                Row::Folder(folder) => Some(Arc::clone(folder)),
+                _ => None,
+            })
+            .collect();
+        for folder in folders {
+            folder.discard();
         }
     }
 
@@ -343,7 +425,7 @@ impl ViewFiles {
     pub fn given(&self, handle: &str) -> Option<GivenFile> {
         match lock(&self.table).get(handle)? {
             Row::Given(source) => Some(source.clone()),
-            Row::Save(_) => None,
+            Row::Save(_) | Row::Folder(_) => None,
         }
     }
 
@@ -388,6 +470,34 @@ impl ViewFiles {
     pub fn abort(&self, handle: &str) {
         self.send(Job::Abort {
             handle: handle.to_owned(),
+        });
+    }
+
+    /// Makes the entry `entry` at `parts` of the folder `folder` names; what came of it is told to
+    /// the session ([`Outcomes::entry_made`]).
+    pub fn make_entry(&self, make: u32, folder: &str, parts: Vec<String>, entry: Entry) {
+        self.send(Job::Make {
+            make,
+            folder: folder.to_owned(),
+            parts,
+            entry,
+        });
+    }
+
+    /// Gives the folder `folder` names its name, after the writes before it; what came of it is told
+    /// to the session ([`Outcomes::folder_finished`]).
+    pub fn finish_folder(&self, finish: u32, folder: &str) {
+        self.send(Job::Finish {
+            finish,
+            folder: folder.to_owned(),
+        });
+    }
+
+    /// The folder `folder` names is given up: what was built for it is thrown away, and the
+    /// application that asked for it is told that it did not come.
+    pub fn abort_folder(&self, folder: &str) {
+        self.send(Job::AbortFolder {
+            folder: folder.to_owned(),
         });
     }
 
@@ -479,7 +589,11 @@ impl ViewFiles {
         match job {
             Job::Read { read, .. } => self.outcomes.file_read(read, Err(FileError::Io)),
             Job::Write { write, .. } => self.outcomes.file_written(write, Err(FileError::Io)),
-            Job::Abort { .. } => {}
+            Job::Make { make, .. } => self.outcomes.entry_made(make, Err(EntryError::Io)),
+            Job::Finish { finish, .. } => {
+                self.outcomes.folder_finished(finish, Err(FileError::Io));
+            }
+            Job::Abort { .. } | Job::AbortFolder { .. } => {}
         }
     }
 }
@@ -626,6 +740,35 @@ pub fn place_dropped(
     })
 }
 
+/// The place an application asked for of a drag out of the view that is a **folder**, as the page is
+/// told of it: the handle the session made of the folder called `name` that the view `view` said the
+/// drag carried, noted in `files` before the page hears of it, with the name the terminal gives the
+/// folder. `target` is where the application asked for it, and `settle` the promise the folder keeps
+/// when its tree has its name. Nothing is made on the disk here, which is the main queue's: the
+/// first thing the program asks for makes the hidden folder the tree is built in, on the worker.
+///
+/// `None` as for [`place_dropped`]: the promise is then ended, failed, in words the person can read.
+pub fn place_dropped_folder(
+    session: &Session,
+    files: &ViewFiles,
+    view: ViewId,
+    name: &str,
+    target: PathBuf,
+    settle: Settle,
+) -> Option<Saving> {
+    let Some(dropped) = session.grant_dropped_folder(view, name) else {
+        settle.end(Ending::Failed(
+            "The view that carried the folder has ended.".to_owned(),
+        ));
+        return None;
+    };
+    files.keep_dropped_folder(&dropped.handle, target, settle);
+    Some(Saving {
+        handle: dropped.handle,
+        name: dropped.name,
+    })
+}
+
 /// The terminal gives up the place `handle` names, which an application asked for (the promise ends
 /// as `ending` says, with nothing written left): the session is told first, so that the program is
 /// refused what it sends for it and told `cancelled` for a fetch that was under way, and then the
@@ -683,6 +826,10 @@ impl Worker {
                         lock(&self.parts).remove(&handle);
                         self.fail_place(&handle, error);
                     }
+                    // A file of a folder that has its name, or has not got one, is held no more.
+                    if end || result.is_err() {
+                        forget_child(&self.table, &handle);
+                    }
                     self.outcomes.file_written(write, result);
                 }
                 Job::Abort { handle } => {
@@ -690,6 +837,28 @@ impl Worker {
                     // Whoever asked for the file has no file coming.
                     if let Some(landing) = self.landing(&handle) {
                         landing.close(Ending::Cancelled);
+                    }
+                    forget_child(&self.table, &handle);
+                }
+                Job::Make {
+                    make,
+                    folder,
+                    parts,
+                    entry,
+                } => {
+                    let result = self.make(&folder, parts, entry);
+                    self.outcomes.entry_made(make, result);
+                }
+                Job::Finish { finish, folder } => {
+                    let result = match self.folder(&folder) {
+                        Some(folder) => folder.finish(),
+                        None => Err(FileError::Io),
+                    };
+                    self.outcomes.folder_finished(finish, result);
+                }
+                Job::AbortFolder { folder } => {
+                    if let Some(folder) = self.folder(&folder) {
+                        folder.abort();
                     }
                 }
             }
@@ -700,13 +869,63 @@ impl Worker {
     fn landing(&self, handle: &str) -> Option<Arc<Landing>> {
         match lock(&self.table).get(handle)? {
             Row::Save(place) => place.landing.clone(),
+            Row::Folder(folder) => Some(folder.landing()),
             Row::Given(_) => None,
+        }
+    }
+
+    /// The folder `handle` names, if it names one.
+    fn folder(&self, handle: &str) -> Option<Arc<Folder>> {
+        match lock(&self.table).get(handle)? {
+            Row::Folder(folder) => Some(Arc::clone(folder)),
+            _ => None,
+        }
+    }
+
+    /// Makes the entry of the folder `folder` names. A file is made no part until its first
+    /// bytes: its place is made here, and the session tells the program of it only once this says
+    /// it is there.
+    fn make(
+        &self,
+        folder: &str,
+        parts: Vec<String>,
+        entry: Entry,
+    ) -> Result<Option<String>, EntryError> {
+        let folder = self.folder(folder).ok_or(EntryError::Io)?;
+        // Asking for a thing is something the program does for the folder, and not for one that
+        // is over.
+        if !folder.touch() {
+            return Err(EntryError::Io);
+        }
+        match entry {
+            Entry::Folder => folder.make_folder(&parts).map(|()| None),
+            Entry::Link { target } => folder.make_link(&parts, &target),
+            Entry::File { handle } => {
+                let (parent, name) = folder.make_file(&parts)?;
+                folder.add_child(&handle);
+                lock(&self.table).insert(
+                    handle,
+                    Row::Save(Place::of_folder(Arc::clone(&folder), parent, name)),
+                );
+                Ok(None)
+            }
+            _ => Err(EntryError::Unsupported),
         }
     }
 
     /// A write that failed ends the promise of the application that asked for the file, if there
     /// is one: the program is told it failed and cannot send the file again.
     fn fail_place(&self, handle: &str, error: FileError) {
+        // A file of a folder that a disk with no room stopped says so for the folder, which the
+        // session stops (`space`) and the application is told the disk is full of; the file alone
+        // fails otherwise, and the folder goes on without it.
+        if matches!(error, FileError::Space)
+            && let Some(Row::Save(Place {
+                child: Some(child), ..
+            })) = lock(&self.table).get(handle)
+        {
+            child.folder.note_full();
+        }
         if let Some(landing) = self.landing(handle) {
             landing.close(Ending::Failed(match error {
                 FileError::Space => "The disk is full on this Mac.".to_owned(),
@@ -732,16 +951,24 @@ impl Worker {
         let mut parts = lock(&self.parts);
         // What the program sends once the place is over is refused, and so is more than the file was said
         // to be: the part is in the person's folder, and a program must not fill the disk through it.
+        // A file of a folder has no length to be said: what it writes is the folder's silence, and is
+        // refused once the folder is over.
+        if let Some(child) = &place.child
+            && !child.folder.touch()
+        {
+            return Err(FileError::Io);
+        }
         if let Some(landing) = &place.landing
             && (!landing.begin() || offset.saturating_add(bytes.len() as u64) > landing.size())
         {
             return Err(FileError::Io);
         }
         if offset == 0 && !parts.contains_key(handle) {
-            parts.insert(
-                handle.to_owned(),
-                Part::create(&place.target, handle).map_err(write_error)?,
-            );
+            let part = match &place.child {
+                Some(child) => child.folder.create_part(handle),
+                None => Part::create(&place.target, handle),
+            };
+            parts.insert(handle.to_owned(), part.map_err(write_error)?);
         }
         let part = parts.get_mut(handle).ok_or(FileError::Io)?;
         // The session writes in order and with no gap; a part that is not where the write is
@@ -769,7 +996,7 @@ impl Worker {
 }
 
 /// The longest a file's name may be on the disks bateri runs on.
-const NAME_MAX: usize = 255;
+pub(super) const NAME_MAX: usize = 255;
 
 /// What ends the name of a part.
 const PART_SUFFIX: &str = ".pencere-part";
@@ -807,6 +1034,13 @@ impl Part {
         // followed if it is a link, and one put there meanwhile fails the save rather than be
         // written through.
         let _ = fs::remove_file(&path);
+        Self::create_at(path)
+    }
+
+    /// A part made new at `path`, which is a name nothing is at (`O_CREAT | O_EXCL`, which a link
+    /// there fails, and `O_NOFOLLOW`): the file the bytes are written to by this descriptor and by
+    /// no path again.
+    pub(super) fn create_at(path: PathBuf) -> io::Result<Self> {
         let file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -818,6 +1052,17 @@ impl Part {
             length: 0,
             kept: false,
         })
+    }
+
+    /// Where the part is.
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The part has been given a name by a rename of its own (by descriptor, in a folder): there
+    /// is nothing to delete.
+    pub(super) fn mark_kept(&mut self) {
+        self.kept = true;
     }
 
     /// Gives the part the name of its place; what is there is replaced (the person chose the
@@ -944,6 +1189,23 @@ impl Drop for Part {
     }
 }
 
+/// The place of a file of a folder is held no more: its file has its name, or will not have one.
+pub(super) fn forget_child(table: &Mutex<HashMap<String, Row>>, handle: &str) {
+    let gone = {
+        let mut table = lock(table);
+        match table.get(handle) {
+            Some(Row::Save(place)) if place.child.is_some() => table.remove(handle),
+            _ => None,
+        }
+    };
+    if let Some(Row::Save(Place {
+        child: Some(child), ..
+    })) = gone
+    {
+        child.folder.forget_child(handle);
+    }
+}
+
 /// What a failure of writing is told to the program as: a disk with no room, or any other.
 pub(super) fn write_error(error: io::Error) -> FileError {
     match error.raw_os_error() {
@@ -1018,6 +1280,8 @@ mod tests {
         fn file_written(&self, write: u32, result: Result<(), FileError>) {
             let _ = lock(&self.0).send(Told::Written(write, result));
         }
+        fn entry_made(&self, _: u32, _: Result<Option<String>, EntryError>) {}
+        fn folder_finished(&self, _: u32, _: Result<(), FileError>) {}
         fn pipe_ready(&self, _: u32) {}
         fn staged(&self, _: u32, _: Result<u64, StageError>) {}
         fn fetched(&self, _: u32, _: Result<u64, FetchError>) {}
