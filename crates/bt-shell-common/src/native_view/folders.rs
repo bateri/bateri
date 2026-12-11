@@ -41,7 +41,12 @@ use bt_core::pencere::{EntryError, FileError};
 use super::files::{NAME_MAX, Part, Quarantine, lock, write_error};
 use super::places::{Ending, Landing, MOST_NAMES, Naming, Settle, no_file_text};
 use super::transfers::Transfers;
-use crate::download::keep_both_names;
+use crate::download::{free_space_of, keep_both_names};
+
+/// Whether a disk with `free` bytes (`None`: it could not be asked) takes `extra` more and still has `floor`.
+pub(super) fn has_room(free: Option<u64>, extra: u64, floor: u64) -> bool {
+    free.is_none_or(|free| free >= floor.saturating_add(extra))
+}
 
 /// What ends the name of the hidden folder.
 const FOLDER_SUFFIX: &str = ".pencere-folder";
@@ -186,6 +191,22 @@ impl Folder {
         self.with_build(
             |error| entry_error(&error),
             |build| build.prepare_file(parts),
+        )
+    }
+
+    /// Whether the disk the folder is built on can take `extra` more bytes and still have `floor`
+    /// free (asked of the hidden folder's own descriptor). Where it cannot be asked, there is room:
+    /// the write says otherwise.
+    pub(super) fn has_room(&self, extra: u64, floor: u64) -> io::Result<bool> {
+        self.with_build(
+            |error| error,
+            |build| {
+                Ok(has_room(
+                    free_space_of(build.root.as_raw_fd()),
+                    extra,
+                    floor,
+                ))
+            },
         )
     }
 
@@ -708,6 +729,37 @@ mod tests {
         fn pipe_ready(&self, _: u32) {}
         fn staged(&self, _: u32, _: Result<u64, StageError>) {}
         fn fetched(&self, _: u32, _: Result<u64, FetchError>) {}
+    }
+
+    /// A folder is not let take the disk below the floor of free room: the write that would is refused as a full disk
+    /// is, the application hears the disk is full, and nothing is left.
+    #[test]
+    fn a_folder_that_would_take_the_disk_below_the_floor_stops_as_a_full_disk_does() {
+        let rig = Rig::new("photos");
+        rig.put("a/one.txt", "c001", b"one");
+        // A floor no disk has: what the next write finds is a disk with no room to spare.
+        rig.files().set_floor(u64::MAX / 2);
+        assert_eq!(rig.file("a/two.txt", "c002"), Ok(None));
+        assert_eq!(rig.write("c002", 0, b"two", false), Err(FileError::Space));
+        // The session stops the folder at `space`, as it does at a disk that is full.
+        rig.files().abort_folder(FOLDER);
+        assert_eq!(
+            rig.ended(),
+            Ending::Failed("The disk is full on this Mac.".to_owned())
+        );
+        wait_until("the hidden folder to be gone", || rig.hidden().is_none());
+        assert!(rig.names().is_empty(), "{:?}", rig.names());
+    }
+
+    /// A file of a folder is asked about before each write, not once: room that was there at the first piece is
+    /// not room at the last.
+    #[test]
+    fn the_floor_is_asked_before_each_write_of_a_file_of_a_folder() {
+        let rig = Rig::new("photos");
+        assert_eq!(rig.file("big.bin", "c001"), Ok(None));
+        assert_eq!(rig.write("c001", 0, b"first", false), Ok(()));
+        rig.files().set_floor(u64::MAX / 2);
+        assert_eq!(rig.write("c001", 5, b"second", true), Err(FileError::Space));
     }
 
     /// A file the program was let make and never wrote is a place the folder holds until the folder is

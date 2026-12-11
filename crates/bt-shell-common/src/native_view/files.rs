@@ -38,7 +38,7 @@ use bt_core::pencere::{Entry, EntryError, FetchError, FileError, FileGrant, Stag
 use pencere_sandbox::ImageLimits;
 use pencere_view::{FileEntry, Saving};
 
-use super::folders::Folder;
+use super::folders::{Folder, has_room};
 use super::places::{Ending, Landing, Naming, Place, Settle};
 use super::transfers::{Ground, Transfers, Waits};
 use crate::stage::Way;
@@ -221,6 +221,8 @@ pub struct ViewFiles {
     made: AtomicU64,
     /// The saves under way, by handle: the worker's writes and a transfer's are one table.
     parts: Arc<Mutex<HashMap<String, Part>>>,
+    /// How much of the disk a drop leaves free at the least ([`FLOOR`]).
+    floor: Arc<AtomicU64>,
     /// The way to the folder the program was offered, if it was offered one (see
     /// [`Self::with_way`]).
     way: Option<Way>,
@@ -243,6 +245,7 @@ impl ViewFiles {
             scratch: Mutex::new(None),
             made: AtomicU64::new(0),
             parts: Arc::default(),
+            floor: Arc::new(AtomicU64::new(FLOOR)),
             way: None,
             waits: Waits::default(),
             transfers: Transfers::default(),
@@ -256,6 +259,12 @@ impl ViewFiles {
     pub fn with_way(mut self, way: Way) -> Self {
         self.way = Some(way);
         self
+    }
+
+    /// How much of the disk a drop leaves free at the least (a test's: the product's is [`FLOOR`]).
+    #[cfg(test)]
+    pub(super) fn set_floor(&self, bytes: u64) {
+        self.floor.store(bytes, Ordering::Relaxed);
     }
 
     /// How long the transfers wait on a pipe (a test's, shorter than the product's).
@@ -572,6 +581,7 @@ impl ViewFiles {
                 outcomes: Arc::clone(&self.outcomes),
                 quarantine: Arc::clone(&self.quarantine),
                 parts: Arc::clone(&self.parts),
+                floor: Arc::clone(&self.floor),
             };
             if std::thread::Builder::new()
                 .name("view-files".into())
@@ -799,6 +809,8 @@ struct Worker {
     quarantine: Quarantine,
     /// The saves under way, by handle.
     parts: Arc<Mutex<HashMap<String, Part>>>,
+    /// How much of the disk a drop leaves free at the least.
+    floor: Arc<AtomicU64>,
 }
 
 impl Worker {
@@ -984,6 +996,27 @@ impl Worker {
         {
             return Err(FileError::Io);
         }
+        // A drop is not let take the disk below the floor of free room: a disk with no room left breaks everything else
+        // that runs on it, and a program that is not the person's own can send as long as it likes. A file of a folder is
+        // asked before each write; a file that was said to be `size` long, once, before its first (a place of the Save
+        // panel is the person's own choice and has no size said).
+        let floor = self.floor.load(Ordering::Relaxed);
+        if let Some(child) = &place.child {
+            if !child
+                .folder
+                .has_room(bytes.len() as u64, floor)
+                .map_err(write_error)?
+            {
+                return Err(FileError::Space);
+            }
+        } else if offset == 0
+            && let Some(landing) = &place.landing
+        {
+            let free = place.target.parent().and_then(crate::download::free_space);
+            if !has_room(free, landing.size(), floor) {
+                return Err(FileError::Space);
+            }
+        }
         if offset == 0 && !parts.contains_key(handle) {
             let part = match &place.child {
                 Some(child) => child.folder.create_part(handle),
@@ -1015,6 +1048,10 @@ impl Worker {
         Ok(())
     }
 }
+
+/// How much of the disk a drop leaves free at the least, in bytes (1 GiB): what an application takes from a view, and what a
+/// program sends for it, stops with `space` there, as it does at a full disk, and nothing is left.
+pub(super) const FLOOR: u64 = 1 << 30;
 
 /// The longest a file's name may be on the disks bateri runs on.
 pub(super) const NAME_MAX: usize = 255;
@@ -1748,6 +1785,29 @@ mod tests {
                     .ends_with(PART_SUFFIX)
             })
             .count()
+    }
+
+    /// A file that would take the disk below the floor of free room is not written: its first piece is refused as a
+    /// full disk is, the application is told so, and no part is left.
+    #[test]
+    fn a_file_that_would_take_the_disk_below_the_floor_is_not_written() {
+        let dir = Dir::new("floor");
+        let (files, receiver, _) = files();
+        files.set_floor(u64::MAX / 2);
+        let (handle, ending) = dropped(&files, &dir, "big.bin", 12);
+        files.write(1, &handle, 0, b"hello".to_vec(), false);
+        assert_eq!(told(&receiver), Told::Written(1, Err(FileError::Space)));
+        assert_eq!(parts(&dir), 0, "no part is made");
+        assert_eq!(
+            ended(&ending),
+            Ending::Failed("The disk is full on this Mac.".to_owned())
+        );
+        // Room enough where the floor is what a disk has: the same file is written.
+        files.set_floor(0);
+        let (handle, ending) = dropped(&files, &dir, "small.bin", 3);
+        files.write(2, &handle, 0, b"abc".to_vec(), true);
+        assert_eq!(told(&receiver), Told::Written(2, Ok(())));
+        assert_eq!(ended(&ending), Ending::Done);
     }
 
     #[test]

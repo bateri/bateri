@@ -360,7 +360,22 @@ pub fn free_space(dir: &Path) -> Option<u64> {
         return None;
     }
     // SAFETY: `statvfs` returned 0, so it filled `stat`.
-    let stat = unsafe { stat.assume_init() };
+    bytes_free(&unsafe { stat.assume_init() })
+}
+
+/// Free bytes on the volume an open descriptor (of a file or a folder on it) is on: `None` if
+/// it cannot be asked. For a place the terminal holds open, whose path is not to be followed again.
+pub(crate) fn free_space_of(fd: std::os::fd::RawFd) -> Option<u64> {
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `stat` is a writable `statvfs` the call fills on success; `fd` is only asked about.
+    if unsafe { libc::fstatvfs(fd, stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `fstatvfs` returned 0, so it filled `stat`.
+    bytes_free(&unsafe { stat.assume_init() })
+}
+
+fn bytes_free(stat: &libc::statvfs) -> Option<u64> {
     // `fsblkcnt_t` is `u32` on macOS and `u64` on Linux, `c_ulong` is `u64` on
     // both: a conversion is the identity on some target.
     #[allow(clippy::useless_conversion)]
