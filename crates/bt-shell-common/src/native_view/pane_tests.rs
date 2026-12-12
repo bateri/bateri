@@ -269,7 +269,7 @@ fn a_dead_key_in_the_editor_with_the_keyboard_is_the_systems_text() {
         ..Mods::default()
     };
     for base in ['e', ','] {
-        let press = Press::new(Key::Character(base), alt).with_base(base);
+        let press = Press::new(Key::Dead(base), alt).with_base(base);
         assert_eq!(editors.key(press), Route::Type, "{base}");
     }
 }

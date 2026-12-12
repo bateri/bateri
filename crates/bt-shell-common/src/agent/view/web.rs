@@ -351,7 +351,8 @@ pub fn js_keys(keys: &[String]) -> Result<Vec<JsKey>, Failure> {
                 Key::Delete => ("Delete".to_owned(), "Delete".to_owned()),
                 Key::Function(n) => (format!("F{n}"), format!("F{n}")),
                 Key::Character(' ') => (" ".to_owned(), "Space".to_owned()),
-                Key::Character(c) => {
+                // A dead press is no shortcut's key (a shortcut never parses to one); it is read as its character.
+                Key::Character(c) | Key::Dead(c) => {
                     let code = if c.is_ascii_alphabetic() {
                         format!("Key{}", c.to_ascii_uppercase())
                     } else if c.is_ascii_digit() {

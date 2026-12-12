@@ -3152,7 +3152,7 @@ pub(crate) fn field_command_key(command: &str, event: Option<Press>) -> Option<P
 /// shows them in its own glyphs.
 pub(crate) fn key_equivalent(shortcut: &Shortcut) -> (String, NSEventModifierFlags) {
     let key = match shortcut.key {
-        Key::Character(c) => c.to_lowercase().collect(),
+        Key::Character(c) | Key::Dead(c) => c.to_lowercase().collect(),
         Key::Up => "\u{f700}".to_owned(),
         Key::Down => "\u{f701}".to_owned(),
         Key::Left => "\u{f702}".to_owned(),
@@ -3230,10 +3230,10 @@ pub(crate) fn event_key_of(event: &NSEvent) -> Option<Press> {
 /// event with no modifier applied), which the kit reads a shortcut by as it says ([`Press`]).
 ///
 /// A key that types no character with the modifiers held (⌥E on a US keyboard, which is a dead
-/// key, or ⌥ and the comma on a Turkish one) is told as what it types alone, so that the keys that
-/// name those modifiers (`alt+e`) read it as the key it is; the editor takes it for text as the
-/// system's handling of text, which is where its event goes (`Route::Type`). `None` where the key
-/// types nothing and has nothing alone.
+/// key, ⇧3 or ⌥ and the comma on a Turkish one) is a dead press, [`Key::Dead`] with what it types
+/// alone: no shortcut reads it (the accent it starts is the system's), and the editor takes it for
+/// text as the system's handling of text, which is where its event goes (`Route::Type`). `None`
+/// where the key types nothing and has nothing alone.
 fn event_press(
     characters: Option<&str>,
     ignoring: Option<&str>,
@@ -3260,7 +3260,7 @@ fn event_press(
             let dead = typed.is_none_or(str::is_empty);
             let base = base.filter(|_| dead)?;
             Some(Press {
-                key: Key::Character(base),
+                key: Key::Dead(base),
                 base: Some(base),
                 mods,
             })
@@ -3277,6 +3277,11 @@ fn event_press(
 /// on a Turkish keyboard).
 fn event_key(characters: Option<&str>, ignoring: Option<&str>, mods: Mods) -> Option<Key> {
     let command = mods.command || mods.control;
+    // ⌃[ is Esc, as it is in a terminal: where ⌃ with the key gives the escape character the press is
+    // Escape (every other control character is the key it is written on, ⌃G and ⌃J for a page's keys).
+    if mods.control && !mods.command && characters == Some("\u{1b}") {
+        return Some(Key::Escape);
+    }
     let typed = if command { ignoring } else { characters };
     match typed {
         Some("\u{19}") if mods.shift && !mods.control => Some(Key::Tab),
@@ -6166,20 +6171,10 @@ mod tests {
                     };
                     let (characters, ignoring, alone) = appkit_says(cap, mods);
                     let got = event_press(Some(&characters), Some(&ignoring), Some(&alone), mods);
-                    let expected = match layout.press_of(cap, mods) {
-                        Some(press) => match press.key {
-                            Key::Character(c) if !is_a_key_character(c) => None,
-                            _ => Some(press),
-                        },
-                        None => cap
-                            .plain
-                            .filter(|c| is_a_key_character(*c))
-                            .map(|base| Press {
-                                key: Key::Character(base),
-                                base: Some(base),
-                                mods,
-                            }),
-                    };
+                    let expected = layout.press_of(cap, mods).filter(|press| match press.key {
+                        Key::Character(c) | Key::Dead(c) => is_a_key_character(c),
+                        _ => true,
+                    });
                     assert_eq!(
                         got,
                         expected,
@@ -6194,6 +6189,36 @@ mod tests {
         // Every key of both layouts was held to every combination of the four modifiers.
         let keys: usize = Layout::all().iter().map(|layout| layout.caps().len()).sum();
         assert_eq!(told, keys * 16);
+    }
+
+    /// ⌃[ is Esc, as it is in a terminal and as it was told before the keys were read by two characters:
+    /// where ⌃ with the key gives the escape character, the press is Escape. Another control character
+    /// (⌃G, ⌃J, ⌃H) is the key it is written on, so that a page can bind it.
+    #[test]
+    fn control_and_the_bracket_is_the_escape_key_and_the_other_control_keys_are_their_letters() {
+        let control = Mods {
+            control: true,
+            ..Mods::default()
+        };
+        assert_eq!(
+            event_press(Some("\u{1b}"), Some("["), Some("["), control),
+            Some(Press::new(Key::Escape, control))
+        );
+        // The Escape key itself, and ⌃ with it, are the same.
+        assert_eq!(
+            event_press(Some("\u{1b}"), Some("\u{1b}"), Some("\u{1b}"), control),
+            Some(Press::new(Key::Escape, control))
+        );
+        for (characters, letter) in [("\u{7}", 'g'), ("\u{a}", 'j'), ("\u{8}", 'h')] {
+            let press = event_press(
+                Some(characters),
+                Some(&letter.to_string()),
+                Some(&letter.to_string()),
+                control,
+            )
+            .expect("a key");
+            assert_eq!(press.key, Key::Character(letter), "{letter}");
+        }
     }
 
     /// The keys a person cannot press where their keyboard has no such key, and the ones a page
@@ -6266,12 +6291,23 @@ mod tests {
         let dot = Shortcut::parse("cmd+shift+.").expect("a shortcut");
         assert!(dot.matches(told(us, 47, command_shift).expect("a key")));
         assert!(dot.matches(told(turkish, 44, command_shift).expect("a key")));
-        // A dead key (⌥E on a US keyboard, ⌥ and the comma on a Turkish one) is its key alone.
+        // A dead key (⌥E on a US keyboard, ⌥ and the comma on a Turkish one) is a dead press, the key
+        // alone, which no shortcut reads, bare or naming ⌥.
         let press = told(us, 14, alt).expect("a key");
-        assert_eq!(press, Press::new(Key::Character('e'), alt).with_base('e'));
-        assert!(Shortcut::parse("alt+e").expect("a shortcut").matches(press));
+        assert_eq!(press, Press::new(Key::Dead('e'), alt).with_base('e'));
+        assert!(!Shortcut::parse("alt+e").expect("a shortcut").matches(press));
+        assert!(!Shortcut::parse("e").expect("a shortcut").matches(press));
         let press = told(turkish, 42, alt).expect("a key");
-        assert_eq!(press, Press::new(Key::Character(','), alt).with_base(','));
+        assert_eq!(press, Press::new(Key::Dead(','), alt).with_base(','));
+        assert!(!Shortcut::parse(",").expect("a shortcut").matches(press));
+        // ⇧3 on a Turkish keyboard is the accent that waits for the next key: no bare `3`.
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        let press = told(turkish, 20, shift).expect("a key");
+        assert_eq!(press, Press::new(Key::Dead('3'), shift).with_base('3'));
+        assert!(!Shortcut::parse("3").expect("a shortcut").matches(press));
         // The named keys stay named, whatever is held, and have no second character.
         assert_eq!(
             event_press(
