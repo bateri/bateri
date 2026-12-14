@@ -14,26 +14,25 @@ of every installed copy. A version without a section is not released.
 
 ### Added
 
-- **`bateri ls` shows what each program is doing** (working, waiting for you, done). At the `full` level it also lists your other machines' terminals, such as `p1@rasp`.
-- **`bateri events`** tells a program what changes in bateri as it happens: windows, tabs, panes, where the keyboard is, and what the program in a terminal reports.
-- **Programs can offer more ways to pick and move things.** A program's lists and trees can now mark a range with shift, let you drag a row onto another (a file onto a folder, say), and show items as large tiles that wrap with the width of the pane.
-- **A program's files can be dragged out as files.** Drop a file a program shows onto Finder or another application and it is written there as an ordinary file, under the name the program gave it; a file that is already there is never replaced, the new one lands beside it as `name 2.ext`. Dropped on a terminal pane it still enters the path.
-- **A program's folders can be dragged out as folders.** Drop a folder a program shows onto Finder or another application and it arrives as a whole folder; one that is already there is never replaced, the new one lands beside it as `name 2`. A drop never takes the disk below 1 GiB free: it stops there, as at a full disk, and nothing is left.
-- **A program's text editor has more keys.** `⌃-` folds and `⌃+` unfolds, `⌃G` selects the next occurrence of the selected text, `⌃⇧↑` and `⌃⇧↓` add a caret above or below, and Tab and `⇧Tab` indent and outdent the lines you have selected.
-- **Dragging in a program's view shows what you drag.** A card with the names follows the pointer, the rows you drag fade, a plus shows a copy when you hold Option, and a long list scrolls as you near its edge.
+- **`bateri ls` shows what each program is doing**: working, waiting for you, or done. At the `full` level it also lists the terminals on your other machines.
+- **`bateri events`** tells a script what changes in bateri as it happens: windows, tabs, panes and where the keyboard is.
+- **Programs can offer more ways to pick and move things**: shift-click to mark a range, drag a row onto another (a file onto a folder), and large tiles that wrap with the pane.
+- **Drag files and folders out of a program.** Drop them on Finder or another app and they arrive as real files and folders. Nothing already there is replaced; the new one lands beside it as `name 2`.
+- **Dragging in a program shows what you drag**: a card follows the pointer, and a long list scrolls as you near its edge.
+- **A program's text editor has more keys**: `⌃-` and `⌃+` fold and unfold, `⌃G` selects the next match, `⌃⇧↑` and `⌃⇧↓` add a caret, and Tab and `⇧Tab` indent the selected lines.
 
 ### Changed
 
-- **Splits open and close smoothly.** A new pane fades and grows into place while the panes beside it glide over to make room, and closing one plays the same in reverse. Reduce Motion turns it off.
-- **Floating panes are easier to see.** A floating pane you are not typing in now has a thin outline, so it no longer blends into the pane behind it.
+- **Splits open and close smoothly.** A new pane grows into place while its neighbours make room. Reduce Motion turns it off.
+- **Floating panes have a thin outline**, so they no longer blend into the pane behind them.
 
 ### Fixed
 
-- **A program's shortcuts work on every keyboard layout.** A key a program asks for, like `⌘?`, is now the key that types it on your keyboard, so shortcuts that could not be pressed on a Turkish layout, for one, can be. A program now gets `⌃` with a letter as that letter (`⌃J` is `j`), which is how it can use keys such as `⌃G` and `⌃J`; `⌃[` is still Esc. A key that makes an accent (`⇧3` on a Turkish keyboard, `⌥E` on a US one) is never a shortcut: it only starts the accent.
-- **`bateri ls` lists a floating pane under its tab.** It used to show it as belonging to no tab.
-- **Server panes show their terminals again after an update.** Since 0.34 a pane that showed a server's terminal could come back as the shell on your Mac, while the programs on the server kept running out of sight.
-- **The running ring only spins while something is working.** Claude Code waiting for your reply, or a full-screen program after bateri restarts, no longer looks busy.
-- **Restored tabs start clean.** A command that ended before bateri restarted no longer marks its tab as finished.
+- **Programs' shortcuts work on every keyboard layout**, Turkish included. A key that starts an accent, like `⇧3` on a Turkish keyboard, only starts the accent.
+- **`bateri ls` lists a floating pane under its tab.**
+- **Server panes show their terminals again after an update**, instead of coming back as a shell on this computer.
+- **The running ring only spins while something is working.** Claude Code waiting for your reply no longer looks busy.
+- **Restored tabs start clean**: a command that ended before bateri restarted no longer marks its tab as finished.
 
 ## [0.35.0] - 2026-12-02
 
