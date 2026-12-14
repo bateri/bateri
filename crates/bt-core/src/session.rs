@@ -15155,6 +15155,78 @@ mod tests {
         }
     }
 
+    /// How many rows of history a frame puts in the strip the drawing side opens above the
+    /// grid (a band that is short, or hidden for a program that reads the keyboard itself),
+    /// when that strip is `strip` rows.
+    fn strip_filled(session: &Session, strip: u16) -> u16 {
+        session.set_grid_top(strip, strip);
+        // The frame that sees a clear sets the flag and the next takes its stamp: the one after
+        // those is the screen at rest.
+        fill_now(session);
+        fill_now(session);
+        fill_now(session).0.fill
+    }
+
+    /// `row{from}` to `row{to}`, a line each.
+    fn numbered_rows(from: u32, to: u32) -> Vec<u8> {
+        (from..=to)
+            .flat_map(|row| format!("row{row}\r\n").into_bytes())
+            .collect()
+    }
+
+    /// A docked pane over a stream that starts with `past`, read to `until`.
+    fn shown_again_with(past: &[u8], until: &str) -> Streamed {
+        use std::io::Write as _;
+        let silence = Silence::new();
+        let mut options = test_options(sh("unused"), 40);
+        options.dock = true;
+        let mut terminal = streamed_with(options, Some(Arc::clone(&silence)));
+        silence.extend(past.len() as u64);
+        silence.close();
+        terminal.terminal.write_all(past).expect("written");
+        wait_text(&terminal.session, until);
+        terminal
+    }
+
+    #[test]
+    fn the_reset_before_a_picture_is_not_a_clear_the_person_asked_for() {
+        use std::io::Write as _;
+        // A terminal shown again with a picture of its screen: the reset that keeps the
+        // history, then more rows than the scrollback holds. The erase in that reset is the
+        // terminal's own, and the strip above the grid is filled with the picture's history
+        // as it is in a pane that was never away. Taken for the person's clear it would stay
+        // empty for good here: a full scrollback never grows past the stamp of the clear.
+        let mut picture = crate::reset_keeping_history(40);
+        picture.extend_from_slice(&numbered_rows(1, 150));
+        let mut terminal = shown_again_with(&picture, "row150");
+        assert!(!screen_cleared(&terminal.session));
+        assert_eq!(strip_filled(&terminal.session, 4), 4, "after the picture");
+        // The program goes on printing.
+        terminal
+            .terminal
+            .write_all(&numbered_rows(151, 180))
+            .expect("written");
+        wait_text(&terminal.session, "row180");
+        assert_eq!(strip_filled(&terminal.session, 4), 4, "after more output");
+        // A taller pane takes rows back from the history.
+        assert!(terminal.session.resize(40, 14, (9, 18)));
+        assert_eq!(strip_filled(&terminal.session, 4), 4, "after the pane grew");
+    }
+
+    #[test]
+    fn a_clear_the_program_made_before_its_terminal_was_shown_again_stays_cleared() {
+        // The person cleared the screen, and the terminal was shown again before anything
+        // filled it: the past says so, and what was cleared does not come back above it.
+        let mut past = numbered_rows(1, 30);
+        past.extend_from_slice(b"\x1b[2J\x1b[H");
+        past.extend_from_slice(b"after_the_clear\r\n");
+        let terminal = shown_again_with(&past, "after_the_clear");
+        assert!(screen_cleared(&terminal.session));
+        let (cursor, _) = fill_now(&terminal.session);
+        assert!(cursor.rows > cursor.content_rows, "{cursor:?}");
+        assert_eq!(cursor.fill, 0, "the cleared screen refilled: {cursor:?}");
+    }
+
     #[test]
     fn a_streamed_session_shows_the_bytes_of_its_stream_and_types_into_it() {
         use std::io::Write as _;

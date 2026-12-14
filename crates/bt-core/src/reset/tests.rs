@@ -503,7 +503,7 @@ fn the_palette_and_the_title_stack_are_left_alone() {
 fn a_pane_with_no_width_gets_the_reset_without_tab_stops() {
     let reset = String::from_utf8(keeping_history(0)).expect("the reset is text");
     assert!(!reset.contains("\x1b[3g"));
-    assert!(reset.contains("\x1b[2J"));
+    assert!(reset.contains(ERASE_OF_OUR_OWN));
 }
 
 /// A shell that takes a pane over sets the modes back and erases nothing: off the alternate

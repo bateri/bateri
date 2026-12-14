@@ -23,6 +23,7 @@ of every installed copy. A version without a section is not released.
 ### Fixed
 
 - **Dragging out of a program works when bateri is behind another window.** The window you drag to stays in front.
+- **No empty rows above a program after bateri restarts.** A terminal with a long history came back with a blank strip above Claude Code and other programs that read the keyboard themselves. Its earlier lines are there again.
 
 ## [0.36.0] - 2026-12-14
 

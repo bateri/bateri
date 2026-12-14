@@ -7070,6 +7070,9 @@ mod tests {
         // all three make the sequence unrecognized.
         assert_eq!(clears(b"\x1b[?2J"), 0);
         assert_eq!(clears(b"\x1b[2;2J"), 0);
+        // The erase of the reset before a picture is written this way, to be the terminal's
+        // own and nobody's clear.
+        assert_eq!(clears(crate::reset::ERASE_OF_OUR_OWN.as_bytes()), 0);
         assert_eq!(clears(b"\x1b[2 J"), 0);
         // The parameter ceiling: the sequence becomes unrecognized before the counter overflows.
         assert_eq!(clears(b"\x1b[99999999999999999999J"), 0);

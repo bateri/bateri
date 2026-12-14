@@ -50,6 +50,10 @@ const TAB_STOP_EVERY: u16 = 8;
 const NEW_MODES: &str = "\x1b[?1l\x1b>\x1b[?7h\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\
      \x1b[?1005l\x1b[?1006l\x1b[?1007h\x1b[?1042h\x1b[?2004l\x1b[4l\x1b[20l";
 
+/// `ED 2` as [`keeping_history`] writes it: with an empty second parameter, so that it is not the
+/// `CSI 2 J` a session counts as a clear the person asked for (`shell::Scanner`).
+pub(crate) const ERASE_OF_OUR_OWN: &str = "\x1b[2;J";
+
 /// The bytes that bring a terminal of `columns` columns to what `RIS` leaves
 /// it as, except for its history: the screen that was showing is pushed into
 /// the history first (the erase of `ED 2` does it on the main screen, as on
@@ -76,8 +80,15 @@ pub fn keeping_history(columns: u16) -> Vec<u8> {
     // the top of the whole screen. (`DECSTBM` homes the cursor.)
     out.push_str("\x1b[?6l\x1b[r");
     // The screen into the history, up to its last row with anything in it;
-    // the rest is blanked.
-    out.push_str("\x1b[2J");
+    // the rest is blanked. Written with an empty second parameter: the
+    // terminal reads it as `ED 2` all the same, and the session's scanner,
+    // which takes a plain `CSI 2 J` for the person clearing the screen on
+    // purpose, does not count this one. It is the terminal's own erase, and
+    // the history it keeps is to fill the room above the grid as before; taken
+    // for a clear, a pane shown again with a picture would keep that room
+    // empty until its scrollback grew past the picture's, which a full one
+    // never does.
+    out.push_str(ERASE_OF_OUR_OWN);
 
     // The cursor every cursor starts from: home, ASCII in all four sets and
     // the first of them in use. The alternate screen's cursor is a copy of
