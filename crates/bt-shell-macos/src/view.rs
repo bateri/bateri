@@ -54,14 +54,15 @@ use objc2::{
     msg_send, sel,
 };
 use objc2_app_kit::{
-    NSCursor, NSDragOperation, NSDraggingContext, NSDraggingDestination, NSDraggingInfo,
-    NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags, NSEventPhase, NSEventType,
-    NSMenuItem, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeURL, NSResponder,
-    NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+    NSApplication, NSCursor, NSDragOperation, NSDraggingContext, NSDraggingDestination,
+    NSDraggingInfo, NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags,
+    NSEventPhase, NSEventType, NSMenuItem, NSPasteboard, NSPasteboardTypeFileURL,
+    NSPasteboardTypeURL, NSResponder, NSRunningApplication, NSTextInputClient, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowNumberListOptions, NSWorkspace,
 };
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSObjectProtocol, NSPoint,
-    NSRange, NSRangePointer, NSRect, NSSize, NSString, NSUInteger, NSURL,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSInteger, NSNotFound, NSObjectProtocol,
+    NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString, NSUInteger, NSURL,
 };
 
 use bt_shell_common::native_view::{
@@ -464,6 +465,69 @@ pub(crate) fn first_press(page_up: bool, left: bool, carries: bool) -> FirstPres
     }
 }
 
+/// Where the person was when a press came to a window of bateri's behind another application's:
+/// that application, and the window directly in front of bateri's window then.
+#[derive(Debug)]
+pub(crate) struct Front {
+    pub(crate) app: Retained<NSRunningApplication>,
+    pub(crate) above: Option<NSInteger>,
+}
+
+/// The window directly in front of `own` in `order` (the window numbers, front to back), none
+/// where `own` is the frontmost or not in it.
+pub(crate) fn window_above(order: &[NSInteger], own: NSInteger) -> Option<NSInteger> {
+    let at = order.iter().position(|number| *number == own)?;
+    at.checked_sub(1).map(|above| order[above])
+}
+
+/// Where the person was when a press that keeps this window behind came
+/// ([`FirstPress::stays_behind`]), kept for the drag out that press may begin: where bateri was made
+/// the active application all the same, that drag's end hands the front back to that application
+/// and puts bateri's window back under the window that was in front of it (`carry`'s source).
+/// AppKit holds a press's ordering only where the window server lets it (a press a tool posts
+/// has no event number, and the window server will not hold it): the press then activates bateri
+/// and orders its window front at once, and the window server shows it as the drag ends, over
+/// the window the person dropped on.
+///
+/// The record is of one press, known by its time (`NSEvent::timestamp`, the same event is asked
+/// of and then pressed): AppKit asks of a press it may not deliver, and a press it does not ask
+/// of (bateri already in front) leaves nothing behind.
+#[derive(Debug)]
+pub(crate) struct LeftInFront<A> {
+    asked: Option<(f64, A)>,
+}
+
+impl<A> Default for LeftInFront<A> {
+    fn default() -> Self {
+        Self { asked: None }
+    }
+}
+
+impl<A> LeftInFront<A> {
+    /// AppKit asked whether the press at `at` keeps the window behind, and it does: `front` is the
+    /// application in front then, none where it is bateri.
+    pub(crate) fn asked(&mut self, at: f64, front: Option<A>) {
+        self.asked = front.map(|front| (at, front));
+    }
+
+    /// A press came at `at`: what was asked of another press is let go of.
+    pub(crate) fn pressed(&mut self, at: f64) {
+        if self.asked.as_ref().is_some_and(|(asked, _)| *asked != at) {
+            self.asked = None;
+        }
+    }
+
+    /// The press came up, a click and no drag out: nothing is handed back.
+    pub(crate) fn released(&mut self) {
+        self.asked = None;
+    }
+
+    /// The press began a drag out: the record goes with it.
+    pub(crate) fn take(&mut self) -> Option<A> {
+        self.asked.take().map(|(_, front)| front)
+    }
+}
+
 /// Wheel delta → whole lines and the **carried remainder**. Pure, testable.
 ///
 /// `unit` is the size of one line in delta terms: on a trackpad
@@ -746,6 +810,9 @@ pub(crate) struct ViewIvars {
     /// ([`TerminalPane::page_carries_at`]): while it is, the page is told the pointer is out of its
     /// room wherever another window is in front of it ([`carried_to`]).
     page_carrying: Cell<bool>,
+    /// The application in front when a press that keeps this window behind came, for the drag out
+    /// it may begin ([`LeftInFront`]).
+    left_in_front: RefCell<LeftInFront<Front>>,
     /// The menu of the page that is open now ([`BateriView::show_page_menu`]), kept until the pop-up
     /// returns: what is picked is read against it, and a menu another reply of the page asks for
     /// while it is open is not shown (the main queue runs while a menu is tracked).
@@ -947,7 +1014,15 @@ define_class!(
         /// brings the window forward as it comes up.
         #[unsafe(method(shouldDelayWindowOrderingForEvent:))]
         fn should_delay_window_ordering(&self, event: &NSEvent) -> bool {
-            self.first_press(Some(event)).stays_behind
+            let stays_behind = self.first_press(Some(event)).stays_behind;
+            // Asked before AppKit activates anything for the press: the application in front now
+            // is the one the person was in.
+            let front = stays_behind.then(|| self.front_now()).flatten();
+            self.ivars()
+                .left_in_front
+                .borrow_mut()
+                .asked(event.timestamp(), front);
+            stays_behind
         }
 
         /// The keyboard came to the terminal: the return from the
@@ -1177,6 +1252,10 @@ define_class!(
             if event.buttonNumber() != 0 {
                 return;
             }
+            self.ivars()
+                .left_in_front
+                .borrow_mut()
+                .pressed(event.timestamp());
             self.button_event(event, MouseButton::Left, true);
         }
 
@@ -1366,6 +1445,7 @@ define_class!(
         /// extend the old selection (the very state [`BateriView::follow_pointer`] closes).
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
+            self.ivars().left_in_front.borrow_mut().released();
             self.button_event(event, MouseButton::Left, false);
         }
 
@@ -2822,6 +2902,7 @@ impl BateriView {
             drag_told: Cell::new(None),
             page_held: Cell::new(0),
             page_carrying: Cell::new(false),
+            left_in_front: RefCell::new(LeftInFront::default()),
             page_menu: MenuUp::default(),
             gesture: Cell::new(Gesture::default()),
             consumed: Cell::new(false),
@@ -3808,6 +3889,31 @@ impl BateriView {
         first_press(pane.is_some(), left, carries)
     }
 
+    /// Where the person is, unless bateri is the application in front: that application, and the
+    /// window directly in front of this view's ([`window_above`]).
+    fn front_now(&self) -> Option<Front> {
+        let mtm = self.mtm();
+        if NSApplication::sharedApplication(mtm).isActive() {
+            return None;
+        }
+        let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+        let above = self.window().and_then(|window| {
+            let order = NSWindow::windowNumbersWithOptions(
+                NSWindowNumberListOptions::AllApplications,
+                mtm,
+            )?;
+            let order: Vec<NSInteger> = order.iter().map(|number| number.integerValue()).collect();
+            window_above(&order, window.windowNumber())
+        });
+        Some(Front { app, above })
+    }
+
+    /// Where the person was when the press that begins a drag out came to this window behind
+    /// another application's ([`LeftInFront`]): the drag hands the front back there.
+    pub(crate) fn take_left_in_front(&self) -> Option<Front> {
+        self.ivars().left_in_front.borrow_mut().take()
+    }
+
     /// Whether another window is in front of this view's at the place of `event`: the frontmost
     /// window a press there would reach is not this one — another application's the person drags
     /// to while this window stayed behind it, one that floats over it, or none (the desktop).
@@ -4610,6 +4716,67 @@ mod tests {
             .find("view.beginDraggingSessionWithItems_event_source(")
             .expect("the session");
         assert!(kept < session, "{begin}");
+        // The application in front at the press goes with the drag, and gets the front back at
+        // its end where the press made bateri the active one.
+        assert!(
+            method("shouldDelayWindowOrderingForEvent:")
+                .contains(".asked(event.timestamp(), front);")
+        );
+        assert!(method("mouseDown:").contains(".pressed(event.timestamp());"));
+        assert!(method("mouseUp:").contains(".left_in_front.borrow_mut().released();"));
+        assert!(
+            begin.contains("pane.view().take_left_in_front(),"),
+            "{begin}"
+        );
+        let ended = &carry[carry
+            .find("#[unsafe(method(draggingSession:endedAtPoint:operation:))]")
+            .expect("the drag's end")..];
+        let ended = &ended[..ended.find("\n        }\n").expect("its end")];
+        let active = ended
+            .find("NSApplication::sharedApplication(self.mtm()).isActive()")
+            .expect("only where bateri was made active");
+        let handed = ended
+            .find(".activateWithOptions(NSApplicationActivationOptions::empty());")
+            .expect("the application gets the front back");
+        let ordered = ended
+            .find("window.orderWindow_relativeTo(NSWindowOrderingMode::Below, above);")
+            .expect("and bateri's window goes back under the one in front of it");
+        assert!(active < handed && handed < ordered, "{ended}");
+    }
+
+    /// The window bateri's goes back under is the one directly in front of it when the press came.
+    #[test]
+    fn the_window_in_front_of_bateris_is_the_one_before_it() {
+        assert_eq!(window_above(&[7, 3, 9, 4], 9), Some(3));
+        assert_eq!(window_above(&[7, 3, 9, 4], 7), None, "frontmost");
+        assert_eq!(window_above(&[7, 3, 9, 4], 5), None, "not in the list");
+        assert_eq!(window_above(&[], 5), None);
+    }
+
+    /// The application in front when a press that keeps the window behind came is kept for that
+    /// press alone: a press AppKit asked of and did not deliver, a click, a drag that took it, and a
+    /// press with bateri in front leave nothing to hand the front back to.
+    #[test]
+    fn the_application_in_front_is_kept_for_the_press_it_was_in_front_of() {
+        let mut kept = LeftInFront::default();
+        kept.asked(1.0, Some("Finder"));
+        kept.pressed(1.0);
+        assert_eq!(kept.take(), Some("Finder"), "the drag of that press");
+        assert_eq!(kept.take(), None, "taken once");
+
+        kept.asked(2.0, Some("Finder"));
+        kept.pressed(3.0);
+        assert_eq!(kept.take(), None, "asked of a press that did not come");
+
+        kept.asked(4.0, Some("Finder"));
+        kept.pressed(4.0);
+        kept.released();
+        assert_eq!(kept.take(), None, "a click: the window comes forward");
+
+        kept.asked(5.0, Some("Finder"));
+        kept.asked(6.0, None);
+        kept.pressed(6.0);
+        assert_eq!(kept.take(), None, "bateri was in front");
     }
 
     /// A pinch over a browser is the browser's before it is the page's: the room is asked first,

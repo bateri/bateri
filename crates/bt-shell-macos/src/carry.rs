@@ -12,7 +12,10 @@
 //! **A drag out of a window behind another application's leaves it behind**, as Finder's does: the
 //! view takes the press of such a window and holds its ordering until the button comes up
 //! (`view::first_press`), and the drag, once begun, keeps the window where it is
-//! (`preventWindowOrdering`), so the window the person drags to stays in front. While it is held
+//! (`preventWindowOrdering`), so the window the person drags to stays in front. AppKit holds a
+//! press only where the window server lets it; where the press made bateri the active
+//! application all the same (the window server shows it as the drag ends), the drag's end hands
+//! the front back to the application the person was in (`view::LeftInFront`). While it is held
 //! over another window, the page is told the pointer is out of its room (`view`'s
 //! `held_page_point`): the page cannot be seen there, and a row the page drags itself would
 //! otherwise stay the page's drag under that window until it reached the pane's edge.
@@ -50,11 +53,12 @@ use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
 };
 use objc2_app_kit::{
-    NSApplication, NSBezierPath, NSColor, NSDragOperation, NSDraggingContext, NSDraggingInfo,
-    NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEventType, NSFilePromiseProvider,
-    NSFilePromiseProviderDelegate, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
-    NSImage, NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardTypeURL,
-    NSPasteboardWriting, NSStringDrawing, NSView,
+    NSApplication, NSApplicationActivationOptions, NSBezierPath, NSColor, NSDragOperation,
+    NSDraggingContext, NSDraggingInfo, NSDraggingItem, NSDraggingSession, NSDraggingSource,
+    NSEventType, NSFilePromiseProvider, NSFilePromiseProviderDelegate, NSFont, NSFontAttributeName,
+    NSForegroundColorAttributeName, NSImage, NSPasteboard, NSPasteboardItem,
+    NSPasteboardTypeString, NSPasteboardTypeURL, NSPasteboardWriting, NSStringDrawing, NSView,
+    NSWindowOrderingMode,
 };
 use objc2_foundation::{
     NSArray, NSAttributedStringKey, NSDictionary, NSObject, NSObjectProtocol, NSPoint, NSRect,
@@ -63,6 +67,7 @@ use objc2_foundation::{
 
 use crate::pane::{PaneLookup, TerminalPane};
 use crate::promise::FilePromise;
+use crate::view::Front;
 
 /// How far the card stands from the pointer, right and below it.
 const CARD_OFFSET: f64 = 14.0;
@@ -348,6 +353,10 @@ pub(crate) struct SourceIvars {
     /// The pane's record of the drag's files, kept until they are asked for; none for a drag that
     /// has none.
     drag: Option<u64>,
+    /// Where the person was when the press that began the drag came to a window of bateri's behind
+    /// another application's (`view::LeftInFront`): the front is handed back there at the drag's
+    /// end where the press made bateri the active application all the same.
+    left_in_front: Option<Front>,
 }
 
 define_class!(
@@ -383,6 +392,24 @@ define_class!(
             operation: NSDragOperation,
         ) {
             let done = operation != NSDragOperation::None;
+            // A drag out of a window behind another application's leaves that application in
+            // front, dropped or not: where the press activated bateri anyway (the window server
+            // shows it as the drag ends), the front goes back to where the person was — the
+            // application, and bateri's window under the window that was in front of it (the
+            // application's activation brings only its own key window forward).
+            if let Some(front) = &self.ivars().left_in_front
+                && NSApplication::sharedApplication(self.mtm()).isActive()
+            {
+                front
+                    .app
+                    .activateWithOptions(NSApplicationActivationOptions::empty());
+                if let (Some(above), Some(window)) = (
+                    front.above,
+                    self.ivars().pane.load().and_then(|pane| pane.window()),
+                ) {
+                    window.orderWindow_relativeTo(NSWindowOrderingMode::Below, above);
+                }
+            }
             if let Some(pane) = self.ivars().pane.load() {
                 // With no drop nobody will ask for a file: what was kept for it is let go. With
                 // one the promises stay until they are asked for, which is after this.
@@ -403,6 +430,7 @@ impl CarrySource {
         pane: &TerminalPane,
         outside: bool,
         drag: Option<u64>,
+        left_in_front: Option<Front>,
     ) -> Retained<Self> {
         let pane = Weak::from_retained(&pane.retain());
         let this = Self::alloc(mtm).set_ivars(SourceIvars {
@@ -410,6 +438,7 @@ impl CarrySource {
             pane,
             outside,
             drag,
+            left_in_front,
         });
         // SAFETY: NSObject's init takes no arguments and the ivars are set.
         unsafe { msg_send![super(this), init] }
@@ -508,7 +537,14 @@ pub(crate) fn begin(pane: &TerminalPane, out: &CarryOut, look: Look) -> bool {
             item
         })
         .collect();
-    let source = CarrySource::new(mtm, carry, pane, offer.goes_out(), drag);
+    let source = CarrySource::new(
+        mtm,
+        carry,
+        pane,
+        offer.goes_out(),
+        drag,
+        pane.view().take_left_in_front(),
+    );
     SOURCE.with_borrow_mut(|held| *held = Some(source.clone()));
     // The window the drag leaves stays where it is: a press in a window behind another
     // application's waited for the button to come up to bring it forward (the view's
