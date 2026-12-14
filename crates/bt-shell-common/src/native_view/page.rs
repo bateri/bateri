@@ -606,6 +606,27 @@ impl PageDrawing {
     }
 }
 
+/// Where a page is told the pointer is while a window covers the place under it
+/// ([`carried_to`]), points: out of every room on both axes, and farther from any press than a
+/// press moves before it is a drag.
+const UNDER_ANOTHER_WINDOW: f32 = -1.0e6;
+
+/// Where a host tells its page the pointer is while the main button that pressed an element that
+/// carries is held ([`PageHandle::carries_at`]): where it is while the page's window is the
+/// frontmost there, and far out of the page's room while another window is in front of it there
+/// (`covered`). The person drags to that window — another application's, the page's window
+/// staying behind it — and the page cannot be seen under it: what the element carries becomes the
+/// system's drag there, as it does past the room's edge (the drive begins it at a place out of the
+/// room, or that far from the press), and a release there is no drop on what the window hides. A
+/// host tells a press that carries nothing the true place wherever the pointer goes.
+pub fn carried_to(at: Point, covered: bool) -> Point {
+    if covered {
+        Point::new(UNDER_ANOTHER_WINDOW, UNDER_ANOTHER_WINDOW)
+    } else {
+        at
+    }
+}
+
 /// What is called when a page's outline changes ([`PageHandle::watch_outline`]).
 type OnOutline = Rc<dyn Fn(&Outline)>;
 
@@ -791,6 +812,18 @@ impl PageHandle {
     /// later, and never a second borrow, which would bring every pane down.
     pub fn try_page(&self) -> Option<RefMut<'_, Page>> {
         self.page.try_borrow_mut().ok()
+    }
+
+    /// Whether a press of the main button at `at` (the host's points) is on an element that carries
+    /// (`Element::carry`): held and moved, it may become the system's drag out of the view. Where
+    /// the drive looks when the press comes (`Laid::carry_at`, in the page's own points), so the
+    /// host knows it before it tells the press. `false` for a page that is borrowed (a frame is
+    /// being built) and for one never laid out.
+    pub fn carries_at(&self, at: Point) -> bool {
+        self.try_page().is_some_and(|page| {
+            let at = page.placement().to_page(at);
+            page.laid().is_some_and(|laid| laid.carry_at(at).is_some())
+        })
     }
 
     /// Tells the page what the person did, with `held` the modifiers the system holds now. The
@@ -1294,6 +1327,11 @@ pub(super) mod tests {
         fn menu(&mut self, menu: Menu) {
             self.0.borrow_mut().menu(&menu);
         }
+        fn carry(&mut self, carry: pencere_drive::CarryOut) {
+            self.0
+                .borrow_mut()
+                .say(format!("carry {}", carry.carry.words()));
+        }
         fn diagnostic(&mut self, words: String) {
             self.0.borrow_mut().diagnostic(&words);
         }
@@ -1669,6 +1707,143 @@ pub(super) mod tests {
             look: LookSlot::default(),
         };
         assert!((0..1000).all(|_| demo.may_say(64 << 10)));
+    }
+
+    /// Three boxes in a row: one the page drags and that carries (`card`, a row of a list that
+    /// moves onto a folder and out of the view), one that only carries (`file`), one that does
+    /// neither (`plain`).
+    const CARRIES: &str = r#"return {
+    render = function()
+        return pencere.div():row()
+            :child(pencere.div():draggable("card"):size(60, 40):carry({ text = "hello world" }))
+            :child(pencere.div():id("file"):size(60, 40):carry({ path = "/Users/ayşe/a b.txt" }))
+            :child(pencere.div():id("plain"):size(60, 40))
+    end,
+    handle = function(event)
+        return true
+    end,
+}"#;
+
+    /// The page of [`CARRIES`], laid out at rest, the pane beginning the system's drag of what it
+    /// carries as the pane does.
+    fn carrying_rig() -> PaneRig {
+        let mut rig = PaneRig::open(CARRIES);
+        rig.handle.page().set_carry(true);
+        rig.frame(0.0);
+        rig.settle(0.0);
+        rig.lines();
+        rig
+    }
+
+    /// The middle of the box named `name`, in the host's points (below the strip over the page).
+    fn middle_of(rig: &PaneRig, name: &str) -> Point {
+        let page = rig.handle.page();
+        let rect = page
+            .laid()
+            .and_then(|laid| laid.bounds(Id::named(name)))
+            .unwrap_or_else(|| panic!("{name} is laid out"));
+        page.placement()
+            .point_to_host(Point::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0))
+    }
+
+    fn carried(lines: &[String]) -> Vec<&str> {
+        lines
+            .iter()
+            .filter_map(|line| line.strip_prefix("carry "))
+            .collect()
+    }
+
+    /// A host knows before it tells a press whether the press is on something that carries: a
+    /// window behind another application's keeps its place for such a press, so that a drag out
+    /// of it leaves the window the person drags to in front. Asked in the host's points (the strip
+    /// over the page is not the page), and nothing while the page is borrowed.
+    #[test]
+    fn a_press_on_what_carries_is_known_before_the_page_is_told_it() {
+        let rig = carrying_rig();
+        let card = middle_of(&rig, "card");
+        assert!(rig.handle.carries_at(card), "a row the page drags too");
+        assert!(rig.handle.carries_at(middle_of(&rig, "file")));
+        assert!(!rig.handle.carries_at(middle_of(&rig, "plain")));
+        assert!(
+            !rig.handle.carries_at(Point::new(700.0, 500.0)),
+            "nothing there"
+        );
+        assert!(
+            !rig.handle.carries_at(Point::new(card.x, 16.0)),
+            "the strip over the page, above the row"
+        );
+        let borrowed = rig.handle.page();
+        assert!(!rig.handle.carries_at(card), "a frame is being built");
+        drop(borrowed);
+        assert!(rig.handle.carries_at(card));
+    }
+
+    /// A row the page drags (onto a folder of its own) becomes the system's drag only out of the
+    /// page's room. Where the page's window stayed behind another application's and the person
+    /// drags onto that window, the pointer is still in the room: the host tells it the pointer is
+    /// out of it there ([`carried_to`]), and the drag is the system's, to that window — never the
+    /// page's own drag under a window that hides it, whose release would drop the files on a
+    /// folder the person cannot see.
+    #[test]
+    fn a_carry_dragged_onto_a_window_in_front_of_the_page_is_the_systems_drag_there() {
+        let mut rig = carrying_rig();
+        let mods = Mods::default();
+        let press = |at| Input::Press {
+            at,
+            button: Button::Left,
+            mods,
+            count: 1,
+        };
+        let card = middle_of(&rig, "card");
+        rig.input(press(card));
+        // Far across the page and still in its room, nothing over it: the page's own drag.
+        let across = Point::new(700.0, 500.0);
+        rig.input(Input::Move {
+            at: carried_to(across, false),
+            mods,
+        });
+        rig.settle(0.1);
+        assert_eq!(carried(&rig.lines()), Vec::<&str>::new());
+        // The same place under another window.
+        rig.input(Input::Move {
+            at: carried_to(across, true),
+            mods,
+        });
+        rig.settle(0.2);
+        assert_eq!(carried(&rig.lines()), ["hello world"]);
+        rig.handle.page().carried(true);
+        rig.settle(0.3);
+        rig.lines();
+
+        // What only carries is the system's drag once it has moved a little; a window in front of
+        // it is farther than that from any press.
+        let file = middle_of(&rig, "file");
+        rig.input(press(file));
+        let nudged = Point::new(file.x + 1.0, file.y);
+        rig.input(Input::Move {
+            at: carried_to(nudged, false),
+            mods,
+        });
+        rig.settle(0.4);
+        assert_eq!(carried(&rig.lines()), Vec::<&str>::new(), "not a drag yet");
+        rig.input(Input::Move {
+            at: carried_to(nudged, true),
+            mods,
+        });
+        rig.settle(0.5);
+        assert_eq!(carried(&rig.lines()), ["/Users/ayşe/a b.txt"]);
+    }
+
+    /// The place a page is told under another window is out of its room on both axes and farther
+    /// from any press than a press moves before it is a drag; with nothing in front, the true one.
+    #[test]
+    fn under_another_window_the_pointer_is_out_of_the_room_and_far_from_any_press() {
+        let at = Point::new(12.0, 34.0);
+        assert_eq!(carried_to(at, false), at);
+        let away = carried_to(at, true);
+        assert!(away.x < 0.0 && away.y < 0.0, "{away:?}");
+        assert!(-away.x > 100.0 * pencere_view::DRAG_START, "{away:?}");
+        assert_eq!(carried_to(Point::new(5000.0, 0.0), true), away, "wherever");
     }
 
     /// The font of a field as the shell says it and as the kit asks it: the terminal's face, regular,

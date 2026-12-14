@@ -9,6 +9,14 @@
 //! that cannot begin one (the event being handled is not a left drag) is told to the page as a drag
 //! that was not done, or the page would wait for an end that never comes.
 //!
+//! **A drag out of a window behind another application's leaves it behind**, as Finder's does: the
+//! view takes the press of such a window and holds its ordering until the button comes up
+//! (`view::first_press`), and the drag, once begun, keeps the window where it is
+//! (`preventWindowOrdering`), so the window the person drags to stays in front. While it is held
+//! over another window, the page is told the pointer is out of its room (`view`'s
+//! `held_page_point`): the page cannot be seen there, and a row the page drags itself would
+//! otherwise stay the page's drag under that window until it reached the pane's edge.
+//!
 //! **What a terminal pane is handed is the process's own, not the pasteboard's**: the pasteboard
 //! type [`carry_type`] is a name anyone can write, so a pane takes a drop only where AppKit says
 //! its source is a [`CarrySource`] of this process (AppKit gives the source object inside the
@@ -502,6 +510,11 @@ pub(crate) fn begin(pane: &TerminalPane, out: &CarryOut, look: Look) -> bool {
         .collect();
     let source = CarrySource::new(mtm, carry, pane, offer.goes_out(), drag);
     SOURCE.with_borrow_mut(|held| *held = Some(source.clone()));
+    // The window the drag leaves stays where it is: a press in a window behind another
+    // application's waited for the button to come up to bring it forward (the view's
+    // `shouldDelayWindowOrderingForEvent:`), and the window the person drags to stays in front. A
+    // window already in front is not moved by it.
+    NSApplication::sharedApplication(mtm).preventWindowOrdering();
     let session = view.beginDraggingSessionWithItems_event_source(
         &NSArray::from_retained_slice(&dragged),
         &event,

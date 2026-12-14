@@ -7900,6 +7900,17 @@ impl TerminalPane {
         ))
     }
 
+    /// Whether a press of the main button at `at` (the view's points) is on what the page up carries
+    /// ([`PageHandle::carries_at`]): held and moved, it may become the system's drag out of the
+    /// view. Asked before the press is told, by the view, of a press in a window that is not the
+    /// person's and of every press it holds.
+    pub(crate) fn page_carries_at(&self, at: PagePoint) -> bool {
+        self.page_is_up()
+            && self
+                .page_handle()
+                .is_some_and(|handle| handle.carries_at(at))
+    }
+
     /// The pointer or the wheel over a page of the kit's, in the view's points. `true` when a
     /// page is up: nothing of it is the grid's.
     pub(crate) fn page_input(&self, input: Input) -> bool {

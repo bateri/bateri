@@ -12,6 +12,10 @@ of every installed copy. A version without a section is not released.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Dragging out of a program works when bateri is behind another window.** The window you drag to stays in front.
+
 ## [0.36.0] - 2026-12-14
 
 ### Added

@@ -55,9 +55,9 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSCursor, NSDragOperation, NSDraggingContext, NSDraggingDestination, NSDraggingInfo,
-    NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags, NSEventPhase, NSMenuItem,
-    NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeURL, NSResponder, NSTextInputClient,
-    NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags, NSEventPhase, NSEventType,
+    NSMenuItem, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeURL, NSResponder,
+    NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSObjectProtocol, NSPoint,
@@ -66,7 +66,7 @@ use objc2_foundation::{
 
 use bt_shell_common::native_view::{
     Button as PageButton, Carry, DropWay, GesturePhase, Input, Menu as PageMenu,
-    MenuEntry as PageMenuEntry, MenuUp, Phase, Point as PagePoint, ShownMenu, drop_way,
+    MenuEntry as PageMenuEntry, MenuUp, Phase, Point as PagePoint, ShownMenu, carried_to, drop_way,
 };
 use objc2_app_kit::NSMenu;
 
@@ -438,6 +438,32 @@ pub(crate) fn page_extra_button(number: isize) -> Option<(u8, u8)> {
     }
 }
 
+/// What a press on the pane's view does in a window that is not the person's: behind another
+/// application's window, or this application not active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FirstPress {
+    /// The press is told to the view as it would be in the person's window (AppKit's first
+    /// mouse), not only taken to bring the window forward.
+    pub(crate) taken: bool,
+    /// The window keeps its place, and the application stays as it is, until the button comes up
+    /// (AppKit's delayed ordering): a drag out of the view begun meanwhile leaves them there, and
+    /// a press that stays a click brings the window forward as the button comes up.
+    pub(crate) stays_behind: bool,
+}
+
+/// The first press on a pane's view in a window that is not the person's: a page's (`page_up`)
+/// is the page's, as in Finder a press on an item is the item's — a button acts, a row is
+/// selected — and a press of the main button (`left`) on what the page carries (`carries`) leaves
+/// the window behind, so that a drag of it out to the window in front ends there and the window
+/// the drag began in never covers it. The terminal's grid takes no first press: a click that
+/// brings the window forward is not a click a program in it (vim, a pager) should hear.
+pub(crate) fn first_press(page_up: bool, left: bool, carries: bool) -> FirstPress {
+    FirstPress {
+        taken: page_up,
+        stays_behind: page_up && left && carries,
+    }
+}
+
 /// Wheel delta → whole lines and the **carried remainder**. Pure, testable.
 ///
 /// `unit` is the size of one line in delta terms: on a trackpad
@@ -716,6 +742,10 @@ pub(crate) struct ViewIvars {
     /// pointer left it (the kit's specification, Section 4): a drag that leaves the page and comes
     /// back, or ends outside it, is followed to its end.
     page_held: Cell<u8>,
+    /// The main button pressed an element of the page that carries and is held
+    /// ([`TerminalPane::page_carries_at`]): while it is, the page is told the pointer is out of its
+    /// room wherever another window is in front of it ([`carried_to`]).
+    page_carrying: Cell<bool>,
     /// The menu of the page that is open now ([`BateriView::show_page_menu`]), kept until the pop-up
     /// returns: what is picked is read against it, and a menu another reply of the page asks for
     /// while it is open is not shown (the main queue runs while a menu is tracked).
@@ -901,6 +931,23 @@ define_class!(
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             true
+        }
+
+        /// A press in a window that is not the person's (behind another application's, or this
+        /// application not active) is the page's as any press is ([`first_press`]); the
+        /// terminal's grid takes none, as before.
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, event: Option<&NSEvent>) -> bool {
+            self.first_press(event).taken
+        }
+
+        /// A press on what a page carries leaves the window where it is and the application as
+        /// it is until the button comes up ([`first_press`]): a drag out of it begins with the
+        /// window the person drags to still in front (`carry::begin` keeps it so), and a click
+        /// brings the window forward as it comes up.
+        #[unsafe(method(shouldDelayWindowOrderingForEvent:))]
+        fn should_delay_window_ordering(&self, event: &NSEvent) -> bool {
+            self.first_press(Some(event)).stays_behind
         }
 
         /// The keyboard came to the terminal: the return from the
@@ -2774,6 +2821,7 @@ impl BateriView {
             drag_count: Cell::new(0),
             drag_told: Cell::new(None),
             page_held: Cell::new(0),
+            page_carrying: Cell::new(false),
             page_menu: MenuUp::default(),
             gesture: Cell::new(Gesture::default()),
             consumed: Cell::new(false),
@@ -3368,7 +3416,20 @@ impl BateriView {
         if let Some(pane) = self.pane()
             && pane.page_is_up()
         {
-            let at = self.page_point(event);
+            // A release while the main button that pressed what the page carries is held is told
+            // where it is as the moves were ([`BateriView::held_page_point`]): under another
+            // window it is no drop on what that window hides. A press of the main button says
+            // whether it pressed such a thing.
+            let at = if pressed {
+                self.page_point(event)
+            } else {
+                self.held_page_point(event)
+            };
+            if button == MouseButton::Left {
+                self.ivars()
+                    .page_carrying
+                    .set(pressed && pane.page_carries_at(at));
+            }
             // The buttons held on the page: while one is, the page follows the pointer wherever
             // it goes ([`ViewIvars::page_held`]).
             let (button, bit) = match button {
@@ -3733,6 +3794,44 @@ impl BateriView {
             .is_some_and(|hit| hit.isDescendantOf(pane))
     }
 
+    /// What the press `event` (none: AppKit asks of no press) on this view is in a window that is
+    /// not the person's ([`first_press`]): the page up is asked whether the main button there is on
+    /// what it carries.
+    fn first_press(&self, event: Option<&NSEvent>) -> FirstPress {
+        let pane = self.pane().filter(|pane| pane.page_is_up());
+        let left = event.is_some_and(|event| event.r#type() == NSEventType::LeftMouseDown);
+        let carries = left
+            && pane
+                .as_ref()
+                .zip(event)
+                .is_some_and(|(pane, event)| pane.page_carries_at(self.page_point(event)));
+        first_press(pane.is_some(), left, carries)
+    }
+
+    /// Whether another window is in front of this view's at the place of `event`: the frontmost
+    /// window a press there would reach is not this one — another application's the person drags
+    /// to while this window stayed behind it, one that floats over it, or none (the desktop).
+    fn covered_at(&self, event: &NSEvent) -> bool {
+        let Some(window) = self.window() else {
+            return false;
+        };
+        let screen = window.convertPointToScreen(event.locationInWindow());
+        NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(screen, 0, self.mtm())
+            != window.windowNumber()
+    }
+
+    /// Where the page is told the pointer of `event` is while a button pressed on it is held: where
+    /// it is, and out of the page's room where another window is in front of the page while the
+    /// main button that pressed what the page carries is held ([`carried_to`]).
+    fn held_page_point(&self, event: &NSEvent) -> PagePoint {
+        let at = self.page_point(event);
+        if self.ivars().page_carrying.get() {
+            carried_to(at, self.covered_at(event))
+        } else {
+            at
+        }
+    }
+
     /// A move of the pointer, for the page of the pane if it is over it (or a button pressed on
     /// it is held). Leaving the page is told to it once, and then it hears nothing and sets no pointer ([`BateriView::page_over`]):
     /// the cursor rects of what the pointer is over decide the shape.
@@ -3743,7 +3842,7 @@ impl BateriView {
         if held || self.over_page(pane, event) {
             self.ivars().page_over.set(true);
             pane.page_input(Input::Move {
-                at: self.page_point(event),
+                at: self.held_page_point(event),
                 mods: crate::native_page::mods_of(event.modifierFlags()),
             });
         } else {
@@ -3845,6 +3944,7 @@ impl BateriView {
     pub(crate) fn forget_page_pointer(&self) {
         self.ivars().page_over.set(false);
         self.ivars().page_held.set(0);
+        self.ivars().page_carrying.set(false);
     }
 
     /// Pops up the menu a debug page asked for, where it said (the view's points). Items are
@@ -4423,6 +4523,93 @@ mod tests {
         }
         // The held bits of the three are 1, 2 and 4 (`button_event`), and the others do not meet.
         assert!([1u8, 2, 4].iter().all(|bit| bit & 0b1111_1000 == 0));
+    }
+
+    /// In a window behind another application's, a press on a page is the page's, and a press of
+    /// the main button on what it carries leaves the window behind until the button comes up;
+    /// the terminal's grid takes no first press, whatever the button.
+    #[test]
+    fn a_press_in_a_window_behind_is_a_pages_and_never_the_grids() {
+        let taken = |stays_behind| FirstPress {
+            taken: true,
+            stays_behind,
+        };
+        let none = FirstPress {
+            taken: false,
+            stays_behind: false,
+        };
+        assert_eq!(
+            first_press(true, true, true),
+            taken(true),
+            "a row that carries"
+        );
+        assert_eq!(
+            first_press(true, true, false),
+            taken(false),
+            "a button: it acts, and the window comes forward at once"
+        );
+        assert_eq!(
+            first_press(true, false, false),
+            taken(false),
+            "another button"
+        );
+        for (left, carries) in [(true, true), (true, false), (false, false)] {
+            assert_eq!(first_press(false, left, carries), none, "the grid");
+        }
+    }
+
+    /// AppKit asks the view the two questions of a press in a window behind, and the view answers
+    /// both from [`first_press`]; a page is told the pointer out of its room under another window
+    /// for its moves and its release alike, and the drag, once begun, leaves the window where it
+    /// is. A source scan, because a view needs a window server.
+    #[test]
+    fn a_drag_out_of_a_window_behind_leaves_it_behind() {
+        let source = include_str!("view.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let method = |selector: &str| {
+            let head = format!("#[unsafe(method({selector}))]");
+            let at = source.find(&head).unwrap_or_else(|| panic!("{selector}"));
+            &source[at..at + source[at..].find("\n        }\n").expect("its end")]
+        };
+        assert!(
+            method("acceptsFirstMouse:").contains("self.first_press(event).taken"),
+            "{}",
+            method("acceptsFirstMouse:")
+        );
+        assert!(
+            method("shouldDelayWindowOrderingForEvent:")
+                .contains("self.first_press(Some(event)).stays_behind")
+        );
+        let body = |head: &str| {
+            let at = source.find(head).unwrap_or_else(|| panic!("{head}"));
+            &source[at..at + source[at..].find("\n    }\n").expect("its end")]
+        };
+        let pointer = body("    fn page_pointer(");
+        assert!(
+            pointer.contains("at: self.held_page_point(event),"),
+            "{pointer}"
+        );
+        let button = body("    fn button_event(");
+        assert!(button.contains("self.held_page_point(event)"), "{button}");
+        assert!(
+            button.contains(".set(pressed && pane.page_carries_at(at));"),
+            "{button}"
+        );
+        assert!(
+            body("    pub(crate) fn forget_page_pointer(")
+                .contains("self.ivars().page_carrying.set(false);"),
+            "a drag that began, or a page that went, holds no press"
+        );
+        let carry = include_str!("carry.rs");
+        let begin = &carry[carry.find("pub(crate) fn begin(").expect("begin")..];
+        let begin = &begin[..begin.find("\n}\n").expect("its end")];
+        let kept = begin
+            .find(".preventWindowOrdering();")
+            .expect("the window is kept where it is");
+        let session = begin
+            .find("view.beginDraggingSessionWithItems_event_source(")
+            .expect("the session");
+        assert!(kept < session, "{begin}");
     }
 
     /// A pinch over a browser is the browser's before it is the page's: the room is asked first,

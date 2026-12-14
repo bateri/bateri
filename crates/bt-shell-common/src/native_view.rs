@@ -61,8 +61,8 @@ pub use files::{
 pub use inspector::{Asked, Inspect, Responder, Subject, Target, inspect, inspector_page, tell};
 pub use look::{LookSlot, caret_width_pt, terminal_look};
 pub use page::{
-    Contain, FieldLine, MenuUp, Opening, PageEditors, PageHandle, ShownMenu, contain_with,
-    contained, containers_demo, script_page,
+    Contain, FieldLine, MenuUp, Opening, PageEditors, PageHandle, ShownMenu, carried_to,
+    contain_with, contained, containers_demo, script_page,
 };
 // The keyboards the kit holds a page's keys to (US and Turkish-QWERTY-PC, written from macOS's) and
 // the keys it warns a page of: what the shell's tests read a key's two characters against.
