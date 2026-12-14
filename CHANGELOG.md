@@ -12,6 +12,8 @@ of every installed copy. A version without a section is not released.
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-14
+
 ### Added
 
 - **`bateri ls` shows what each program is doing**: working, waiting for you, or done. At the `full` level it also lists the terminals on your other machines.

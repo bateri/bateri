@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.35.0"
+version = "0.36.0"
 edition = "2024"
 rust-version = "1.99"
 license = "GPL-3.0-or-later"
@@ -233,7 +233,7 @@ harfrust = { version = "0.13", default-features = false, features = ["std"] }
 # also where the rules of a program's status records (`OSC 7501`) are written once: the relay's
 # screen keeps them with it and `bt-core` reads the pane's bytes with it, so a terminal nobody
 # shows keeps the records the pane would (`bt-core` takes it for that and for nothing platform).
-kablo-proto = { git = "https://github.com/bateri/kablo", rev = "8f937d00b3b2d3a16fc14a8c098c070a97cf7dbf" }
+kablo-proto = { git = "https://github.com/bateri/kablo", rev = "cda0605b61efabefce9180226cd73b158aa5b4ea" }
 
 # The text a program in a pane and the app say to each other (`bateri 2`: the requests the `bateri`
 # command makes, the replies the window gives, and the types they are written in). Written once,
@@ -241,7 +241,7 @@ kablo-proto = { git = "https://github.com/bateri/kablo", rev = "8f937d00b3b2d3a1
 # side uses, and the command's side is the same code, so the two cannot drift. The same pinned
 # commit as `kablo-proto` and the forks, for the same reason; it has no dependencies of its own
 # but `kablo-proto` (for the validation of a terminal's name).
-kablo-bateri = { git = "https://github.com/bateri/kablo", rev = "8f937d00b3b2d3a16fc14a8c098c070a97cf7dbf" }
+kablo-bateri = { git = "https://github.com/bateri/kablo", rev = "cda0605b61efabefce9180226cd73b158aa5b4ea" }
 
 # pencere: the protocol a program in a pane speaks to show its view there, and the kit its
 # native views are made with, from its own repository and one pinned commit, like
@@ -327,8 +327,8 @@ bt-shell-macos = { path = "crates/bt-shell-macos" }
 # dependency decision (2026-10-17, the command palette): the same care as vte's — `make audit`
 # fails if the patch stops applying, and a newer upstream release is merged by hand.
 [patch.crates-io]
-vte = { git = "https://github.com/bateri/kablo", rev = "8f937d00b3b2d3a16fc14a8c098c070a97cf7dbf" }
-alacritty_terminal = { git = "https://github.com/bateri/kablo", rev = "8f937d00b3b2d3a16fc14a8c098c070a97cf7dbf" }
+vte = { git = "https://github.com/bateri/kablo", rev = "cda0605b61efabefce9180226cd73b158aa5b4ea" }
+alacritty_terminal = { git = "https://github.com/bateri/kablo", rev = "cda0605b61efabefce9180226cd73b158aa5b4ea" }
 
 # On macOS the default development profile keeps full debug info in object files beside every
 # build ("unpacked") and never removes the ones a rebuild replaces: each edit at the bottom
