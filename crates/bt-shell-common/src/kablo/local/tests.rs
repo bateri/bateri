@@ -3682,6 +3682,7 @@ fn receive_time(
                     handle,
                     offset,
                     length,
+                    ..
                 } => files.read(read, &handle, offset, length),
                 _ => {}
             }

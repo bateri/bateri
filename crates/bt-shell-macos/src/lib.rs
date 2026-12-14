@@ -75,6 +75,7 @@ mod overview;
 mod pacer;
 mod palette;
 mod pane;
+mod pane_carry;
 mod pane_drag;
 mod pane_files;
 mod password_sheet;

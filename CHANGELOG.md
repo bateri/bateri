@@ -12,6 +12,14 @@ of every installed copy. A version without a section is not released.
 
 ## [Unreleased]
 
+### Added
+
+- **Drag files from one program pane to another.** A pane whose program takes files takes what you drag out of another: on one machine it moves them (⌥ copies), and across machines it copies. Dropping on the pane you dragged from does nothing, and the pane you dropped on takes the keyboard.
+
+### Changed
+
+- **Dropping a program's files on a terminal pane types the path only if the file is on that terminal's machine.** A file from another machine is copied into the folder the shell is in, nothing is typed, and the transfer line says where it went. Every path you drop, from Finder or from a program, now has a space after it.
+
 ### Fixed
 
 - **Dragging out of a program works when bateri is behind another window.** The window you drag to stays in front.

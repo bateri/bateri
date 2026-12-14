@@ -12733,6 +12733,48 @@ impl Session {
             .flatten()
     }
 
+    /// The token the latest `welcome` gave the program for its `here` (§4.11): another program that
+    /// found a pipe of this name runs on this program's machine. `None` before the program has
+    /// started, once it has ended, and where no view runs.
+    pub fn here_token(&self) -> Option<String> {
+        self.adapter
+            .view(|conversation| conversation.here_token().map(str::to_owned))
+            .flatten()
+    }
+
+    /// What the program said in its `here` of the `welcome` that is current: the tokens it found a
+    /// pipe of, and whether the folder of §8.11 held up for it. `None` until it has said it.
+    pub fn here_said(&self) -> Option<pencere::Here> {
+        self.adapter
+            .view(|conversation| conversation.here_said().cloned())
+            .flatten()
+    }
+
+    /// The person carried a file or folder of this view to another and the terminal wants the path
+    /// of it (§8.13): the handle the view is told in its `lending` event, which the program
+    /// answers with its `lend` ([`pencere::Action::Lent`]). `view` is [`Self::view_id`] as it was
+    /// when the drag began; `None` where the view that runs is another or too many are waiting.
+    pub fn grant_lend(&self, view: pencere::ViewId) -> Option<String> {
+        self.adapter
+            .view(|conversation| conversation.grant_lend(view))
+            .flatten()
+    }
+
+    /// The terminal stopped waiting for the `lend` of a handle [`Self::grant_lend`] made.
+    pub fn forget_lend(&self, handle: &str) {
+        self.adapter
+            .view(|conversation| conversation.forget_lend(handle));
+    }
+
+    /// The person carried a file from another view of the terminal to this one: the handle the
+    /// program reads it by, as for [`Self::grant_file`], with the reads asked of the terminal as a
+    /// carried file's ([`pencere::Action::ReadFile::carried`]).
+    pub fn grant_carried(&self, grant: &pencere::FileGrant) -> Option<String> {
+        self.adapter
+            .view(|conversation| conversation.grant_carried(grant))
+            .flatten()
+    }
+
     /// An application the person let a drag out of the view go on asks for the **folder** called
     /// `name` that the drag said it carried (§8.12): the place the program builds the folder's
     /// tree by, or `None` as for [`Self::grant_dropped`].
@@ -15648,7 +15690,8 @@ mod tests {
 
         terminal.session.restart_view();
         assert_eq!(terminal.session.view_state(), Some(State::Offered));
-        let offered = decoded(&typed_into(&mut terminal.terminal, 200));
+        // The welcome is longer than one read of the stream (it carries the token of `here`).
+        let offered = decoded(&typed_into(&mut terminal.terminal, 1024));
         let [welcome] = offered.as_slice() else {
             panic!("one welcome, got {offered:?}");
         };

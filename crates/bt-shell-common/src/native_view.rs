@@ -48,6 +48,7 @@ mod folders;
 mod inspector;
 mod look;
 mod page;
+pub mod pane_carry;
 #[cfg(test)]
 mod pane_tests;
 mod places;

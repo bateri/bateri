@@ -8570,15 +8570,28 @@ impl TerminalPane {
                 }
                 // The files beside the view's bundle: the session asks, the pane's files do it
                 // off the main queue and tell the session what came of it.
+                // A file another pane carried is the pane that carried it to write: the read
+                // waits until it is whole (`pane_carry`).
                 Action::ReadFile {
                     read,
                     handle,
                     offset,
                     length,
+                    carried: true,
+                } => self.carried_read(read, &handle, offset, length),
+                Action::ReadFile {
+                    read,
+                    handle,
+                    offset,
+                    length,
+                    carried: false,
                 } => match self.view_files() {
                     Some(files) => files.read(read, &handle, offset, length),
                     None => session.file_read(read, Err(bt_core::pencere::FileError::Io)),
                 },
+                // The program of this pane says where a file it carried to another pane is
+                // (§8.13): that pane's drop is given the path when it has them all.
+                Action::Lent { handle, path, mark } => self.lend_arrived(&handle, path, mark),
                 Action::WriteFile {
                     write,
                     handle,
@@ -8623,6 +8636,14 @@ impl TerminalPane {
                     handle,
                     offset,
                     pipe,
+                    carried: true,
+                } => self.carried_stage(stage, &handle, offset, &pipe),
+                Action::StageFile {
+                    stage,
+                    handle,
+                    offset,
+                    pipe,
+                    carried: false,
                 } => match self.view_files() {
                     Some(files) => files.stage(stage, &handle, offset, &pipe),
                     None => session.staged(stage, Err(bt_core::pencere::StageError::Io)),
@@ -9053,6 +9074,7 @@ impl TerminalPane {
     /// its page failed. That failure has said its line already, with the words it failed with
     /// ([`PageHost::ended`]), and is not said twice.
     fn note_view_end(&self, ending: &bt_core::pencere::Ending, program: Option<&str>) {
+        self.carried_ended();
         let said = self.ivars().view_end_said.replace(false);
         if said
             && matches!(
@@ -9422,6 +9444,16 @@ impl TerminalPane {
             return None;
         }
         self.host().stage_folder(self.uuid())
+    }
+
+    /// The folder the pane's programs were offered, which a program's proof of its machine is read
+    /// against ([`crate::pane_carry`]): none where the pane's machine has no folder of bateri's.
+    pub(crate) fn stage_dir(&self) -> Option<bt_core::pencere::StageDir> {
+        self.ivars()
+            .stage
+            .borrow()
+            .as_ref()
+            .map(|offered| offered.dir.clone())
     }
 
     /// Offers the programs the folder they are due now ([`TerminalPane::stage_offer`]) if it is

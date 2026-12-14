@@ -2932,6 +2932,7 @@ return {
                             handle,
                             offset,
                             length,
+                            ..
                         } => self.files.read(read, &handle, offset, length),
                         Action::WriteFile {
                             write,
@@ -3413,6 +3414,7 @@ return {
                         handle,
                         offset,
                         length,
+                        ..
                     } => files.read(read, &handle, offset, length),
                     _ => {}
                 }
@@ -3521,6 +3523,7 @@ return {
                             handle,
                             offset,
                             length,
+                            ..
                         } => {
                             self.in_the_stream += 1;
                             self.files.read(read, &handle, offset, length);
@@ -3541,6 +3544,7 @@ return {
                             handle,
                             offset,
                             pipe,
+                            ..
                         } => {
                             self.staged += 1;
                             self.files.stage(stage, &handle, offset, &pipe);

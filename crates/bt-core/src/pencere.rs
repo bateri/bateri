@@ -66,7 +66,7 @@ pub use ::pencere_host::apps;
 pub use ::pencere_host::bundle::{Digest, Store, Verified};
 pub use ::pencere_host::carry;
 pub use ::pencere_host::icon;
-pub use ::pencere_host::message::{HostInfo, SUPPORTED_VERSIONS};
+pub use ::pencere_host::message::{Here, HostInfo, SUPPORTED_VERSIONS};
 pub use ::pencere_host::sandbox::{
     Consent, Declared, Directive, Domain, Grant, Locality, Permission,
 };
@@ -918,6 +918,11 @@ impl Desk {
         // A folder an application is promised of a drag out of a view (§8.12): the pane builds the
         // tree the program says, in a hidden folder beside where the application asked for it.
         conversation.offer_folder_write(true);
+        // Which programs run on one machine is the programs' to prove (§4.11), and the path of
+        // what the person carried from one view to another is asked of the program that has it
+        // (§8.13): the terminal decides on both what it does with a drag between two panes.
+        conversation.offer_here(true);
+        conversation.offer_lend(true);
         Self {
             inner: Mutex::new(Inner {
                 conversation,

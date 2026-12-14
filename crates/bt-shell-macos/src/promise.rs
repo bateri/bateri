@@ -353,6 +353,18 @@ pub(crate) struct FinderDrops {
     drags: Drags,
 }
 
+impl FinderDrops {
+    /// The drags of the program's views that were begun in the pane ([`Drags`]).
+    pub(crate) fn drags(&self) -> &Drags {
+        &self.drags
+    }
+
+    /// The same, to be changed.
+    pub(crate) fn drags_mut(&mut self) -> &mut Drags {
+        &mut self.drags
+    }
+}
+
 /// How long the program is given to send a file an application is waiting for: while it sends
 /// nothing for this long (it has not begun, or it has stopped), the place is given up and the
 /// application is told the file could not be written. A program that sends is not cut off, however
@@ -693,6 +705,73 @@ impl TerminalPane {
             self.watch_delivery(handle, 0);
         } else {
             // A place nobody was told of is nobody's to write.
+            give_up_place(session, &files, &handle, Ending::Cancelled);
+        }
+    }
+
+    /// A pane of the terminal that the drag `drag` was let go on reads the file `index` of it, which
+    /// the program of this pane (the one that carried it) writes to `landing`: the same place an
+    /// application's ask makes ([`Self::deliver_dropped`]), with the page told the asker is a pane
+    /// of this application (it shows no transfer of its own), and `end` called exactly once, on
+    /// whichever thread it comes, with how the place ended. A folder is a place its program builds
+    /// the tree in (§8.12), as for an application.
+    pub(crate) fn deliver_to_pane(
+        &self,
+        drag: u64,
+        index: usize,
+        landing: PathBuf,
+        end: impl FnOnce(Ending) + Send + 'static,
+    ) {
+        let settle = Settle::new(end);
+        let asked = self.finder_drops().borrow_mut().drags.ask(drag, index);
+        let wanted = match asked {
+            Ok(wanted) => wanted,
+            Err(refusal) => {
+                settle.end(Ending::Failed(refusal.reason().to_owned()));
+                return;
+            }
+        };
+        let (Some(session), Some(files)) = (self.session(), self.view_files()) else {
+            settle.end(Ending::Failed(
+                "The view that carried the file has ended.".to_owned(),
+            ));
+            return;
+        };
+        let written = landing
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map_or_else(|| wanted.name.clone(), str::to_owned);
+        // A folder is the place its program builds the tree in, as for an application.
+        let saving = if wanted.folder {
+            place_dropped_folder(session, &files, wanted.view, &written, landing, settle)
+        } else {
+            place_dropped(
+                session,
+                &files,
+                wanted.view,
+                &written,
+                landing,
+                wanted.size,
+                settle,
+            )
+        };
+        let handle = saving.as_ref().map(|saving| saving.handle.clone());
+        let same = session.view_id() == Some(wanted.view);
+        let heard = std::cell::Cell::new(false);
+        let told = same && {
+            let (element, page_drag, index) = (wanted.element, wanted.page_drag, wanted.index);
+            self.page_touch(|page| {
+                page.page()
+                    .delivering_to(element, page_drag, index, saving, true);
+                heard.set(true);
+            }) && heard.get()
+        };
+        let Some(handle) = handle else {
+            return;
+        };
+        if told {
+            self.watch_delivery(handle, 0);
+        } else {
             give_up_place(session, &files, &handle, Ending::Cancelled);
         }
     }

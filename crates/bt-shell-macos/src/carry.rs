@@ -109,7 +109,13 @@ pub(crate) fn bytes_of(carry: &Carry) -> Option<Vec<u8>> {
     }
     Some(match &carry.payload {
         Payload::Text(words) => words.clone().into_bytes(),
-        Payload::Path(path) => shell_quote(std::slice::from_ref(path)).into_bytes(),
+        // One space after the path, as after each path let go from Finder: two drops in a row are
+        // two words.
+        Payload::Path(path) => {
+            let mut line = shell_quote(std::slice::from_ref(path)).into_bytes();
+            line.push(b' ');
+            line
+        }
     })
 }
 
@@ -333,13 +339,16 @@ pub(crate) fn writers(
     writers
 }
 
-/// What the source says may be done with the drag: a copy, inside the application and out of it
-/// where something other than a terminal pane can take it ([`Offer::goes_out`]).
+/// What the source says may be done with the drag: out of the application a copy, where something
+/// other than a terminal pane can take it ([`Offer::goes_out`]); inside it a copy or a move, which
+/// the pane the drag is let go on chooses between by what it knows of the two programs
+/// ([`crate::pane_carry`]) and the system narrows to a copy while ⌥ is held. What leaves the
+/// application is what it always was: a window behind another application's starts the drag by it.
 fn operations(outside: bool, context: NSDraggingContext) -> NSDragOperation {
-    if context == NSDraggingContext::OutsideApplication && !outside {
-        NSDragOperation::None
-    } else {
-        NSDragOperation::Copy
+    match (context == NSDraggingContext::OutsideApplication, outside) {
+        (true, false) => NSDragOperation::None,
+        (true, true) => NSDragOperation::Copy,
+        (false, _) => NSDragOperation::Copy | NSDragOperation::Move,
     }
 }
 
@@ -465,6 +474,24 @@ pub(crate) fn taken(info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<Carry> 
     (word == kind_word(carry)).then(|| carry.clone())
 }
 
+/// The pane the drag `info` was dragged out of and the number its record of the drag's files is
+/// kept under ([`TerminalPane::keep_drag`]).
+pub(crate) struct Origin {
+    pub(crate) pane: Retained<TerminalPane>,
+    pub(crate) drag: Option<u64>,
+}
+
+/// Where the carry of this process that the drag `info` is came from: `None` for a drag that is not
+/// one, and for one whose pane is gone.
+pub(crate) fn origin(info: &ProtocolObject<dyn NSDraggingInfo>) -> Option<Origin> {
+    let source = info.draggingSource()?.downcast::<CarrySource>().ok()?;
+    let ivars = source.ivars();
+    Some(Origin {
+        pane: ivars.pane.load()?,
+        drag: ivars.drag,
+    })
+}
+
 /// A terminal pane took (or turned away) the drag `info`: it has no use of the files the drag
 /// promised, and nobody else will ask for them (a drop is taken by one destination), so the pane
 /// lets go of what it kept for them. The drag's end does it for a drag nothing took; a drop in a
@@ -579,13 +606,17 @@ mod tests {
         let path = Carry::path("/Users/ayşe/Belgeler/iki kelime (1).txt");
         assert_eq!(
             bytes_of(&path).as_deref(),
-            Some("/Users/ayşe/Belgeler/iki\\ kelime\\ \\(1\\).txt".as_bytes()),
-            "a path escaped as Finder's is, a non-ASCII letter untouched"
+            Some("/Users/ayşe/Belgeler/iki\\ kelime\\ \\(1\\).txt ".as_bytes()),
+            "a path escaped as Finder's is, a non-ASCII letter untouched, and one space after it"
         );
         assert_eq!(
             bytes_of(&Carry::path("/tmp/a b")),
+            Some(b"/tmp/a\\ b ".to_vec()),
+            "the words that are already escaped have no space of their own after them"
+        );
+        assert_eq!(
             bytes_of(&Carry::text("/tmp/a\\ b")),
-            "the same bytes as the words that are already escaped"
+            Some(b"/tmp/a\\ b".to_vec())
         );
         for broken in [
             "",
@@ -789,8 +820,8 @@ mod tests {
         );
         assert_eq!(
             operations(offer.goes_out(), NSDraggingContext::WithinApplication),
-            NSDragOperation::Copy,
-            "a terminal pane does"
+            NSDragOperation::Copy | NSDragOperation::Move,
+            "a pane of the application does, as a copy or as a move"
         );
         assert_eq!(
             operations(true, NSDraggingContext::OutsideApplication),

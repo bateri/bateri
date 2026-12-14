@@ -172,6 +172,9 @@ impl TerminalPane {
         match panel {
             Panel::Pick { multiple } => session.module_pick(multiple),
             Panel::Save { name, media_type } => session.module_save(&name, media_type.as_deref()),
+            // The pasteboard of files is read in `Phase 5a`; until then a paste the page asks for
+            // pastes nothing, and the page is told nothing.
+            Panel::Paste { .. } => {}
         }
     }
 

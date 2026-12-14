@@ -215,6 +215,9 @@ impl Host for Held<'_> {
         match panel {
             Panel::Pick { .. } => page.give(Point::new(0.0, 0.0), FileSource::Pick, Vec::new()),
             Panel::Save { .. } => page.saving(None),
+            // The pasteboard is the person's: a paste an agent asks for pastes nothing, and the
+            // page is told nothing (there is nothing to paste, as the specification says).
+            Panel::Paste { .. } => {}
         }
     }
 

@@ -33,11 +33,18 @@
 //! would make the escape rule conditional on the type, and since Finder puts two types in a
 //! single drop the order of the arms would become a decision too. **The arms are ordered by one
 //! rule: bateri's own carry first, then files.** A carry is taken only where its source is this
-//! process's ([`crate::carry::taken`]; the type's name is anyone's to write), only by a terminal
-//! (a pane with a page of the kit or a web view over it takes none), its words from the source
-//! and not from the pasteboard; a path is escaped as a dropped file's is, words enter as they are;
-//! both go through the pane's `hold_input` gate and `Session::paste`, so a line that is one cannot
-//! be a second command. Text from anywhere else is refused as it was.
+//! process's ([`crate::carry::taken`]; the type's name is anyone's to write), its words from the
+//! source and not from the pasteboard. **A pane whose page takes files takes the carry of another
+//! pane's page as files** ([`crate::pane_carry`]): a move where the two programs proved they run
+//! on one machine and ⌥ is not held, a copy otherwise, never in the pane it began in, and the
+//! page is given the files as it is given what Finder lets go (a handle each, and the path
+//! where the source's program lent it); a pane with a web view over it takes none. **A terminal
+//! pane** takes the words as they are, and a path escaped as a dropped file's is with one space
+//! after it; both go through the pane's `hold_input` gate and `Session::paste`, so a line that is
+//! one cannot be a second command. Where the carry says files of another pane's view the path is
+//! typed only if the file is on this pane's machine (the source's program proved it sees the
+//! folder bateri keeps there), and any other is copied into the shell's folder and nothing is
+//! typed. Text from anywhere else is refused as it was.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::Arc;
@@ -65,6 +72,7 @@ use objc2_foundation::{
     NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString, NSUInteger, NSURL,
 };
 
+use bt_shell_common::native_view::pane_carry::TerminalWay;
 use bt_shell_common::native_view::{
     Button as PageButton, Carry, DropWay, GesturePhase, Input, Menu as PageMenu,
     MenuEntry as PageMenuEntry, MenuUp, Phase, Point as PagePoint, ShownMenu, carried_to, drop_way,
@@ -2415,8 +2423,9 @@ define_class!(
         /// let its name stay here anyway.
         #[unsafe(method(draggingEntered:))]
         fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            self.ivars().drag_told.set(None);
             if let Some(answer) = self.carried_over(sender) {
-                // bateri's own carry: no files to tell a page of.
+                // bateri's own carry: a pane that takes files has been told what is over it.
                 return answer;
             }
             self.ivars()
@@ -2483,11 +2492,17 @@ define_class!(
                 // bateri's own carry first, then files: the one rule of the order. An address that
                 // is no file goes to a page, or nowhere. The files it promised are of no use to a
                 // terminal pane, and nobody else will ask for them: they are let go of.
-                Some(carry) => {
-                    let taken = self.take_carry(&carry);
-                    crate::carry::release(sender);
-                    taken
-                }
+                Some(carry) => match self.take_pane_files(sender, &carry) {
+                    // A pane that takes files was given them: the record of the drag is kept
+                    // for the bytes it reads later, and ends with the last of them.
+                    Some(true) => true,
+                    // A pane that takes files turned it away, or a terminal pane takes it.
+                    other => {
+                        let taken = other.unwrap_or_else(|| self.take_carry(&carry, sender));
+                        crate::carry::release(sender);
+                        taken
+                    }
+                },
                 None => match self.drop_address(sender) {
                     Some(taken) => taken,
                     None => self.drop_files(sender),
@@ -2709,8 +2724,23 @@ impl BateriView {
     /// ([`crate::carry::bytes_of`]), none where it does not.
     fn carried_over(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> Option<NSDragOperation> {
         let carry = crate::carry::taken(sender)?;
-        let takes = self.pane().is_some_and(|pane| pane.takes_carry())
-            && crate::carry::bytes_of(&carry).is_some();
+        let pane = self.pane();
+        // A pane that takes files takes the carry of another pane as files: the answer is a move
+        // where the two programs are on one machine and the system allows it, and the page is told
+        // what is over it, as for files from Finder.
+        if let (Some(pane), Some(origin)) = (&pane, crate::carry::origin(sender))
+            && let Some(answer) =
+                pane.carried_files_over(&origin, &carry, sender.draggingSourceOperationMask())
+        {
+            let at = self.convertPoint_fromView(sender.draggingLocation(), None);
+            let told = (at.x as f32, at.y as f32, carry.files.len());
+            if self.ivars().drag_told.replace(Some(told)) != Some(told) {
+                pane.files_drag_over(PagePoint::new(told.0, told.1), told.2);
+            }
+            return Some(answer);
+        }
+        let takes =
+            pane.is_some_and(|pane| pane.takes_carry()) && crate::carry::bytes_of(&carry).is_some();
         Some(if takes {
             NSDragOperation::Copy
         } else {
@@ -2722,7 +2752,25 @@ impl BateriView {
     /// `hold_input` gate and `Session::paste`, as a paste does (a path escaped as a dropped file's
     /// is; words as they are). Nothing is entered where the pane is not a terminal that takes
     /// one, where the words break the rule of a carry again here, or where the pane holds its input.
-    fn take_carry(&self, carry: &Carry) -> bool {
+    fn take_pane_files(
+        &self,
+        sender: &ProtocolObject<dyn NSDraggingInfo>,
+        carry: &Carry,
+    ) -> Option<bool> {
+        let pane = self.pane()?;
+        let origin = crate::carry::origin(sender)?;
+        let mask = sender.draggingSourceOperationMask();
+        // Not a pane that takes files: the terminal's.
+        pane.carried_files_over(&origin, carry, mask)?;
+        self.ivars().drag_count.set(0);
+        self.ivars().drag_told.set(None);
+        let at = self.convertPoint_fromView(sender.draggingLocation(), None);
+        let at = PagePoint::new(at.x as f32, at.y as f32);
+        Some(pane.take_pane_carry(&origin, carry, at, mask))
+    }
+
+    /// The drop of a carry on a terminal pane (`take_carry`'s caller says which pane takes it).
+    fn take_carry(&self, carry: &Carry, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
         self.ivars().drag_count.set(0);
         self.ivars().drag_told.set(None);
         let Some(pane) = self.pane().filter(|pane| pane.takes_carry()) else {
@@ -2735,6 +2783,16 @@ impl BateriView {
         };
         if pane.hold_input(false) {
             return false;
+        }
+        // Files of another pane's view: the path is typed where the file is on this pane's machine
+        // (the programs proved it); any other file is copied into the shell's folder, and nothing
+        // is typed after the copy.
+        if !carry.files.is_empty()
+            && let Some(origin) = crate::carry::origin(sender)
+            && origin.pane.id() != pane.id()
+            && pane.terminal_files_way(&origin) == TerminalWay::Copy
+        {
+            return pane.copy_carried_to_shell(&origin, carry);
         }
         session.paste(bytes);
         true
@@ -2767,6 +2825,12 @@ impl BateriView {
                         // told they went.
                         pane.files_drag_left();
                     }
+                    // The pane the files were let go on takes the keyboard (the window behind
+                    // is not brought forward by it): what the person types next is for it, as
+                    // the answer to a question the files asked.
+                    if given && let Some(pane) = &pane {
+                        pane.focus();
+                    }
                     given
                 }
                 DropWay::Paths => pane.is_some_and(|pane| pane.page_files(at, paths)),
@@ -2776,7 +2840,11 @@ impl BateriView {
                     if pane.as_ref().is_some_and(|pane| pane.hold_input(false)) {
                         return false;
                     }
-                    session.paste(shell_quote(&paths).into_bytes());
+                    // One space after each path let go, as Terminal does: two drops in a row
+                    // are two words.
+                    let mut line = shell_quote(&paths).into_bytes();
+                    line.push(b' ');
+                    session.paste(line);
                     true
                 }),
             }

@@ -281,15 +281,15 @@ kablo-bateri = { git = "https://github.com/bateri/kablo", rev = "cda0605b61efabe
 # All of pencere is Apache-2.0 (GPL-3 compatible), and `rev` must be a commit at or after the
 # relicensing (`75a78e3`). `make audit` fails if `rev` is not a full hash or does not resolve,
 # and if any of them comes from anywhere else.
-pencere-host = { git = "https://github.com/bateri/pencere", rev = "5a16c6ba82be50f061a9286105c1c1239a244e9b" }
-pencere-view = { git = "https://github.com/bateri/pencere", rev = "5a16c6ba82be50f061a9286105c1c1239a244e9b" }
-pencere-sandbox = { git = "https://github.com/bateri/pencere", rev = "5a16c6ba82be50f061a9286105c1c1239a244e9b" }
-pencere-drive = { git = "https://github.com/bateri/pencere", rev = "5a16c6ba82be50f061a9286105c1c1239a244e9b" }
+pencere-host = { git = "https://github.com/bateri/pencere", rev = "f904671460c913ae62a32e2625267d758ad67035" }
+pencere-view = { git = "https://github.com/bateri/pencere", rev = "f904671460c913ae62a32e2625267d758ad67035" }
+pencere-sandbox = { git = "https://github.com/bateri/pencere", rev = "f904671460c913ae62a32e2625267d758ad67035" }
+pencere-drive = { git = "https://github.com/bateri/pencere", rev = "f904671460c913ae62a32e2625267d758ad67035" }
 # And the program's side of the same protocol (`pencere`, the library of pencere's `program/`),
 # at the same `rev`, as a **dev**-dependency of `bt-core` alone: the program the end-to-end tests
 # of a pane run in it (`crates/bt-core/examples/demopen.rs`). It ships nowhere. It brings no crate
 # the build does not have already (`serde`, `serde_json`, `libc` and `pencere-wire`).
-pencere = { git = "https://github.com/bateri/pencere", rev = "5a16c6ba82be50f061a9286105c1c1239a244e9b" }
+pencere = { git = "https://github.com/bateri/pencere", rev = "f904671460c913ae62a32e2625267d758ad67035" }
 serde_json = "1"
 # The browser helper's conversation: the control messages, the socket and its
 # handshake, the frames over mach and the release notice, written once in the helper's repository

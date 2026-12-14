@@ -179,6 +179,9 @@ struct Drag<V> {
     /// told which of its drags a place is for by it, not by the terminal's own number.
     page_drag: u64,
     slots: Vec<Slot>,
+    /// How many panes of the terminal hold the drag for the files they read from it ([`Drags::pin`]):
+    /// a drag so held is not let go of for want of room.
+    pins: u32,
 }
 
 /// What an application asked for, as the terminal kept it when the drag began.
@@ -272,10 +275,13 @@ impl<V: Copy> Drags<V> {
                 element,
                 page_drag,
                 slots,
+                pins: 0,
             },
         ));
-        if self.list.len() > KEPT {
-            let (gone, _) = self.list.remove(0);
+        if self.list.len() > KEPT
+            && let Some(oldest) = self.list.iter().position(|(_, kept)| kept.pins == 0)
+        {
+            let (gone, _) = self.list.remove(oldest);
             self.evicted.push(gone);
         }
         (drag, names)
@@ -317,6 +323,55 @@ impl<V: Copy> Drags<V> {
         })
     }
 
+    /// What the file `index` of the drag `drag` is, as [`Self::ask`] says it but **without
+    /// asking for it**: for the terminal that wants to know where a file is, which is no promise of
+    /// writing it.
+    ///
+    /// # Errors
+    ///
+    /// The drag is not kept or the file is not one that was promised.
+    pub fn peek(&self, drag: u64, index: usize) -> Result<Wanted<V>, Refusal> {
+        let (_, kept) = self
+            .list
+            .iter()
+            .find(|(number, _)| *number == drag)
+            .ok_or(Refusal::Unknown)?;
+        let slot = kept.slots.get(index).ok_or(Refusal::Unknown)?;
+        let name = slot.name.clone().ok_or(Refusal::Unknown)?;
+        Ok(Wanted {
+            view: kept.view,
+            element: kept.element,
+            page_drag: kept.page_drag,
+            index,
+            name,
+            size: slot.size,
+            folder: slot.folder,
+        })
+    }
+
+    /// A pane of the terminal that a drag was let go on holds the drag, for the files it reads
+    /// from it later: it is kept until every hold is let go of ([`Self::unpin`]) however many
+    /// drags come after it.
+    pub fn pin(&mut self, drag: u64) {
+        if let Some((_, kept)) = self.list.iter_mut().find(|(number, _)| *number == drag) {
+            kept.pins += 1;
+        }
+    }
+
+    /// A hold of the drag `drag` is let go of: with the last one the drag is forgotten, and it is
+    /// said that it is (nobody can ask for its files any more).
+    pub fn unpin(&mut self, drag: u64) -> bool {
+        let Some((_, kept)) = self.list.iter_mut().find(|(number, _)| *number == drag) else {
+            return false;
+        };
+        kept.pins = kept.pins.saturating_sub(1);
+        if kept.pins > 0 {
+            return false;
+        }
+        self.forget(drag);
+        true
+    }
+
     /// The drag `drag` ended with nothing taking it: nobody will ask.
     pub fn forget(&mut self, drag: u64) {
         self.list.retain(|(number, _)| *number != drag);
@@ -338,6 +393,55 @@ impl<V: Copy> Drags<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pane that carried the files closed its view (its record of the drags is gone): a file of
+    /// the drag is asked of it no more, which the pane that reads it answers as a file that is gone.
+    #[test]
+    fn a_file_of_a_drag_whose_view_ended_is_not_asked_for_any_more() {
+        let mut drags: Drags<u32> = Drags::default();
+        let carry = Carry::path("/a").files(vec![CarryFile {
+            name: "a.txt".to_owned(),
+            size: 5,
+            media_type: None,
+            folder: false,
+        }]);
+        let (drag, _) = drags.begin(1, Id::default(), 7, &carry);
+        assert!(drags.peek(drag, 0).is_ok(), "while the view runs");
+        drags.forget(drag);
+        assert_eq!(drags.peek(drag, 0).err(), Some(Refusal::Unknown));
+        assert_eq!(drags.peek(drag + 1, 0).err(), Some(Refusal::Unknown));
+    }
+
+    /// A drag a pane holds for the files it reads is not let go of for want of room, nor by
+    /// `peek`, and is forgotten with its last hold.
+    #[test]
+    fn a_drag_a_pane_holds_is_kept_past_the_room_until_its_last_hold_is_let_go() {
+        let mut drags: Drags<u32> = Drags::default();
+        let carry = Carry::path("/a").files(vec![CarryFile {
+            name: "a.txt".to_owned(),
+            size: 5,
+            media_type: None,
+            folder: false,
+        }]);
+        let (first, _) = drags.begin(1, Id::default(), 7, &carry);
+        drags.pin(first);
+        drags.pin(first);
+        for _ in 0..=KEPT {
+            drags.begin(1, Id::default(), 8, &carry);
+        }
+        assert!(drags.take_evicted().iter().all(|gone| *gone != first));
+        let wanted = drags.peek(first, 0).expect("kept");
+        assert_eq!(
+            (wanted.name.as_str(), wanted.size, wanted.page_drag),
+            ("a.txt", 5, 7)
+        );
+        assert!(drags.peek(first, 0).is_ok(), "peek asks for nothing");
+        assert_eq!(drags.ask(first, 0).map(|wanted| wanted.index), Ok(0));
+        assert_eq!(drags.ask(first, 0), Err(Refusal::Again));
+        assert!(!drags.unpin(first), "one hold is left");
+        assert!(drags.unpin(first), "the last hold forgets it");
+        assert_eq!(drags.peek(first, 0), Err(Refusal::Unknown));
+    }
 
     fn file(name: &str, size: u64, media_type: Option<&str>) -> CarryFile {
         CarryFile {

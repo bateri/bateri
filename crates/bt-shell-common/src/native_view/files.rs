@@ -690,6 +690,8 @@ pub fn entries_given(
                 media_type: "inode/directory".to_owned(),
                 path: shown,
                 folder: true,
+                mark: None,
+                token: None,
             });
             continue;
         }
@@ -708,6 +710,8 @@ pub fn entries_given(
             media_type: media_type(path),
             path: shown,
             folder: false,
+            mark: None,
+            token: None,
         });
     }
     entries
