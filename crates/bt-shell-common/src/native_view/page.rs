@@ -4707,6 +4707,27 @@ return {
 
         use crate::stage::{Offered, prepare_here};
 
+        // The second is a program on a server, whose connection is a real kablo that runs the commands here. It is
+        // made before the folder is, so that a test that finds no kablo to start (it returns) leaves nothing behind.
+        let here = if served {
+            // Each test its own name, short (a socket's path has a limit): the tests of a run go side by side, and
+            // a ground by a name that is taken is made again, under the feet of the one that has it.
+            let name = format!(
+                "two-srv-{}{}",
+                if small { 's' } else { 'l' },
+                match order {
+                    Order::Together => 't',
+                    Order::SourceFirst => 's',
+                    Order::TargetFirst => 'f',
+                }
+            );
+            let Some(here) = crate::kablo::local::tests::Here::new(&name) else {
+                return;
+            };
+            Some(here)
+        } else {
+            None
+        };
         let dir = std::env::temp_dir().join(format!(
             "bateri-folders-relay-{}-{offering}-{small}-{served}-{order:?}",
             std::process::id()
@@ -4741,26 +4762,6 @@ return {
                 })
                 .expect("a folder");
             Offered::here(&folder).expect("an offer")
-        };
-        // The second is a program on a server, whose connection is a real kablo that runs the commands here.
-        let here = if served {
-            // Each test its own name, short (a socket's path has a limit): the tests of a run go side by side, and
-            // a ground by a name that is taken is made again, under the feet of the one that has it.
-            let name = format!(
-                "two-srv-{}{}",
-                if small { 's' } else { 'l' },
-                match order {
-                    Order::Together => 't',
-                    Order::SourceFirst => 's',
-                    Order::TargetFirst => 'f',
-                }
-            );
-            let Some(here) = crate::kablo::local::tests::Here::new(&name) else {
-                return;
-            };
-            Some(here)
-        } else {
-            None
         };
         let src_offer = offer("home-src", "c148d55c");
         let tgt_offer = match &here {

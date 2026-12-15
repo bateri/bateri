@@ -320,7 +320,7 @@ pub(super) fn run_stage(
     drop(input);
     let code = remote.exited(TAIL, waits.look_again, cancel)?;
     Some(match code {
-        Some(0) => Ok(at),
+        Some(0) => Ok(source.length().unwrap_or(at)),
         other => Err(lost(other).stage()),
     })
 }
@@ -681,6 +681,10 @@ mod tests {
             wait_until("the transfer to be over", || {
                 rig.files.open_transfers() == 0
             });
+            assert!(
+                !part.exists(),
+                "the part of file {at} is deleted when the file is whole and was read, not when the stream is let go"
+            );
         }
     }
 

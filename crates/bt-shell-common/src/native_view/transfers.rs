@@ -353,6 +353,15 @@ impl Source {
         }
     }
 
+    /// How long the file is, where the file says: one another pane's program wrote has its own length
+    /// once it is whole (it may not have been known till then, and what the pour counted is not it).
+    pub(super) fn length(&self) -> Option<u64> {
+        match self {
+            Self::Given(..) => None,
+            Self::Relayed(stream) => Some(stream.size()),
+        }
+    }
+
     /// What was poured is what was given: a file that changed under the pour is not the file, and
     /// a file that was written is whole.
     pub(super) fn check(&self) -> Result<(), StageError> {
@@ -492,7 +501,7 @@ fn pour_file(
     if let Err(error) = source.check() {
         return Some(Err(error));
     }
-    Some(Ok(*at))
+    Some(Ok(source.length().unwrap_or(*at)))
 }
 
 /// How many times a pipe whose writing end closed with nothing poured is given its end again.

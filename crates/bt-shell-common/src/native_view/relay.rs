@@ -271,21 +271,27 @@ impl Stream {
 
     /// The file is whole and has its name.
     pub(super) fn finish(&self) {
-        {
+        let read = {
             let mut state = lock(&self.state);
             if state.end == End::Open {
                 if state.size == UNKNOWN {
                     state.size = state.written;
                 }
                 state.end = End::Whole;
+                state.consumed >= state.size
+            } else {
+                false
             }
-        }
+        };
         self.changed();
+        if read {
+            self.delete();
+        }
     }
 
     /// The file is whole, and is `size` bytes long.
     pub(super) fn finish_sized(&self, size: u64) {
-        {
+        let read = {
             let mut state = lock(&self.state);
             if state.end == End::Open {
                 state.size = size;
@@ -298,9 +304,19 @@ impl Stream {
                     link.add(more);
                 }
                 state.end = End::Whole;
+                state.consumed >= state.size
+            } else {
+                false
             }
-        }
+        };
         self.changed();
+        // A file whose length was not known was poured as far as it was written, and its last byte
+        // was read before there was an end to read it to: [`Self::consumed`] found it not yet whole.
+        // The read is over, so it is deleted here (and a file whose size was known, read to its
+        // end while still being written, is no different).
+        if read {
+            self.delete();
+        }
     }
 
     /// The file will not be whole: what waits for it is told it is gone.
@@ -573,4 +589,69 @@ fn fill(file: &File, buffer: &mut [u8], offset: u64) -> Result<(), Fill> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A part and the stream of a file whose length is not known, in a folder of its own.
+    fn unknown(name: &str, bytes: usize) -> (Arc<Stream>, PathBuf) {
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!("bateri-stream-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("a folder");
+        let part = dir.join("file.part");
+        let mut file = fs::File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&part)
+            .expect("a part");
+        file.write_all(&vec![7u8; bytes]).expect("written");
+        let stream = Stream::of_unknown_size(part.clone(), Link::new());
+        stream.begin(file);
+        stream.advance(bytes as u64);
+        (stream, part)
+    }
+
+    /// A file of a folder is poured as it is written, and with no length known the pour is offered
+    /// every byte written, the last one too: it has read all of it before the file is whole, and
+    /// that is when the file is deleted — not when the stream is dropped, which can be long after
+    /// (the pour used to end with nothing left to read and no call to say so).
+    #[test]
+    fn a_file_of_unknown_length_read_to_its_last_byte_is_deleted_when_it_is_whole() {
+        let cancel = AtomicBool::new(false);
+        let look = Duration::from_millis(10);
+
+        let mut folders = Vec::new();
+        let (stream, part) = unknown("finish", 10);
+        folders.push(part.parent().expect("its folder").to_owned());
+        assert_eq!(stream.wait(0, &cancel, look), Some(Ok(10)));
+        stream.consumed(0, 10);
+        assert!(part.exists(), "not whole: it may yet grow");
+        stream.finish();
+        assert!(!part.exists(), "read to its end, whole: gone");
+        assert_eq!(stream.wait(10, &cancel, look), Some(Ok(0)), "and it ends");
+
+        let (stream, part) = unknown("finish-sized", 10);
+        folders.push(part.parent().expect("its folder").to_owned());
+        stream.consumed(0, 10);
+        assert!(part.exists());
+        stream.finish_sized(10);
+        assert!(!part.exists(), "the same where the end comes with its size");
+
+        // What is not read to the end is not deleted by the end coming.
+        let (stream, part) = unknown("unread", 10);
+        folders.push(part.parent().expect("its folder").to_owned());
+        stream.consumed(0, 4);
+        stream.finish();
+        assert!(part.exists(), "a reader has six bytes to go");
+        stream.consumed(4, 10);
+        assert!(!part.exists(), "and the last of them deletes it, as before");
+        for folder in folders {
+            let _ = fs::remove_dir_all(folder);
+        }
+    }
 }
