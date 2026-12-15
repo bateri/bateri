@@ -15,6 +15,16 @@
 //! (`the_paths_that_close_a_pane_for_the_user_end_the_terminal_a_server_keeps`) holds bateri
 //! to the gate.
 //!
+//! The quit comes three ways, each its own child: `terminate:` as the menu's ⌘Q sends it; the
+//! Apple Event macOS sends at log out, restart and shutdown (and `osascript … quit` sends), which
+//! the child sends to itself and AppKit's own handler turns into the same `terminate:`; and that
+//! event after a drag of ours that ended with no drop. AppKit resolves the promises of the
+//! pasteboards the process owns before `applicationWillTerminate:`, and a file promise whose
+//! delegate the pane had let go of makes that raise (`-[NSPasteboardItem setString:forType:]`
+//! with nothing): the quit ended there and `applicationWillTerminate:` never ran. The child lets
+//! go of it where `applicationShouldTerminate:` says "now", as the application does
+//! (`drag_board`), and the parent holds it to the same three lines whichever way the quit came.
+//!
 //! Its own `main` (`harness = false`): AppKit wants the main thread, and `terminate:` ends the
 //! process — so the application runs in a child of this test (the same executable, told by an
 //! environment variable), and the parent reads what it printed. Without a window server session
@@ -24,18 +34,34 @@ use std::io::Write as _;
 use std::process::Command;
 use std::time::Duration;
 
+use block2::DynBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
+use objc2::{
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply, NSBackingStoreType, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSApplicationTerminateReply, NSBackingStoreType, NSFilePromiseProvider,
+    NSFilePromiseProviderDelegate, NSPasteboard, NSPasteboardNameDrag, NSPasteboardWriting,
+    NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
-use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
+use objc2_foundation::{
+    NSArray, NSError, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
+    NSString, NSURL,
+};
 
-/// The environment variable that makes the executable the child that quits.
+/// The environment variable that makes the executable the child that quits, and says how.
 const CHILD: &str = "BT_TERMINATE_TEST_CHILD";
+
+/// `terminate:`, as the menu's ⌘Q sends it.
+const MENU: &str = "menu";
+/// The Apple Event the system sends, as the child sends it to itself.
+const EVENT: &str = "event";
+/// The same, after a drag of ours left a file promise without its delegate on the drag
+/// pasteboard.
+const EVENT_AFTER_DRAG: &str = "event-after-drag";
 
 /// What the child says, a line each, in the order AppKit makes it happen.
 const LAUNCHED: &str = "launched";
@@ -49,6 +75,92 @@ fn say(line: &str) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{line}");
     let _ = out.flush();
+}
+
+define_class!(
+    // SAFETY: NSObject subclassing has no requirements; `Sink` does not implement `Drop`.
+    #[unsafe(super(NSObject))]
+    #[name = "BateriTerminateSink"]
+    struct Sink;
+
+    unsafe impl NSObjectProtocol for Sink {}
+
+    unsafe impl NSFilePromiseProviderDelegate for Sink {
+        #[unsafe(method_id(filePromiseProvider:fileNameForType:))]
+        fn file_name(
+            &self,
+            _provider: &NSFilePromiseProvider,
+            _file_type: &NSString,
+        ) -> Retained<NSString> {
+            NSString::from_str("promised.txt")
+        }
+
+        #[unsafe(method(filePromiseProvider:writePromiseToURL:completionHandler:))]
+        fn write_promise(
+            &self,
+            _provider: &NSFilePromiseProvider,
+            _url: &NSURL,
+            completion_handler: &DynBlock<dyn Fn(*mut NSError)>,
+        ) {
+            completion_handler.call((std::ptr::null_mut(),));
+        }
+    }
+);
+
+/// What a drag of ours that ended with no drop leaves: a file promise on the drag pasteboard whose
+/// delegate (the provider holds it weakly) the pane has let go of, noted as ours.
+fn leave_a_promise_without_its_delegate() {
+    // SAFETY: a constant name AppKit exposes, lives for the whole process.
+    let board = NSPasteboard::pasteboardWithName(unsafe { NSPasteboardNameDrag });
+    board.clearContents();
+    let provider = {
+        let delegate: Retained<Sink> = unsafe { msg_send![Sink::alloc(), init] };
+        NSFilePromiseProvider::initWithFileType_delegate(
+            NSFilePromiseProvider::alloc(),
+            &NSString::from_str("public.plain-text"),
+            ProtocolObject::from_ref(&*delegate),
+        )
+        // The delegate is dropped here.
+    };
+    let writer: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
+        ProtocolObject::from_retained(provider);
+    assert!(board.writeObjects(&NSArray::from_retained_slice(&[writer])));
+    bt_shell_macos::drag_board_noted();
+}
+
+/// The quit event of the system (`aevt`/`quit`) sent to this process, which AppKit's handler for
+/// it turns into `terminate:`: what `osascript -e 'tell application … to quit'` and the log out
+/// do. No reply is waited for; the event comes round through the run loop.
+fn quit_by_apple_event() {
+    let four = |code: &[u8; 4]| u32::from_be_bytes(*code);
+    let class = AnyClass::get(c"NSAppleEventDescriptor").expect("Foundation has the descriptor");
+    let pid = std::process::id() as i32;
+    // SAFETY: documented selectors of `NSAppleEventDescriptor`, with the types its headers give
+    // (`AEEventClass`, `AEEventID` are `FourCharCode`s, the return id a `SInt16` — -1 asks for one
+    // to be made —, the transaction id a `SInt32`).
+    let target: Retained<AnyObject> =
+        unsafe { msg_send![class, descriptorWithProcessIdentifier: pid] };
+    let event: Retained<AnyObject> = unsafe {
+        msg_send![
+            class,
+            appleEventWithEventClass: four(b"aevt"),
+            eventID: four(b"quit"),
+            targetDescriptor: &*target,
+            returnID: -1i16,
+            transactionID: 0i32
+        ]
+    };
+    let mut error: *mut AnyObject = std::ptr::null_mut();
+    // SAFETY: `NSAppleEventSendNoReply` is 1; -1 is `kAEDefaultTimeout`.
+    let _reply: Option<Retained<AnyObject>> = unsafe {
+        msg_send![
+            &*event,
+            sendEventWithOptions: 1usize,
+            timeout: -1.0f64,
+            error: &mut error as *mut *mut AnyObject
+        ]
+    };
+    assert!(error.is_null(), "the event was sent");
 }
 
 define_class!(
@@ -85,16 +197,26 @@ define_class!(
             window.orderFront(None);
             self.ivars().replace(Some(window));
             say(LAUNCHED);
+            let how = std::env::var(CHILD).unwrap_or_default();
+            if how == EVENT_AFTER_DRAG {
+                leave_a_promise_without_its_delegate();
+            }
             // The quit comes from the run loop, as a menu item's does.
             let when = DispatchTime::try_from(Duration::from_millis(200)).expect("a short delay");
-            let _ = DispatchQueue::main().after(when, || {
-                let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
-                NSApplication::sharedApplication(mtm).terminate(None);
+            let _ = DispatchQueue::main().after(when, move || {
+                if how == MENU {
+                    let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
+                    NSApplication::sharedApplication(mtm).terminate(None);
+                } else {
+                    quit_by_apple_event();
+                }
             });
         }
 
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+            // Where the application's own says "now" (`AppDelegate::should_terminate`).
+            bt_shell_macos::drag_board_released_for_quit();
             NSApplicationTerminateReply::TerminateNow
         }
 
@@ -147,23 +269,25 @@ fn main() {
         println!("terminate: SKIPPED (no window server session)");
         return;
     }
-    let output = Command::new(std::env::current_exe().expect("the test's own path"))
-        .env(CHILD, "1")
-        .output()
-        .expect("the child starts");
-    let said = String::from_utf8_lossy(&output.stdout);
-    let lines: Vec<&str> = said.lines().collect();
-    assert!(
-        output.status.success(),
-        "the child quit by AppKit's own exit: {:?}, said {lines:?}, stderr {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        lines,
-        [LAUNCHED, WILL_TERMINATE, WILL_CLOSE],
-        "AppKit closes the windows a quit leaves open, after applicationWillTerminate: — \
-         the order `windowWillClose:` reads the quit's flag by"
-    );
+    for how in [MENU, EVENT, EVENT_AFTER_DRAG] {
+        let output = Command::new(std::env::current_exe().expect("the test's own path"))
+            .env(CHILD, how)
+            .output()
+            .expect("the child starts");
+        let said = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<&str> = said.lines().collect();
+        assert!(
+            output.status.success(),
+            "the child ({how}) quit by AppKit's own exit: {:?}, said {lines:?}, stderr {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            lines,
+            [LAUNCHED, WILL_TERMINATE, WILL_CLOSE],
+            "a quit ({how}) runs applicationWillTerminate: and AppKit then closes the windows a \
+             quit leaves open — the order `windowWillClose:` reads the quit's flag by"
+        );
+    }
     println!("terminate: ok");
 }

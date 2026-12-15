@@ -56,6 +56,7 @@ mod carry;
 mod clipboard;
 mod context_menu;
 mod dev_fault;
+mod drag_board;
 pub mod embed;
 pub mod feel;
 mod footer;
@@ -137,6 +138,20 @@ pub use bt_gpu::GpuError;
 /// `Some(exit code)` ends the process before any AppKit or window-server
 /// work. Re-exported here so the binary gains no new crate edge.
 pub use bt_shell_common::ssh_route::askpass_main as askpass;
+
+/// A drag of ours has written the drag pasteboard ([`drag_board`]'s doc): what the quit then lets
+/// go of. Only for `tests/terminate.rs`, which writes a file promise of its own and quits.
+#[doc(hidden)]
+pub fn drag_board_noted() {
+    drag_board::note_drag();
+}
+
+/// What `applicationShouldTerminate:` does where the quit is certain: the drag pasteboard is let
+/// go of if it is still ours. Only for `tests/terminate.rs`.
+#[doc(hidden)]
+pub fn drag_board_released_for_quit() {
+    drag_board::release_for_quit();
+}
 
 /// Builds the settings window without showing it, lays out every page with the default settings
 /// and lists what overlaps; with `shots`, writes each page there as a PNG. Only for

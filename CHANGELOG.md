@@ -28,6 +28,7 @@ of every installed copy. A version without a section is not released.
 
 - **A copy made in a program pane can be pasted as many times as you like**, as in Finder. The second paste used to fail with "the terminal refused the file".
 - **The pane you drop a program's files on takes the keyboard**, whether the paths were typed or the files copied, and a pane that could not take what you dropped says so.
+- **Quitting after you dragged files out of a program no longer ends bateri half way.** ⌘Q, Dock ▸ Quit, log out and restart skipped saving the session, and the next start said "was open when bateri quit unexpectedly" for every program.
 - **Dragging out of a program works when bateri is behind another window.** The window you drag to stays in front.
 - **A view that could not open again is not offered again.** A program whose view was refused, failed or was not taken up after a restart was offered it once more at every launch, and whatever ran in the pane by then got the offer, a shell at its prompt too. bateri now offers it once it knows what runs in the terminal, never to a shell, and forgets a view that did not come back. The log says why.
 - **A program is recognized after bateri restarts.** A terminal that came back could show a shell's icon, or the prompt bar under a running program such as Claude Code, for as long as the program ran. It happened most beside a terminal that was slow to answer, and a terminal that did not answer at all now waits for it.

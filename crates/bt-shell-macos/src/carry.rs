@@ -409,6 +409,7 @@ define_class!(
             operation: NSDragOperation,
         ) {
             let done = operation != NSDragOperation::None;
+            crate::drag_board::note_drag();
             // A drag out of a window behind another application's leaves that application in
             // front, dropped or not: where the press activated bateri anyway (the window server
             // shows it as the drag ends), the front goes back to where the person was — the
@@ -592,6 +593,7 @@ pub(crate) fn begin(pane: &TerminalPane, out: &CarryOut, look: Look) -> bool {
         ProtocolObject::from_ref(&*source),
     );
     pane.carry_promised(&session, made.delegates);
+    crate::drag_board::note_drag();
     session.setAnimatesToStartingPositionsOnCancelOrFail(false);
     true
 }

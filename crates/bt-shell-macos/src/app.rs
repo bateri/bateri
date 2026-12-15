@@ -1397,7 +1397,16 @@ define_class!(
         /// `terminate:` and a headless `runModal` would hang before the guard is set up.
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
-            self.terminate_reply()
+            let reply = self.terminate_reply();
+            // Where the quit is certain, and before AppKit resolves the promises of the
+            // pasteboards this process owns (`terminate:` does it, ahead of
+            // `applicationWillTerminate:`): a file promise a finished drag left there has lost
+            // its delegate and makes that step raise, which ends the quit with `shutdown` never
+            // run (`drag_board`'s doc). A quit that was refused leaves it alone.
+            if reply == NSApplicationTerminateReply::TerminateNow {
+                crate::drag_board::release_for_quit();
+            }
+            reply
         }
 
         /// AppKit's shutdown path: bateri ▸ Quit (Cmd-Q, `terminate:` from the
@@ -10789,6 +10798,65 @@ mod tests {
         assert!(
             body[skip..].contains("keeps_local()"),
             "a skipped launch with terminals waiting gives up the lock"
+        );
+    }
+
+    /// A quit that is not ⌘Q (the Apple Event macOS sends at log out, restart and shutdown, Dock ▸
+    /// Quit, `osascript … quit`) is the same quit: AppKit turns the event into `terminate:`, and
+    /// `terminate:` asks `applicationShouldTerminate:` and then runs `applicationWillTerminate:`,
+    /// where `shutdown` has every step of the quit. That holds while the shell registers no
+    /// handler of its own for the quit event (one would be a second road, with its own steps), and
+    /// while the drag pasteboard is let go of in the first of the two, where the quit is certain
+    /// and before AppKit resolves the promises it holds: left there, a finished drag's file
+    /// promise made `terminate:` raise and `shutdown` never ran (`drag_board`'s doc;
+    /// `tests/terminate.rs` quits by the event itself). A source scan, because a quit needs a
+    /// window server.
+    #[test]
+    fn a_quit_by_apple_event_is_the_menus_quit_with_every_step_of_it() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let own_handler = ["set", "EventHandler"].concat();
+        let quit_event = ["kAE", "QuitApplication"].concat();
+        for entry in std::fs::read_dir(&dir).expect("the source directory") {
+            let path = entry.expect("an entry").path();
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("a source file");
+            let test = source.find("#[cfg(test)]").unwrap_or(source.len());
+            assert!(
+                !source[..test].contains(&own_handler) && !source[..test].contains(&quit_event),
+                "{} handles the quit event itself: a second road to the quit",
+                path.display()
+            );
+        }
+
+        let app = include_str!("app.rs");
+        let body_of = |name: &str| {
+            let at = app.find(name).expect(name);
+            &app[at..at + app[at..].find("\n        }\n").expect("its end")]
+        };
+        let should = body_of("        fn should_terminate(");
+        let reply = should.find("self.terminate_reply()").expect("the reply");
+        let now = should
+            .find("== NSApplicationTerminateReply::TerminateNow")
+            .expect("only where the quit is certain");
+        let released = should
+            .find("crate::drag_board::release_for_quit()")
+            .expect("the drag pasteboard is let go of");
+        assert!(
+            reply < now && now < released,
+            "after the answer, and only for \"now\""
+        );
+        let will = body_of("        fn will_terminate(");
+        assert!(
+            will.contains("self.shutdown()"),
+            "the quit's steps are in `shutdown`, which this notification runs"
+        );
+        let at = app.find("    fn shutdown(&self)").expect("shutdown");
+        let shutdown = &app[at..at + app[at..].find("\n    }\n").expect("its end")];
+        assert!(
+            shutdown.contains("crate::pane_offer::end_offers(None)"),
+            "and the pasteboard's offers go with them"
         );
     }
 

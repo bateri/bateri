@@ -529,6 +529,7 @@ pub(crate) fn begin_drag(view: &BateriView, event: &NSEvent, remote: String, ent
         event,
         ProtocolObject::from_ref(view),
     );
+    crate::drag_board::note_drag();
     pane.finder_drops()
         .borrow_mut()
         .promises
