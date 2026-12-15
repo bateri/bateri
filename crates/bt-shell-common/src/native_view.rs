@@ -52,6 +52,7 @@ pub mod pane_carry;
 #[cfg(test)]
 mod pane_tests;
 mod places;
+mod relay;
 mod surfaces;
 mod transfers;
 pub use carried::{Drags, Offer, Promise, Refusal, Wanted, dropped_names, offer};
@@ -75,6 +76,7 @@ pub use pencere_drive::{
 pub use pencere_sandbox::{Assets, Fault, ImageLimits, ModuleLimits, Script, sounds};
 use pencere_sandbox::{FigureKey, Images, draw_figure, figure_key};
 pub use places::{Ending, Settle};
+pub use relay::{Readable, Stream, WINDOW};
 // What a page asks of the trackpad's motor and of the speaker, and the kit's ready patterns and
 // sounds: the host plays them, and the shell has no other way to name these types.
 pub use pencere_view::{

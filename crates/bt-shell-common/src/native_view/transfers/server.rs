@@ -27,7 +27,7 @@ use bt_core::pencere::{FetchError, StageError};
 use kablo_proto::v1::Exit;
 
 use super::super::files::Part;
-use super::{Ground, PIECE, Waits, fetch_error, lock, naming_error, open_source, same, take_part};
+use super::{Ground, PIECE, Waits, fetch_error, lock, naming_error, open_source, take_part};
 use crate::kablo::install::{self, Cross, PIPE_OPEN, PIPE_READY};
 use crate::kablo::remote::{End, Reader, RemoteCommand, Writer};
 use crate::stage::Server;
@@ -246,11 +246,15 @@ pub(super) fn run_stage(
     name: &str,
     cancel: &AtomicBool,
 ) -> Option<Result<u64, StageError>> {
-    let (file, source) = match open_source(ground, handle, offset) {
+    let source = match open_source(ground, handle, offset) {
         Ok(opened) => opened,
         Err(error) => return Some(Err(error)),
     };
     let waits = ground.waits;
+    // The pipe is not made before the file has begun to come, as for a pipe of this Mac's.
+    if let Err(error) = source.ready(offset, cancel, waits.look_again)? {
+        return Some(Err(error));
+    }
     let Some(script) =
         install::pipe_script_waiting(server.dir(), name, Cross::ToProgram, script_waits(waits))
     else {
@@ -277,13 +281,18 @@ pub(super) fn run_stage(
         return Some(Err(StageError::Io));
     };
     let mut buffer = vec![0u8; PIECE];
+    let size = source.size();
     let mut at = offset;
-    while at < source.size {
+    while at < size {
         if cancel.load(Ordering::Acquire) {
             return None;
         }
-        let wanted = usize::try_from(source.size - at).map_or(PIECE, |left| left.min(PIECE));
-        let read = match file.read_at(&mut buffer[..wanted], at) {
+        let ready = match source.ready(at, cancel, waits.look_again)? {
+            Ok(ready) => ready,
+            Err(error) => return Some(Err(error)),
+        };
+        let wanted = usize::try_from(ready.min(size - at)).map_or(PIECE, |left| left.min(PIECE));
+        let read = match source.read_at(&mut buffer[..wanted], at) {
             // A file that ends sooner than it said has changed.
             Ok(0) => return Some(Err(StageError::Gone)),
             Ok(read) => read,
@@ -291,20 +300,23 @@ pub(super) fn run_stage(
             Err(_) => return Some(Err(StageError::Io)),
         };
         match input.write_all_within(&buffer[..read], waits.silent_for, waits.look_again, cancel) {
-            Ok(true) => at += read as u64,
+            Ok(true) => {
+                source.poured(at, at + read as u64);
+                at += read as u64;
+            }
             Ok(false) => return None,
             // The connection went, or the program closed its end and the script with it.
             Err(_) => return stage_lost(&mut remote, ground, cancel).map(Err),
         }
     }
-    if let Err(error) = same(&file, &source) {
+    if let Err(error) = source.check() {
         return Some(Err(error));
     }
     // The script ends when its input does, and its status is whether the pipe took it all.
     drop(input);
     let code = remote.exited(TAIL, waits.look_again, cancel)?;
     Some(match code {
-        Some(0) => Ok(source.size),
+        Some(0) => Ok(size),
         other => Err(lost(other).stage()),
     })
 }

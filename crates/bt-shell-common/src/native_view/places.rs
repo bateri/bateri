@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use super::files::{Part, Quarantine, lock};
 use super::folders::Folder;
+use super::relay::Stream;
 use crate::download::keep_both_names;
 
 /// How the promise of an application that asked for a file ended.
@@ -39,17 +40,47 @@ pub enum Ending {
 
 /// The end of an application's promise, which is called **exactly once**: by [`Settle::end`] or,
 /// where it is dropped without having said, with [`Ending::Cancelled`].
-pub struct Settle(Option<Box<dyn FnOnce(Ending) + Send>>);
+///
+/// A promise whose file is read as it is written ([`Self::streamed`]) tells its [`Stream`] how it
+/// ended, at the same moment and on the same two paths, so that no way for the promise to end leaves a
+/// read waiting for a file that will not come.
+pub struct Settle {
+    end: Option<Box<dyn FnOnce(Ending) + Send>>,
+    stream: Option<Arc<Stream>>,
+}
 
 impl Settle {
     /// A promise that `end` ends.
     pub fn new(end: impl FnOnce(Ending) + Send + 'static) -> Self {
-        Self(Some(Box::new(end)))
+        Self {
+            end: Some(Box::new(end)),
+            stream: None,
+        }
+    }
+
+    /// A promise that `end` ends, whose file `stream` is read as it is written: the stream is told
+    /// the file is whole when the promise is kept, and that it is not when it is not.
+    pub fn streamed(stream: Arc<Stream>, end: impl FnOnce(Ending) + Send + 'static) -> Self {
+        Self {
+            end: Some(Box::new(end)),
+            stream: Some(stream),
+        }
     }
 
     /// Ends the promise as `ending` says.
     pub fn end(mut self, ending: Ending) {
-        if let Some(end) = self.0.take() {
+        self.say(ending);
+    }
+
+    fn say(&mut self, ending: Ending) {
+        if let Some(stream) = self.stream.take() {
+            if ending == Ending::Done {
+                stream.finish();
+            } else {
+                stream.fail();
+            }
+        }
+        if let Some(end) = self.end.take() {
             end(ending);
         }
     }
@@ -57,8 +88,8 @@ impl Settle {
 
 impl Drop for Settle {
     fn drop(&mut self) {
-        if let Some(end) = self.0.take() {
-            end(Ending::Cancelled);
+        if self.end.is_some() {
+            self.say(Ending::Cancelled);
         }
     }
 }
@@ -100,10 +131,13 @@ pub(super) struct Landing {
     size: u64,
     state: Mutex<State>,
     settle: Mutex<Option<Settle>>,
+    /// The stream of a file that is read as it is written, which the writes of the place tell.
+    stream: Option<Arc<Stream>>,
 }
 
 impl Landing {
     pub(super) fn new(size: u64, settle: Settle) -> Arc<Self> {
+        let stream = settle.stream.clone();
         Arc::new(Self {
             size,
             state: Mutex::new(State {
@@ -111,7 +145,13 @@ impl Landing {
                 touches: 0,
             }),
             settle: Mutex::new(Some(settle)),
+            stream,
         })
+    }
+
+    /// The stream of the file, where it is read as it is written.
+    pub(super) fn stream(&self) -> Option<&Arc<Stream>> {
+        self.stream.as_ref()
     }
 
     /// The length the file must have.
@@ -300,7 +340,14 @@ impl Place {
             return Ok(());
         };
         // The file is made durable before the place is looked at under its lock, which a big file takes a while to be.
-        let named = match part.sync() {
+        // A file that is read as it is written is bateri's own and kept only until it is read: it is not made
+        // durable, and the reader that waits for its end does not wait for the disk.
+        let synced = if landing.stream().is_some() {
+            Ok(())
+        } else {
+            part.sync()
+        };
+        let named = match synced {
             Ok(()) => landing.name(part, &self.target),
             Err(error) => Err(Naming::Io(error)),
         };

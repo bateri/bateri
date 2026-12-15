@@ -34,6 +34,7 @@ use super::files::{
     GivenFile, Outcomes, Part, Quarantine, Row, forget_child, lock, read_error, write_error,
 };
 use super::places::{Ending, Naming, Place};
+use super::relay::Stream;
 use crate::stage::{self, Way};
 
 mod server;
@@ -313,18 +314,84 @@ fn same(file: &File, source: &GivenFile) -> Result<(), StageError> {
     Ok(())
 }
 
+/// What a stage pours from: a file the person gave, open as it was given, or a file another pane's
+/// program is writing, which is poured as it is written.
+pub(super) enum Source {
+    Given(File, GivenFile),
+    Relayed(Arc<Stream>),
+}
+
+impl Source {
+    /// How long the file is.
+    pub(super) fn size(&self) -> u64 {
+        match self {
+            Self::Given(_, source) => source.size,
+            Self::Relayed(stream) => stream.size(),
+        }
+    }
+
+    /// Waits for bytes from `at` on: how many can be read now (`0` at the end of the file),
+    /// `None` where the transfer was taken back, an error where the file will not come. A file the
+    /// person gave is there at once; one another pane's program writes comes as it is written.
+    pub(super) fn ready(
+        &self,
+        at: u64,
+        cancel: &AtomicBool,
+        look: Duration,
+    ) -> Option<Result<u64, StageError>> {
+        match self {
+            Self::Given(_, source) => Some(Ok(source.size.saturating_sub(at))),
+            Self::Relayed(stream) => stream.wait(at, cancel, look),
+        }
+    }
+
+    /// Reads into `buffer` from `at`.
+    pub(super) fn read_at(&self, buffer: &mut [u8], at: u64) -> io::Result<usize> {
+        match self {
+            Self::Given(file, _) => file.read_at(buffer, at),
+            Self::Relayed(stream) => stream.read_into(buffer, at),
+        }
+    }
+
+    /// What was poured from `from` to `to` has been read: a file another pane's program wrote is
+    /// deleted once all of it has been.
+    pub(super) fn poured(&self, from: u64, to: u64) {
+        if let Self::Relayed(stream) = self {
+            stream.consumed(from, to);
+        }
+    }
+
+    /// What was poured is what was given: a file that changed under the pour is not the file, and
+    /// a file that was written is whole.
+    pub(super) fn check(&self) -> Result<(), StageError> {
+        match self {
+            Self::Given(file, source) => same(file, source),
+            Self::Relayed(stream) => {
+                if stream.is_whole() {
+                    Ok(())
+                } else {
+                    Err(StageError::Gone)
+                }
+            }
+        }
+    }
+}
+
 /// The file `handle` names, open, as it was given and with `offset` inside it: what a stage
 /// pours from.
-fn open_source(
-    ground: &Ground,
-    handle: &str,
-    offset: u64,
-) -> Result<(File, GivenFile), StageError> {
-    let source = match lock(&ground.table).get(handle) {
-        Some(Row::Given(source)) => source.clone(),
+fn open_source(ground: &Ground, handle: &str, offset: u64) -> Result<Source, StageError> {
+    let row = lock(&ground.table).get(handle).cloned();
+    let (file, source) = match row {
+        Some(Row::Given(source)) => (File::open(&source.path), source),
+        Some(Row::Relayed(stream)) => {
+            if offset > stream.size() {
+                return Err(StageError::Size);
+            }
+            return Ok(Source::Relayed(stream));
+        }
         _ => return Err(StageError::Gone),
     };
-    let file = File::open(&source.path).map_err(|error| match read_error(error) {
+    let file = file.map_err(|error| match read_error(error) {
         FileError::Gone => StageError::Gone,
         _ => StageError::Io,
     })?;
@@ -333,7 +400,7 @@ fn open_source(
     if offset > source.size {
         return Err(StageError::Size);
     }
-    Ok((file, source))
+    Ok(Source::Given(file, source))
 }
 
 /// Pours the file `handle` names, from `offset` to its end, into the pipe at `pipe`, once the
@@ -346,10 +413,16 @@ fn run_stage(
     pipe: &Path,
     cancel: &AtomicBool,
 ) -> Option<Result<u64, StageError>> {
-    let (file, source) = match open_source(ground, handle, offset) {
+    let source = match open_source(ground, handle, offset) {
         Ok(opened) => opened,
         Err(error) => return Some(Err(error)),
     };
+    let waits = ground.waits;
+    // The pipe is not told of before the file has begun to come: a program waits only so long for
+    // the first byte of a pipe it was given, and falls back to reading when it does not come.
+    if let Err(error) = source.ready(offset, cancel, waits.look_again)? {
+        return Some(Err(error));
+    }
     if stage::make_fifo(pipe).is_err() {
         return Some(Err(StageError::Io));
     }
@@ -357,7 +430,6 @@ fn run_stage(
         return None;
     }
     ground.outcomes.pipe_ready(transfer);
-    let waits = ground.waits;
     // The writing end opens once the program has the reading end open.
     let began = Instant::now();
     let mut writing = loop {
@@ -376,7 +448,7 @@ fn run_stage(
         }
     };
     let mut at = offset;
-    let ended = pour_file(&file, &source, &mut writing, &mut at, cancel, waits);
+    let ended = pour_file(&source, &mut writing, &mut at, cancel, waits);
     drop(writing);
     // A reader can sleep through the end of a pipe that nothing went into.
     if at == offset {
@@ -388,20 +460,24 @@ fn run_stage(
 /// Pours the file from `at` to its end into the pipe, moving `at` along with what went in.
 /// `None` when the transfer was taken back.
 fn pour_file(
-    file: &File,
-    source: &GivenFile,
+    source: &Source,
     writing: &mut File,
     at: &mut u64,
     cancel: &AtomicBool,
     waits: Waits,
 ) -> Option<Result<u64, StageError>> {
     let mut buffer = vec![0u8; PIECE];
-    while *at < source.size {
+    let size = source.size();
+    while *at < size {
         if cancel.load(Ordering::Acquire) {
             return None;
         }
-        let wanted = usize::try_from(source.size - *at).map_or(PIECE, |left| left.min(PIECE));
-        let read = match file.read_at(&mut buffer[..wanted], *at) {
+        let ready = match source.ready(*at, cancel, waits.look_again)? {
+            Ok(ready) => ready,
+            Err(error) => return Some(Err(error)),
+        };
+        let wanted = usize::try_from(ready.min(size - *at)).map_or(PIECE, |left| left.min(PIECE));
+        let read = match source.read_at(&mut buffer[..wanted], *at) {
             // A file that ends sooner than it said has changed.
             Ok(0) => return Some(Err(StageError::Gone)),
             Ok(read) => read,
@@ -409,16 +485,18 @@ fn pour_file(
             Err(_) => return Some(Err(StageError::Io)),
         };
         match pour(writing, &buffer[..read], cancel, waits.silent_for) {
-            Ok(true) => *at += read as u64,
+            Ok(true) => {
+                source.poured(*at, *at + read as u64);
+                *at += read as u64;
+            }
             Ok(false) => return None,
             Err(_) => return Some(Err(StageError::Io)),
         }
     }
-    // What was poured is what was given: a file that changed under the pour is not the file.
-    if let Err(error) = same(file, source) {
+    if let Err(error) = source.check() {
         return Some(Err(error));
     }
-    Some(Ok(source.size))
+    Some(Ok(size))
 }
 
 /// How many times a pipe whose writing end closed with nothing poured is given its end again.
@@ -1120,6 +1198,71 @@ exec sh -c "$last"
         );
         assert_eq!(rig.next(), Told::Staged(1, Err(StageError::Io)));
         assert_eq!(rig.left_in_folder(), Vec::<String>::new());
+    }
+
+    /// A file another pane's program is writing is poured as it is written: the pipe is not told of
+    /// before the first byte is there, and the end is told when the file is whole.
+    #[test]
+    fn a_file_that_is_being_written_is_poured_as_it_comes() {
+        let rig = Rig::new("relayed");
+        let file = bytes(3 * 1024 * 1024 + 5);
+        let part = rig.home.join("relayed.part");
+        let stream = Stream::new(file.len() as u64, None, || {});
+        let handle = "3".repeat(32);
+        rig.files.keep_relayed(&handle, Arc::clone(&stream));
+        rig.files.stage(1, &handle, 0, PIPE);
+        // Nothing has come: the program is not told of a pipe it would wait for in vain.
+        rig.nothing_more();
+        let writing = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&part)
+            .expect("a part");
+        stream.begin(writing.try_clone().expect("a descriptor"));
+        let first = 1024 * 1024;
+        writing.write_all_at(&file[..first], 0).expect("written");
+        stream.advance(first as u64);
+        assert_eq!(rig.next(), Told::PipeReady(1));
+        let program = read_pipe(rig.pipe());
+        // The rest comes while the program reads: the pour waits for it, it does not end short.
+        thread::sleep(Duration::from_millis(100));
+        assert!(!stream.is_whole());
+        writing
+            .write_all_at(&file[first..], first as u64)
+            .expect("written");
+        stream.advance(file.len() as u64);
+        // Every byte is there and the file is not whole: the last byte and the end wait.
+        thread::sleep(Duration::from_millis(100));
+        rig.nothing_more();
+        stream.finish();
+        assert_eq!(rig.next(), Told::Staged(1, Ok(file.len() as u64)));
+        assert!(
+            program.join().expect("the program") == file,
+            "the same bytes"
+        );
+    }
+
+    /// A file that does not come whole ends the stage that waited for it, and a stage taken back
+    /// while it waits ends at once.
+    #[test]
+    fn a_stage_of_a_file_that_breaks_or_is_taken_back_while_it_waits_ends() {
+        let rig = Rig::new("relayed-ends");
+        let stream = Stream::new(1000, None, || {});
+        let handle = "4".repeat(32);
+        rig.files.keep_relayed(&handle, Arc::clone(&stream));
+        rig.files.stage(1, &handle, 0, PIPE);
+        rig.nothing_more();
+        stream.fail();
+        assert_eq!(rig.next(), Told::Staged(1, Err(StageError::Gone)));
+        let waiting = Stream::new(1000, None, || {});
+        let other = "5".repeat(32);
+        rig.files.keep_relayed(&other, waiting);
+        rig.files.stage(2, &other, 0, PIPE);
+        rig.nothing_more();
+        rig.files.unstage(2);
+        wait_until("the transfer to end", || rig.files.open_transfers() == 0);
+        rig.nothing_more();
     }
 
     #[test]

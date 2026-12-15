@@ -40,6 +40,7 @@ use pencere_view::{FileEntry, Saving};
 
 use super::folders::{Folder, has_room};
 use super::places::{Ending, Landing, Naming, Place, Settle};
+use super::relay::Stream;
 use super::transfers::{Ground, Transfers, Waits};
 use crate::stage::Way;
 
@@ -174,6 +175,9 @@ pub(super) enum Row {
     /// A folder an application asked for of a drag out of the view, which the program builds the
     /// tree of by the places it is given for the files of it.
     Folder(Arc<Folder>),
+    /// A file another pane's program carries, which this view's program reads as it is written
+    /// ([`Stream`]).
+    Relayed(Arc<Stream>),
 }
 
 enum Job {
@@ -314,6 +318,12 @@ impl ViewFiles {
         lock(&self.table).insert(handle.to_owned(), Row::Given(source));
     }
 
+    /// `handle` names a file another pane's program is writing, which this view's program reads as
+    /// it is written (see [`Stream`]). To be called before the handle is told to the page.
+    pub fn keep_relayed(&self, handle: &str, stream: Arc<Stream>) {
+        lock(&self.table).insert(handle.to_owned(), Row::Relayed(stream));
+    }
+
     /// `handle` names the place `target` the person chose in the Save panel. To be called before
     /// the handle is told to the page.
     pub fn keep_save(&self, handle: &str, target: PathBuf) {
@@ -344,7 +354,7 @@ impl ViewFiles {
         match lock(&self.table).get(handle)? {
             Row::Save(place) => place.landing.clone(),
             Row::Folder(folder) => Some(folder.landing()),
-            Row::Given(_) => None,
+            Row::Given(_) | Row::Relayed(_) => None,
         }
     }
 
@@ -440,7 +450,7 @@ impl ViewFiles {
     pub fn given(&self, handle: &str) -> Option<GivenFile> {
         match lock(&self.table).get(handle)? {
             Row::Given(source) => Some(source.clone()),
-            Row::Save(_) | Row::Folder(_) => None,
+            Row::Save(_) | Row::Folder(_) | Row::Relayed(_) => None,
         }
     }
 
@@ -827,13 +837,13 @@ impl Worker {
                     offset,
                     length,
                 } => {
-                    let source = match lock(&self.table).get(&handle) {
-                        Some(Row::Given(source)) => Some(source.clone()),
-                        _ => None,
+                    let row = lock(&self.table).get(&handle).cloned();
+                    let result = match row {
+                        Some(Row::Given(source)) => read_range(&source, offset, length),
+                        // The pane that parks a read of such a file asks the stream first.
+                        Some(Row::Relayed(stream)) => stream.read(offset, length),
+                        _ => Err(FileError::Gone),
                     };
-                    let result = source.map_or(Err(FileError::Gone), |source| {
-                        read_range(&source, offset, length)
-                    });
                     self.outcomes.file_read(read, result);
                 }
                 Job::Write {
@@ -897,7 +907,7 @@ impl Worker {
         match lock(&self.table).get(handle)? {
             Row::Save(place) => place.landing.clone(),
             Row::Folder(folder) => Some(folder.landing()),
-            Row::Given(_) => None,
+            Row::Given(_) | Row::Relayed(_) => None,
         }
     }
 
@@ -1026,7 +1036,12 @@ impl Worker {
                 Some(child) => child.folder.create_part(handle),
                 None => Part::create(&place.target, handle),
             };
-            parts.insert(handle.to_owned(), part.map_err(write_error)?);
+            let part = part.map_err(write_error)?;
+            // A file that is read as it is written is read by a descriptor of the part.
+            if let Some(stream) = place.landing.as_ref().and_then(|landing| landing.stream()) {
+                stream.begin(part.file.try_clone().map_err(write_error)?);
+            }
+            parts.insert(handle.to_owned(), part);
         }
         let part = parts.get_mut(handle).ok_or(FileError::Io)?;
         // The session writes in order and with no gap; a part that is not where the write is
@@ -1036,11 +1051,16 @@ impl Worker {
         }
         part.file.write_all_at(bytes, offset).map_err(write_error)?;
         part.length = part.length.saturating_add(bytes.len() as u64);
+        let written = part.length;
         let finished = if end { parts.remove(handle) } else { None };
         // The name is given with the parts unlocked: the file is made durable first, which a big file
         // takes a while to be, and the view that ends or the terminal that looks at the place
         // ([`ViewFiles::stop_place`], [`ViewFiles::watch`]) is not to wait for it.
         drop(parts);
+        // What is written is read at once; the end waits for the place to be named.
+        if let Some(stream) = place.landing.as_ref().and_then(|landing| landing.stream()) {
+            stream.advance(written);
+        }
         if let Some(part) = finished {
             place
                 .keep(part, &self.quarantine)
@@ -1104,6 +1124,7 @@ impl Part {
     /// no path again.
     pub(super) fn create_at(path: PathBuf) -> io::Result<Self> {
         let file = fs::OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .custom_flags(libc::O_NOFOLLOW)
@@ -2083,5 +2104,258 @@ mod tests {
         // The handle is in the part's name: two places under one name do not share a part.
         let other = "f".repeat(32);
         assert_ne!(part, part_path(&dir.join(&name), &other).unwrap());
+    }
+
+    // --- A file read by another pane's program as it is written -------------------------------
+
+    use super::super::relay::{Readable, Stream, WINDOW};
+
+    /// A file of `size` bytes that is written by `writer` into `dir/relay/name` and read through
+    /// `reader`'s row for it: the two legs of a file that crosses from one pane to another.
+    struct Crossing {
+        writer: ViewFiles,
+        written: Receiver<Told>,
+        reader: ViewFiles,
+        read: Receiver<Told>,
+        stream: Arc<Stream>,
+        handle: String,
+        relay: PathBuf,
+        ending: Receiver<Ending>,
+        _dir: Dir,
+    }
+
+    fn crossing(name: &str, size: u64) -> Crossing {
+        let dir = Dir::new(name);
+        let relay = dir.join("relay");
+        fs::create_dir_all(&relay).unwrap();
+        let (writer, written, _) = files();
+        let (reader, read, _) = files();
+        let stream = Stream::new(size, Some(relay.clone()), || {});
+        let (sender, ending) = mpsc::channel();
+        let settle = Settle::streamed(Arc::clone(&stream), move |ending| {
+            let _ = sender.send(ending);
+        });
+        let handle = "c0c0".repeat(8);
+        writer.keep_dropped(&handle, relay.join("big.bin"), size, settle);
+        reader.keep_relayed(&handle, Arc::clone(&stream));
+        Crossing {
+            writer,
+            written,
+            reader,
+            read,
+            stream,
+            handle,
+            relay,
+            ending,
+            _dir: dir,
+        }
+    }
+
+    const PIECE_LEN: usize = 1024 * 1024;
+
+    fn piece(n: usize) -> Vec<u8> {
+        (0..PIECE_LEN).map(|i| ((i + n * 7) % 251) as u8).collect()
+    }
+
+    /// A file larger than the window crosses with the two legs overlapping: the reader has the
+    /// first of it while the writer has not sent the last, what is kept is what was not read, and the
+    /// file is deleted once it was read to its end.
+    #[test]
+    fn a_file_larger_than_the_window_is_read_while_it_is_written() {
+        let pieces = usize::try_from(WINDOW).unwrap() / PIECE_LEN + 2;
+        let size = (pieces * PIECE_LEN) as u64;
+        assert!(size > WINDOW, "the file is larger than the window");
+        let cross = crossing("relay-overlap", size);
+        // The writer has sent three pieces and is not done.
+        for n in 0..3 {
+            cross.writer.write(
+                n as u32,
+                &cross.handle,
+                (n * PIECE_LEN) as u64,
+                piece(n),
+                false,
+            );
+            assert_eq!(told(&cross.written), Told::Written(n as u32, Ok(())));
+        }
+        assert!(!cross.stream.is_whole(), "the writer is not done");
+        assert_eq!(cross.stream.unread(), 3 * PIECE_LEN as u64);
+        // The reader has the first two while the writer has the rest to send.
+        cross.reader.read(1, &cross.handle, 0, PIECE_LEN as u64);
+        assert_eq!(told(&cross.read), Told::Read(1, Ok(piece(0))));
+        cross
+            .reader
+            .read(2, &cross.handle, PIECE_LEN as u64, PIECE_LEN as u64);
+        assert_eq!(told(&cross.read), Told::Read(2, Ok(piece(1))));
+        assert!(!cross.stream.is_whole(), "read while it is being written");
+        assert_eq!(
+            cross.stream.unread(),
+            PIECE_LEN as u64,
+            "what is kept is what was not read"
+        );
+        // What is not there yet is not given, and is not answered either.
+        assert_eq!(
+            cross
+                .stream
+                .readable(3 * PIECE_LEN as u64, PIECE_LEN as u64),
+            Readable::Later
+        );
+        // The writer goes on; the last piece is the end of the file.
+        for n in 3..pieces {
+            cross.writer.write(
+                n as u32,
+                &cross.handle,
+                (n * PIECE_LEN) as u64,
+                piece(n),
+                n == pieces - 1,
+            );
+            assert_eq!(told(&cross.written), Told::Written(n as u32, Ok(())));
+        }
+        assert_eq!(ended(&cross.ending), Ending::Done);
+        assert!(cross.stream.is_whole());
+        // The rest is read, in the pieces the program asks for: the file is deleted with the last.
+        for n in 2..pieces {
+            let ask = 100 + n as u32;
+            cross
+                .reader
+                .read(ask, &cross.handle, (n * PIECE_LEN) as u64, PIECE_LEN as u64);
+            assert_eq!(told(&cross.read), Told::Read(ask, Ok(piece(n))));
+        }
+        assert!(
+            !cross.relay.exists(),
+            "read to its end, it is no longer kept"
+        );
+        // The end of a file that was read is still its end, and nothing before it is there.
+        cross.reader.read(200, &cross.handle, size, 4096);
+        assert_eq!(told(&cross.read), Told::Read(200, Ok(Vec::new())));
+        cross.reader.read(201, &cross.handle, 0, 4096);
+        assert_eq!(told(&cross.read), Told::Read(201, Err(FileError::Gone)));
+    }
+
+    /// A file is deleted when it has been read from one end to the other, not when its last byte is
+    /// asked for: a program that reads the end of a file first still reads the rest.
+    #[test]
+    fn a_file_whose_end_was_read_first_is_kept_until_it_is_read_in_order() {
+        let cross = crossing("relay-tail-first", 3 * PIECE_LEN as u64);
+        for n in 0..3 {
+            let last = n == 2;
+            cross.writer.write(
+                n as u32,
+                &cross.handle,
+                (n * PIECE_LEN) as u64,
+                piece(n),
+                last,
+            );
+            assert_eq!(told(&cross.written), Told::Written(n as u32, Ok(())));
+        }
+        assert_eq!(ended(&cross.ending), Ending::Done);
+        cross
+            .reader
+            .read(1, &cross.handle, 2 * PIECE_LEN as u64, PIECE_LEN as u64);
+        assert_eq!(told(&cross.read), Told::Read(1, Ok(piece(2))));
+        assert!(cross.relay.exists(), "the end is not the file");
+        for n in 0..2 {
+            cross.reader.read(
+                10 + n as u32,
+                &cross.handle,
+                (n * PIECE_LEN) as u64,
+                PIECE_LEN as u64,
+            );
+            assert_eq!(told(&cross.read), Told::Read(10 + n as u32, Ok(piece(n))));
+        }
+        // Read from its start to its end, in order: nothing is asked for again.
+        cross
+            .reader
+            .read(20, &cross.handle, 2 * PIECE_LEN as u64, PIECE_LEN as u64);
+        assert_eq!(told(&cross.read), Told::Read(20, Ok(piece(2))));
+        assert!(!cross.relay.exists());
+    }
+
+    /// A file's last byte, and the end of it, are told only once the file is whole: a program is not
+    /// told a file has ended that the place then refuses.
+    #[test]
+    fn the_end_of_a_file_waits_for_it_to_be_whole() {
+        let cross = crossing("relay-end", 2 * PIECE_LEN as u64);
+        // Every byte is written; the place is not named yet (the last write has not said `end`).
+        cross.writer.write(1, &cross.handle, 0, piece(0), false);
+        cross
+            .writer
+            .write(2, &cross.handle, PIECE_LEN as u64, piece(1), false);
+        assert_eq!(told(&cross.written), Told::Written(1, Ok(())));
+        assert_eq!(told(&cross.written), Told::Written(2, Ok(())));
+        let size = cross.stream.size();
+        assert_eq!(
+            cross.stream.readable(0, PIECE_LEN as u64),
+            Readable::Now,
+            "what is before the last piece"
+        );
+        assert_eq!(
+            cross.stream.readable(PIECE_LEN as u64, PIECE_LEN as u64),
+            Readable::Later,
+            "the last piece waits"
+        );
+        assert_eq!(cross.stream.readable(size, 1), Readable::Later);
+        // Named now: the whole of it is there.
+        cross.writer.write(3, &cross.handle, size, Vec::new(), true);
+        assert_eq!(told(&cross.written), Told::Written(3, Ok(())));
+        assert_eq!(ended(&cross.ending), Ending::Done);
+        assert_eq!(
+            cross.stream.readable(PIECE_LEN as u64, PIECE_LEN as u64),
+            Readable::Now
+        );
+    }
+
+    /// A file that does not come whole is gone to what read it: the place is given up, or the
+    /// writer ended short.
+    #[test]
+    fn a_file_that_does_not_come_whole_is_gone_to_the_reader() {
+        let cross = crossing("relay-broken", 3 * PIECE_LEN as u64);
+        cross.writer.write(1, &cross.handle, 0, piece(0), false);
+        assert_eq!(told(&cross.written), Told::Written(1, Ok(())));
+        assert_eq!(cross.stream.readable(0, 4096), Readable::Now);
+        // The terminal gives the place up (the source's view ends, the person stops).
+        assert!(
+            cross
+                .writer
+                .stop_place(&cross.handle, Ending::Cancelled)
+                .is_some()
+        );
+        assert_eq!(ended(&cross.ending), Ending::Cancelled);
+        assert_eq!(cross.stream.readable(0, 4096), Readable::Never);
+        cross.reader.read(2, &cross.handle, 0, 4096);
+        assert_eq!(told(&cross.read), Told::Read(2, Err(FileError::Gone)));
+        // And one that is shorter than it said breaks it the same way.
+        let short = crossing("relay-short", 3 * PIECE_LEN as u64);
+        short.writer.write(1, &short.handle, 0, piece(0), true);
+        assert_eq!(told(&short.written), Told::Written(1, Err(FileError::Io)));
+        assert!(matches!(ended(&short.ending), Ending::Failed(_)));
+        assert_eq!(short.stream.readable(0, 4096), Readable::Never);
+    }
+
+    /// The pane that reads is told whenever bytes come, so that it serves the reads it parked.
+    #[test]
+    fn the_reader_is_told_when_bytes_come_and_when_the_file_ends() {
+        let dir = Dir::new("relay-told");
+        let relay = dir.join("relay");
+        fs::create_dir_all(&relay).unwrap();
+        let (writer, written, _) = files();
+        let told_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let count = Arc::clone(&told_count);
+        let stream = Stream::new(4, Some(relay.clone()), move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let settle = Settle::streamed(Arc::clone(&stream), |_| {});
+        let handle = "d1d1".repeat(8);
+        writer.keep_dropped(&handle, relay.join("f"), 4, settle);
+        writer.write(1, &handle, 0, b"ab".to_vec(), false);
+        assert_eq!(told(&written), Told::Written(1, Ok(())));
+        let after_first = told_count.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(after_first >= 1, "told that bytes came");
+        writer.write(2, &handle, 2, b"cd".to_vec(), true);
+        assert_eq!(told(&written), Told::Written(2, Ok(())));
+        assert!(
+            told_count.load(std::sync::atomic::Ordering::SeqCst) > after_first,
+            "told that it is whole"
+        );
+        assert!(stream.is_whole());
     }
 }

@@ -14,7 +14,7 @@ of every installed copy. A version without a section is not released.
 
 ### Added
 
-- **Drag files from one program pane to another.** A pane whose program takes files takes what you drag out of another: on one machine it moves them (⌥ copies), and across machines it copies. Dropping on the pane you dragged from does nothing, and the pane you dropped on takes the keyboard.
+- **Drag files from one program pane to another.** A pane whose program takes files takes what you drag out of another: on one machine it moves them (⌥ copies), and across machines it copies, a large file arriving while it is still being sent. Dropping on the pane you dragged from does nothing, and the pane you dropped on takes the keyboard.
 
 ### Changed
 

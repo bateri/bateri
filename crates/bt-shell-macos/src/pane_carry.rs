@@ -9,8 +9,10 @@
 //! source's program, so that the target's program may take it where it is. **Every file has a
 //! handle all the same**, and the target reads the bytes by it where it does not take the path:
 //! the first read asks the pane that carried the file for it, as an application's ask is answered
-//! ([`TerminalPane::deliver_to_pane`]), into a folder of the terminal's own, and the read waits for
-//! the file to be whole there; later reads are the file's, as any file the person gave.
+//! ([`TerminalPane::deliver_to_pane`]), into a folder of the terminal's own, and **the target reads
+//! it as it is written** ([`Stream`]: a read waits for the bytes it asks for, not for the file to
+//! be whole, and the end of the file waits for the source to be done). The file is deleted once it
+//! was read to its end, or when the target lets go of it (its view ends).
 //!
 //! The page that took the files **takes the keyboard** as it takes them (the drag kept it in the
 //! pane it began in): what the person types next is for the pane the files went to.
@@ -18,6 +20,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bt_core::pencere::{FileError, FileGrant, StageError};
@@ -27,7 +31,8 @@ use bt_shell_common::native_view::pane_carry::{
     LEND_WAIT, Lends, Lent, Machine, TerminalWay, Way, same_machine, terminal_way, way,
 };
 use bt_shell_common::native_view::{
-    Carry, Ending, FileEntry, FileSource, GivenFile, Point as PagePoint, dropped_names,
+    Carry, Ending, FileEntry, FileSource, Point as PagePoint, Readable, Settle, Stream,
+    dropped_names,
 };
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::{MainThreadMarker, MainThreadOnly as _};
@@ -81,10 +86,18 @@ enum Waiting {
 enum FetchState {
     /// Nobody has read it yet: the pane that carried it has not been asked.
     Idle,
-    /// The pane that carried it is writing it; what the program asked meanwhile waits.
-    Fetching(Vec<Waiting>),
-    /// The file is whole, in a folder of the terminal's: reads are the file's.
-    Ready,
+    /// The pane that carried it is writing it, and what is written is read as it comes. A read of
+    /// bytes that are not there yet waits in `waiting` and is answered when they are (a transfer
+    /// through a pipe waits for them on its own thread).
+    Fetching {
+        stream: Arc<Stream>,
+        /// The place the carrying pane's program writes to, which is given up if the file is let go.
+        place: Option<String>,
+        waiting: Vec<Waiting>,
+    },
+    /// The file is whole, in a folder of the terminal's: reads are the file's, and it is kept until
+    /// it is read to its end.
+    Ready(Arc<Stream>),
     /// It will not come.
     Failed,
 }
@@ -438,28 +451,49 @@ impl TerminalPane {
     /// written lets go of its own when it is whole ([`Self::fetch_ended`]).
     pub(crate) fn carried_ended(&self) {
         let id = self.id();
-        let idle: Vec<(u64, u64)> = CARRIED.with_borrow_mut(|carried| {
-            let mut idle = Vec::new();
-            carried.retain(|(pane, _), fetch| {
-                if *pane != id {
-                    return true;
-                }
-                match fetch.state {
-                    FetchState::Idle => {
-                        idle.push((fetch.source, fetch.drag));
-                        false
+        let (idle, fetching, ready): (Vec<_>, Vec<_>, Vec<_>) =
+            CARRIED.with_borrow_mut(|carried| {
+                let (mut idle, mut fetching, mut ready) = (Vec::new(), Vec::new(), Vec::new());
+                carried.retain(|(pane, _), fetch| {
+                    if *pane != id {
+                        return true;
                     }
-                    FetchState::Fetching(_) => true,
-                    FetchState::Ready | FetchState::Failed => false,
-                }
+                    match &fetch.state {
+                        FetchState::Idle => idle.push((fetch.source, fetch.drag)),
+                        FetchState::Fetching { stream, place, .. } => fetching.push((
+                            fetch.source,
+                            fetch.drag,
+                            place.clone(),
+                            Arc::clone(stream),
+                        )),
+                        FetchState::Ready(stream) => ready.push(Arc::clone(stream)),
+                        FetchState::Failed => {}
+                    }
+                    false
+                });
+                (idle, fetching, ready)
             });
-            idle
-        });
+        // What was not read to its end is no longer wanted: it is deleted, not kept until the
+        // pane it came from ends.
+        for stream in ready {
+            stream.delete();
+        }
         let lookup = self.lookup();
         for (source, drag) in idle {
             if let Some(carrier) = lookup(self.mtm(), source) {
                 let_go(&carrier, drag);
             }
+        }
+        // A file that is on its way is given up: the program that writes it is told it is not
+        // wanted, and what it wrote is thrown away.
+        for (source, drag, place, stream) in fetching {
+            if let Some(carrier) = lookup(self.mtm(), source) {
+                if let Some(place) = place {
+                    carrier.give_up_delivery(&place);
+                }
+                let_go(&carrier, drag);
+            }
+            stream.delete();
         }
     }
 
@@ -498,6 +532,7 @@ impl TerminalPane {
                 source: u64,
                 drag: u64,
                 index: usize,
+                ask: Waiting,
             },
             Fail(Waiting),
         }
@@ -506,20 +541,29 @@ impl TerminalPane {
                 return Next::Fail(ask);
             };
             match &mut fetch.state {
-                FetchState::Ready => Next::Serve(ask),
+                FetchState::Ready(_) => Next::Serve(ask),
                 FetchState::Failed => Next::Fail(ask),
-                FetchState::Fetching(waiting) => {
-                    waiting.push(ask);
-                    Next::Wait
-                }
-                FetchState::Idle => {
-                    fetch.state = FetchState::Fetching(vec![ask]);
-                    Next::Start {
-                        source: fetch.source,
-                        drag: fetch.drag,
-                        index: fetch.index,
-                    }
-                }
+                FetchState::Fetching {
+                    stream, waiting, ..
+                } => match &ask {
+                    Waiting::Read { offset, length, .. } => match stream.readable(*offset, *length)
+                    {
+                        Readable::Now => Next::Serve(ask),
+                        Readable::Later => {
+                            waiting.push(ask);
+                            Next::Wait
+                        }
+                        Readable::Never => Next::Fail(ask),
+                    },
+                    // A transfer through a pipe waits for the bytes on a thread of its own.
+                    Waiting::Stage { .. } => Next::Serve(ask),
+                },
+                FetchState::Idle => Next::Start {
+                    source: fetch.source,
+                    drag: fetch.drag,
+                    index: fetch.index,
+                    ask,
+                },
             }
         });
         match next {
@@ -530,7 +574,13 @@ impl TerminalPane {
                 source,
                 drag,
                 index,
-            } => self.start_fetch(handle, source, drag, index),
+                ask,
+            } => {
+                // The first thing asked of it asks the pane that carried it; the file is then
+                // being fetched (or will not come), and the ask is looked at again.
+                self.start_fetch(handle, source, drag, index);
+                self.carried_ask(handle, ask);
+            }
         }
     }
 
@@ -567,11 +617,12 @@ impl TerminalPane {
     }
 
     /// Asks the pane `source` for the file `index` of the drag `drag`, to be written in a folder
-    /// of the terminal's own; [`Self::fetch_ended`] is told how it ended.
+    /// of the terminal's own and read here as it is written; [`Self::fetch_ended`] is told how it
+    /// ended, and [`Self::fetch_progress`] whenever bytes came.
     fn start_fetch(&self, handle: &str, source: u64, drag: u64, index: usize) {
         let lookup = self.lookup();
         let carrier = lookup(self.mtm(), source);
-        let landing = carrier.as_ref().and_then(|carrier| {
+        let place = carrier.as_ref().and_then(|carrier| {
             let wanted = carrier
                 .finder_drops()
                 .borrow()
@@ -580,66 +631,133 @@ impl TerminalPane {
                 .ok()?;
             let dir = relay_root()?.join(format!("{}", fresh_number()));
             std::fs::create_dir_all(&dir).ok()?;
-            Some(dir.join(wanted.name))
+            Some((dir, wanted))
         });
-        let (Some(carrier), Some(landing)) = (carrier, landing) else {
-            self.fetch_ended(handle, &Ending::Failed("It did not come.".to_owned()), None);
+        let (Some(carrier), Some((dir, wanted)), Some(files)) = (carrier, place, self.view_files())
+        else {
+            self.fetch_ended(handle, &Ending::Failed("It did not come.".to_owned()));
             return;
         };
-        let (id, handle) = (self.id(), handle.to_owned());
-        let at = landing.clone();
-        carrier.deliver_to_pane(drag, index, landing, move |ending| {
+        let (id, key) = (self.id(), handle.to_owned());
+        let queued = Arc::new(AtomicBool::new(false));
+        let told = {
+            let (key, queued) = (key.clone(), Arc::clone(&queued));
+            move || {
+                // Bytes come in pieces, and one look at what waits serves them all.
+                if queued.swap(true, Ordering::AcqRel) {
+                    return;
+                }
+                let (key, queued) = (key.clone(), Arc::clone(&queued));
+                DispatchQueue::main().exec_async(move || {
+                    queued.store(false, Ordering::Release);
+                    // audit: a block running on the main queue is by definition on the main thread.
+                    let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
+                    if let Some(pane) = lookup(mtm, id) {
+                        pane.fetch_progress(&key);
+                    }
+                });
+            }
+        };
+        let stream = Stream::new(wanted.size, Some(dir.clone()), told);
+        files.keep_relayed(handle, Arc::clone(&stream));
+        let settle = Settle::streamed(Arc::clone(&stream), move |ending| {
             DispatchQueue::main().exec_async(move || {
                 // audit: a block running on the main queue is by definition on the main thread.
                 let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
                 if let Some(pane) = lookup(mtm, id) {
-                    pane.fetch_ended(&handle, &ending, Some(at));
+                    pane.fetch_ended(&key, &ending);
                 }
             });
         });
+        let place = carrier.deliver_to_pane(drag, index, dir.join(wanted.name), settle);
+        CARRIED.with_borrow_mut(|carried| {
+            if let Some(fetch) = carried.get_mut(&(self.id(), handle.to_owned()))
+                && matches!(fetch.state, FetchState::Idle)
+            {
+                fetch.state = FetchState::Fetching {
+                    stream,
+                    place,
+                    waiting: Vec::new(),
+                };
+            }
+        });
     }
 
-    /// The pane that carried the file `handle` stands for has written it, or has not: the reads
-    /// that waited are served from the whole file, or answered as a file that is gone.
-    fn fetch_ended(&self, handle: &str, ending: &Ending, landing: Option<PathBuf>) {
-        let given = (*ending == Ending::Done)
-            .then(|| landing.as_deref().and_then(|path| GivenFile::of(path).ok()))
-            .flatten();
-        let key = (self.id(), handle.to_owned());
-        let (waiting, held) = CARRIED.with_borrow_mut(|carried| {
-            let Some(fetch) = carried.get_mut(&key) else {
-                return (Vec::new(), None);
+    /// Bytes of the file `handle` stands for have come, or it has ended: the reads that waited for
+    /// bytes that are there now are answered.
+    fn fetch_progress(&self, handle: &str) {
+        let (serve, fail) = CARRIED.with_borrow_mut(|carried| {
+            let mut serve = Vec::new();
+            let mut fail = Vec::new();
+            let Some(fetch) = carried.get_mut(&(self.id(), handle.to_owned())) else {
+                return (serve, fail);
             };
-            let waiting = match std::mem::replace(
-                &mut fetch.state,
-                if given.is_some() {
-                    FetchState::Ready
-                } else {
-                    FetchState::Failed
-                },
-            ) {
-                FetchState::Fetching(waiting) => waiting,
-                _ => Vec::new(),
+            let FetchState::Fetching {
+                stream, waiting, ..
+            } = &mut fetch.state
+            else {
+                return (serve, fail);
             };
-            (waiting, Some((fetch.source, fetch.drag)))
+            for ask in std::mem::take(waiting) {
+                let readable = match &ask {
+                    Waiting::Read { offset, length, .. } => stream.readable(*offset, *length),
+                    Waiting::Stage { .. } => Readable::Now,
+                };
+                match readable {
+                    Readable::Now => serve.push(ask),
+                    Readable::Later => waiting.push(ask),
+                    Readable::Never => fail.push(ask),
+                }
+            }
+            (serve, fail)
         });
+        for ask in serve {
+            self.carried_serve(handle, ask);
+        }
+        for ask in &fail {
+            self.carried_failed(ask);
+        }
+    }
+
+    /// The pane that carried the file `handle` stands for has written it, or has not: what waited
+    /// is answered from the whole file, or as of a file that is gone.
+    fn fetch_ended(&self, handle: &str, ending: &Ending) {
+        let whole = *ending == Ending::Done;
+        let key = (self.id(), handle.to_owned());
+        let (waiting, held, lost) = CARRIED.with_borrow_mut(|carried| {
+            let Some(fetch) = carried.get_mut(&key) else {
+                return (Vec::new(), None, None);
+            };
+            let (waiting, stream) = match std::mem::replace(&mut fetch.state, FetchState::Failed) {
+                FetchState::Fetching {
+                    stream, waiting, ..
+                } => (waiting, Some(stream)),
+                _ => (Vec::new(), None),
+            };
+            let lost = match stream {
+                Some(stream) if whole => {
+                    fetch.state = FetchState::Ready(stream);
+                    None
+                }
+                other => other,
+            };
+            (waiting, Some((fetch.source, fetch.drag)), lost)
+        });
+        // What did not come whole is not kept.
+        if let Some(stream) = lost {
+            stream.delete();
+        }
         // The pane that carried it no longer has to keep the drag for this file.
         if let Some((source, drag)) = held
             && let Some(carrier) = (self.lookup())(self.mtm(), source)
         {
             let_go(&carrier, drag);
         }
-        match (given, self.view_files()) {
-            (Some(given), Some(files)) => {
-                files.keep_given(handle, given);
-                for ask in waiting {
-                    self.carried_serve(handle, ask);
-                }
-            }
-            _ => {
-                for ask in &waiting {
-                    self.carried_failed(ask);
-                }
+        for ask in waiting {
+            if whole {
+                self.carried_serve(handle, ask);
+            } else {
+                self.carried_failed(&ask);
             }
         }
     }
@@ -776,25 +894,21 @@ impl TerminalPane {
             }
             let landing = dir.join(&name);
             let at = landing.clone();
-            origin
-                .pane
-                .deliver_to_pane(drag, index, landing, move |ending| {
-                    DispatchQueue::main().exec_async(move || {
-                        // audit: a block running on the main queue is by definition on the main thread.
-                        let mtm =
-                            MainThreadMarker::new().expect("the main queue is the main thread");
-                        if let Some(pane) = lookup(mtm, id) {
-                            let result = match ending {
-                                Ending::Done => Ok(at),
-                                Ending::Failed(reason) => Err(reason),
-                                Ending::Cancelled => {
-                                    Err("The pane it came from closed.".to_owned())
-                                }
-                            };
-                            pane.gathered(number, &name, result);
-                        }
-                    });
+            let settle = Settle::new(move |ending| {
+                DispatchQueue::main().exec_async(move || {
+                    // audit: a block running on the main queue is by definition on the main thread.
+                    let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
+                    if let Some(pane) = lookup(mtm, id) {
+                        let result = match ending {
+                            Ending::Done => Ok(at),
+                            Ending::Failed(reason) => Err(reason),
+                            Ending::Cancelled => Err("The pane it came from closed.".to_owned()),
+                        };
+                        pane.gathered(number, &name, result);
+                    }
                 });
+            });
+            origin.pane.deliver_to_pane(drag, index, landing, settle);
         }
         true
     }
@@ -1120,5 +1234,29 @@ mod tests {
         let body = &source[at..at + source[at..].find("\n    }\n").expect("its end")];
         assert!(body.contains("FileError::Gone"), "{body}");
         assert!(body.contains("StageError::Gone"), "{body}");
+    }
+
+    /// A file another pane carries is read as it is written, not once it is whole: a read of bytes
+    /// that are not there yet waits (and only those), the end waits for the source to be done, and
+    /// what was not read to its end is deleted when the reading pane lets go.
+    #[test]
+    fn a_carried_file_is_read_as_it_is_written() {
+        let source = include_str!("pane_carry.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let body = |name: &str| {
+            let at = source.find(name).unwrap_or_else(|| panic!("{name}"));
+            &source[at..at + source[at..].find("\n    }\n").expect("its end")]
+        };
+        let start = body("fn start_fetch(");
+        assert!(start.contains("keep_relayed("), "{start}");
+        assert!(start.contains("Settle::streamed("), "{start}");
+        let ask = body("fn carried_ask(");
+        assert!(
+            ask.contains("Readable::Later") && ask.contains("waiting.push(ask)"),
+            "{ask}"
+        );
+        let ended = body("pub(crate) fn carried_ended(");
+        assert!(ended.contains("stream.delete()"), "{ended}");
+        assert!(ended.contains("give_up_delivery("), "{ended}");
     }
 }

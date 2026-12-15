@@ -712,30 +712,31 @@ impl TerminalPane {
     /// A pane of the terminal that the drag `drag` was let go on reads the file `index` of it, which
     /// the program of this pane (the one that carried it) writes to `landing`: the same place an
     /// application's ask makes ([`Self::deliver_dropped`]), with the page told the asker is a pane
-    /// of this application (it shows no transfer of its own), and `end` called exactly once, on
-    /// whichever thread it comes, with how the place ended. A folder is a place its program builds
-    /// the tree in (§8.12), as for an application.
+    /// of this application (it shows no transfer of its own), and `settle` ended exactly once, on
+    /// whichever thread it comes, with how the place ended (a [`Settle::streamed`] promise tells
+    /// the pane that reads what is written as it comes). A folder is a place its program builds
+    /// the tree in (§8.12), as for an application. The handle of the place, where it was made:
+    /// what [`give_up_place`] gives up.
     pub(crate) fn deliver_to_pane(
         &self,
         drag: u64,
         index: usize,
         landing: PathBuf,
-        end: impl FnOnce(Ending) + Send + 'static,
-    ) {
-        let settle = Settle::new(end);
+        settle: Settle,
+    ) -> Option<String> {
         let asked = self.finder_drops().borrow_mut().drags.ask(drag, index);
         let wanted = match asked {
             Ok(wanted) => wanted,
             Err(refusal) => {
                 settle.end(Ending::Failed(refusal.reason().to_owned()));
-                return;
+                return None;
             }
         };
         let (Some(session), Some(files)) = (self.session(), self.view_files()) else {
             settle.end(Ending::Failed(
                 "The view that carried the file has ended.".to_owned(),
             ));
-            return;
+            return None;
         };
         let written = landing
             .file_name()
@@ -766,13 +767,22 @@ impl TerminalPane {
                 heard.set(true);
             }) && heard.get()
         };
-        let Some(handle) = handle else {
-            return;
-        };
+        let handle = handle?;
         if told {
-            self.watch_delivery(handle, 0);
+            self.watch_delivery(handle.clone(), 0);
+            Some(handle)
         } else {
             give_up_place(session, &files, &handle, Ending::Cancelled);
+            None
+        }
+    }
+
+    /// The place `handle` names, which a pane's read of a file asked this pane's program to write, is
+    /// given up (the pane that reads let go of the file): the program is told it is no longer
+    /// wanted and what it wrote is thrown away.
+    pub(crate) fn give_up_delivery(&self, handle: &str) {
+        if let (Some(session), Some(files)) = (self.session(), self.view_files()) {
+            give_up_place(session, &files, handle, Ending::Cancelled);
         }
     }
 
