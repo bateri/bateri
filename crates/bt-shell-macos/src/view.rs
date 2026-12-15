@@ -2533,7 +2533,6 @@ define_class!(
             _at: NSPoint,
             operation: NSDragOperation,
         ) {
-            crate::drag_board::note_drag();
             if let Some(pane) = self.pane() {
                 pane.finder_drag_ended(session, operation);
             }

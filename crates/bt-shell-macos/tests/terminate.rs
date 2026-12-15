@@ -18,12 +18,14 @@
 //! The quit comes three ways, each its own child: `terminate:` as the menu's ⌘Q sends it; the
 //! Apple Event macOS sends at log out, restart and shutdown (and `osascript … quit` sends), which
 //! the child sends to itself and AppKit's own handler turns into the same `terminate:`; and that
-//! event after a drag of ours that ended with no drop. AppKit resolves the promises of the
-//! pasteboards the process owns before `applicationWillTerminate:`, and a file promise whose
-//! delegate the pane had let go of makes that raise (`-[NSPasteboardItem setString:forType:]`
-//! with nothing): the quit ended there and `applicationWillTerminate:` never ran. The child lets
-//! go of it where `applicationShouldTerminate:` says "now", as the application does
-//! (`drag_board`), and the parent holds it to the same three lines whichever way the quit came.
+//! event with a file promise on a pasteboard whose pane has let go of it, as a drag of ours that
+//! ended with no drop leaves it. AppKit resolves the promises of the pasteboards the process owns
+//! (the named and the unique ones alike) before `applicationWillTerminate:`, and a provider without
+//! its delegate makes that raise (`-[NSPasteboardItem setString:forType:]` with nothing): the quit
+//! ended there and `applicationWillTerminate:` never ran. The application keeps the delegates it
+//! lets go of (`promise::Kept`), and the parent holds the child to the same three lines whichever
+//! way the quit came. The pasteboard is a unique one of the child's own: a test never writes
+//! the person's drag pasteboard, which is theirs while they drag.
 //!
 //! Its own `main` (`harness = false`): AppKit wants the main thread, and `terminate:` ends the
 //! process — so the application runs in a child of this test (the same executable, told by an
@@ -34,23 +36,16 @@ use std::io::Write as _;
 use std::process::Command;
 use std::time::Duration;
 
-use block2::DynBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
-use objc2::{
-    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
-};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply, NSBackingStoreType, NSFilePromiseProvider,
-    NSFilePromiseProviderDelegate, NSPasteboard, NSPasteboardNameDrag, NSPasteboardWriting,
-    NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSApplicationTerminateReply, NSBackingStoreType, NSPasteboard, NSWindow, NSWindowDelegate,
+    NSWindowStyleMask,
 };
-use objc2_foundation::{
-    NSArray, NSError, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
-    NSString, NSURL,
-};
+use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
 
 /// The environment variable that makes the executable the child that quits, and says how.
 const CHILD: &str = "BT_TERMINATE_TEST_CHILD";
@@ -59,8 +54,7 @@ const CHILD: &str = "BT_TERMINATE_TEST_CHILD";
 const MENU: &str = "menu";
 /// The Apple Event the system sends, as the child sends it to itself.
 const EVENT: &str = "event";
-/// The same, after a drag of ours left a file promise without its delegate on the drag
-/// pasteboard.
+/// The same, with a file promise on a pasteboard whose pane has let go of it.
 const EVENT_AFTER_DRAG: &str = "event-after-drag";
 
 /// What the child says, a line each, in the order AppKit makes it happen.
@@ -77,55 +71,18 @@ fn say(line: &str) {
     let _ = out.flush();
 }
 
-define_class!(
-    // SAFETY: NSObject subclassing has no requirements; `Sink` does not implement `Drop`.
-    #[unsafe(super(NSObject))]
-    #[name = "BateriTerminateSink"]
-    struct Sink;
+thread_local! {
+    /// The child's pasteboard of its own, which lives to the end of the quit.
+    static BOARD: std::cell::RefCell<Option<Retained<NSPasteboard>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
-    unsafe impl NSObjectProtocol for Sink {}
-
-    unsafe impl NSFilePromiseProviderDelegate for Sink {
-        #[unsafe(method_id(filePromiseProvider:fileNameForType:))]
-        fn file_name(
-            &self,
-            _provider: &NSFilePromiseProvider,
-            _file_type: &NSString,
-        ) -> Retained<NSString> {
-            NSString::from_str("promised.txt")
-        }
-
-        #[unsafe(method(filePromiseProvider:writePromiseToURL:completionHandler:))]
-        fn write_promise(
-            &self,
-            _provider: &NSFilePromiseProvider,
-            _url: &NSURL,
-            completion_handler: &DynBlock<dyn Fn(*mut NSError)>,
-        ) {
-            completion_handler.call((std::ptr::null_mut(),));
-        }
-    }
-);
-
-/// What a drag of ours that ended with no drop leaves: a file promise on the drag pasteboard whose
-/// delegate (the provider holds it weakly) the pane has let go of, noted as ours.
-fn leave_a_promise_without_its_delegate() {
-    // SAFETY: a constant name AppKit exposes, lives for the whole process.
-    let board = NSPasteboard::pasteboardWithName(unsafe { NSPasteboardNameDrag });
-    board.clearContents();
-    let provider = {
-        let delegate: Retained<Sink> = unsafe { msg_send![Sink::alloc(), init] };
-        NSFilePromiseProvider::initWithFileType_delegate(
-            NSFilePromiseProvider::alloc(),
-            &NSString::from_str("public.plain-text"),
-            ProtocolObject::from_ref(&*delegate),
-        )
-        // The delegate is dropped here.
-    };
-    let writer: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
-        ProtocolObject::from_retained(provider);
-    assert!(board.writeObjects(&NSArray::from_retained_slice(&[writer])));
-    bt_shell_macos::drag_board_noted();
+/// A file promise whose pane has let go of its delegate (the provider holds it weakly), on a unique
+/// pasteboard: what a drag of ours that ended with no drop leaves on the drag one.
+fn leave_a_promise_the_pane_let_go_of() {
+    let board = NSPasteboard::pasteboardWithUniqueName();
+    bt_shell_macos::promise_let_go_on(&board);
+    BOARD.with_borrow_mut(|held| *held = Some(board));
 }
 
 /// The quit event of the system (`aevt`/`quit`) sent to this process, which AppKit's handler for
@@ -199,7 +156,7 @@ define_class!(
             say(LAUNCHED);
             let how = std::env::var(CHILD).unwrap_or_default();
             if how == EVENT_AFTER_DRAG {
-                leave_a_promise_without_its_delegate();
+                leave_a_promise_the_pane_let_go_of();
             }
             // The quit comes from the run loop, as a menu item's does.
             let when = DispatchTime::try_from(Duration::from_millis(200)).expect("a short delay");
@@ -215,14 +172,19 @@ define_class!(
 
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
-            // Where the application's own says "now" (`AppDelegate::should_terminate`).
-            bt_shell_macos::drag_board_released_for_quit();
             NSApplicationTerminateReply::TerminateNow
         }
 
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _n: &NSNotification) {
             say(WILL_TERMINATE);
+            // A unique pasteboard is the pasteboard server's till it is let go of.
+            BOARD.with_borrow_mut(|held| {
+                if let Some(board) = held.take() {
+                    // SAFETY: `releaseGlobally` takes nothing and the board is not used after.
+                    let _: () = unsafe { msg_send![&*board, releaseGlobally] };
+                }
+            });
         }
     }
 

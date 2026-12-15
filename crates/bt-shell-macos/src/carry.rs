@@ -288,7 +288,7 @@ pub(crate) struct Writers {
     /// The promises' delegates, which the providers hold weakly: the pane keeps them until the
     /// application asks for the files or the drag ends with no drop
     /// ([`TerminalPane::carry_promised`]).
-    pub(crate) delegates: Vec<Retained<FilePromise>>,
+    pub(crate) delegates: Vec<crate::promise::Kept>,
 }
 
 /// The writers of `offer` for `carry`, whose drag is the pane's drag `drag`: a promise for each
@@ -326,7 +326,7 @@ pub(crate) fn writers(
                 let provider =
                     CarryProvider::new(&identifier, &delegate, (number == 0).then_some(kind));
                 writers.items.push(ProtocolObject::from_retained(provider));
-                writers.delegates.push(delegate);
+                writers.delegates.push(crate::promise::Kept::new(delegate));
             }
         }
         Offer::Words { .. } | Offer::Terminal => {
@@ -409,7 +409,6 @@ define_class!(
             operation: NSDragOperation,
         ) {
             let done = operation != NSDragOperation::None;
-            crate::drag_board::note_drag();
             // A drag out of a window behind another application's leaves that application in
             // front, dropped or not: where the press activated bateri anyway (the window server
             // shows it as the drag ends), the front goes back to where the person was — the
@@ -593,7 +592,6 @@ pub(crate) fn begin(pane: &TerminalPane, out: &CarryOut, look: Look) -> bool {
         ProtocolObject::from_ref(&*source),
     );
     pane.carry_promised(&session, made.delegates);
-    crate::drag_board::note_drag();
     session.setAnimatesToStartingPositionsOnCancelOrFail(false);
     true
 }

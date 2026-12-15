@@ -56,7 +56,6 @@ mod carry;
 mod clipboard;
 mod context_menu;
 mod dev_fault;
-mod drag_board;
 pub mod embed;
 pub mod feel;
 mod footer;
@@ -139,18 +138,12 @@ pub use bt_gpu::GpuError;
 /// work. Re-exported here so the binary gains no new crate edge.
 pub use bt_shell_common::ssh_route::askpass_main as askpass;
 
-/// A drag of ours has written the drag pasteboard ([`drag_board`]'s doc): what the quit then lets
-/// go of. Only for `tests/terminate.rs`, which writes a file promise of its own and quits.
+/// Writes a file promise on `board` whose pane has let go of it, as a drag that ended with no drop
+/// leaves it on the drag pasteboard (`promise::Kept`'s doc): what a quit must survive. Only for
+/// `tests/terminate.rs`, which gives it a pasteboard of its own and quits.
 #[doc(hidden)]
-pub fn drag_board_noted() {
-    drag_board::note_drag();
-}
-
-/// What `applicationShouldTerminate:` does where the quit is certain: the drag pasteboard is let
-/// go of if it is still ours. Only for `tests/terminate.rs`.
-#[doc(hidden)]
-pub fn drag_board_released_for_quit() {
-    drag_board::release_for_quit();
+pub fn promise_let_go_on(board: &objc2_app_kit::NSPasteboard) {
+    promise::let_go_on(board);
 }
 
 /// Builds the settings window without showing it, lays out every page with the default settings

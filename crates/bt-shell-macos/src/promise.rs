@@ -32,7 +32,9 @@
 //!    written is left where Finder looks. The item's end finishes the promise
 //!    ([`TerminalPane::finder_finished`]).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -177,6 +179,9 @@ pub(crate) struct PromiseIvars {
     queue: Retained<NSOperationQueue>,
     /// Whether Finder asked for the file: the pane stops keeping the delegate.
     asked: AtomicBool,
+    /// Whether the pane has let the promise go ([`Kept`]): what is asked of it from then on is
+    /// cancelled.
+    retired: AtomicBool,
 }
 
 define_class!(
@@ -214,6 +219,12 @@ define_class!(
         ) {
             let promised = Promised(Some(completion_handler.copy()));
             let ivars = self.ivars();
+            if ivars.retired.load(Ordering::Acquire) {
+                // The pane has let the promise go (nobody was to ask any more): an application that
+                // asks now is told it was cancelled, as it is where the pane itself is gone.
+                promised.cancel();
+                return;
+            }
             ivars.asked.store(true, Ordering::Release);
             let Some(landing) = url.to_file_path() else {
                 promised.finish(Err("The destination is not a folder on this Mac.".into()));
@@ -302,6 +313,7 @@ impl FilePromise {
             name,
             queue,
             asked: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         });
         // SAFETY: NSObject's `init` takes no arguments and the ivars are set.
         unsafe { msg_send![super(this), init] }
@@ -310,6 +322,88 @@ impl FilePromise {
     fn asked(&self) -> bool {
         self.ivars().asked.load(Ordering::Acquire)
     }
+
+    /// The pane lets the promise go: what is asked of it after is cancelled ([`Kept`]).
+    fn retire(&self) {
+        self.ivars().retired.store(true, Ordering::Release);
+    }
+}
+
+thread_local! {
+    /// The delegates the panes have let go of that the drag pasteboard may still hold the providers
+    /// of: kept until the next drag of ours is begun, which writes the pasteboard over ([`Kept`]).
+    static LEFT: RefCell<Vec<Retained<FilePromise>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A promise's delegate as a pane keeps it. The provider holds its delegate **weakly** and stays on
+/// the drag pasteboard after the drag, which a finished drag does not clear: where the pane lets the
+/// delegate go (the drag ended with no drop, a terminal took it, Finder has asked, the pane closed)
+/// the provider is left without one. AppKit resolves the promises of every pasteboard the process
+/// owns when it quits, before `applicationWillTerminate:`, and a provider without a delegate has no
+/// file name to give: `-[NSPasteboardItem setString:forType:]` is handed nothing and raises out of
+/// `terminate:`, which ends the quit with `AppDelegate::shutdown` never run (the session not saved,
+/// the quit not marked clean). So a delegate the pane lets go of is **retired** (an application that
+/// asks for the file after is told it was cancelled) and kept, small as it is, until the next drag of
+/// ours writes the pasteboard over ([`next_drag`]): the provider is never without one. The pasteboard
+/// is not touched, and not the person's to be cleared at a quit.
+pub(crate) struct Kept(Option<Retained<FilePromise>>);
+
+impl Kept {
+    pub(crate) fn new(delegate: Retained<FilePromise>) -> Self {
+        Self(Some(delegate))
+    }
+}
+
+impl Deref for Kept {
+    type Target = FilePromise;
+
+    fn deref(&self) -> &FilePromise {
+        self.0.as_deref().expect("kept until it is dropped")
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(delegate) = self.0.take() {
+            delegate.retire();
+            // Not a thread whose locals are gone: the delegate is let go with them then, and that
+            // is at the end of the process.
+            let _ = LEFT.try_with(|left| left.borrow_mut().push(delegate));
+        }
+    }
+}
+
+/// A drag of ours has begun and written the drag pasteboard over: the providers of the drags before
+/// are gone from it, and the delegates [`Kept`] held for them are let go.
+pub(crate) fn next_drag() {
+    let before = LEFT.take();
+    drop(before);
+}
+
+/// A promise on `board` whose pane has let go of it, as a drag that ended with no drop leaves it on
+/// the drag pasteboard. Only for `tests/terminate.rs`.
+pub(crate) fn let_go_on(board: &objc2_app_kit::NSPasteboard) {
+    use objc2_app_kit::NSPasteboardWriting;
+    use objc2_foundation::NSArray;
+
+    let delegate = FilePromise::carried(
+        0,
+        |_, _| None,
+        0,
+        0,
+        "promised.txt".to_owned(),
+        &promise_queue(),
+    );
+    let provider = NSFilePromiseProvider::initWithFileType_delegate(
+        NSFilePromiseProvider::alloc(),
+        &NSString::from_str("public.plain-text"),
+        ProtocolObject::from_ref(&*delegate),
+    );
+    let writer: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
+        ProtocolObject::from_retained(provider);
+    board.clearContents();
+    assert!(board.writeObjects(&NSArray::from_retained_slice(&[writer])));
+    drop(Kept::new(delegate));
 }
 
 /// The background queue a drag's promises are written on ([`FilePromise`]'s module doc).
@@ -346,7 +440,7 @@ pub(crate) struct FinderDrops {
     /// One per drag session until Finder asks for the item or the drag ends with
     /// no drop. A list, not one slot: two quick drags must both survive until
     /// asked.
-    promises: Vec<(Retained<NSDraggingSession>, Retained<FilePromise>)>,
+    promises: Vec<(Retained<NSDraggingSession>, Kept)>,
     /// By destination path (the item's `job.landing()`).
     drops: HashMap<PathBuf, FinderDrop>,
     /// The files of the drags out of a program's view, kept until the applications they were let
@@ -529,11 +623,12 @@ pub(crate) fn begin_drag(view: &BateriView, event: &NSEvent, remote: String, ent
         event,
         ProtocolObject::from_ref(view),
     );
-    crate::drag_board::note_drag();
+    // The pasteboard is written over: the providers of the drags before are gone from it.
+    next_drag();
     pane.finder_drops()
         .borrow_mut()
         .promises
-        .push((session, delegate));
+        .push((session, Kept::new(delegate)));
 }
 
 impl TerminalPane {
@@ -581,17 +676,15 @@ impl TerminalPane {
 
     /// The promises of a drag out of a program's view, which the system's session `session` is
     /// carrying: kept until the applications ask for the files or the drag ends with no drop.
-    pub(crate) fn carry_promised(
-        &self,
-        session: &NSDraggingSession,
-        delegates: Vec<Retained<FilePromise>>,
-    ) {
+    pub(crate) fn carry_promised(&self, session: &NSDraggingSession, delegates: Vec<Kept>) {
         let mut drops = self.finder_drops().borrow_mut();
         drops.promises.extend(
             delegates
                 .into_iter()
                 .map(|delegate| (session.retain(), delegate)),
         );
+        // The pasteboard is written over: the providers of the drags before are gone from it.
+        next_drag();
     }
 
     /// An application asks for the file `index` of the drag `drag`, to be written at `landing`
@@ -1341,5 +1434,50 @@ mod tests {
             "public.plain-text",
             "a folder's type is not a file's"
         );
+    }
+
+    /// A delegate a pane lets go of stays for the provider, which holds it weakly and stays on
+    /// the drag pasteboard: with none, AppKit's resolving of the promises at a quit raises and the
+    /// quit's work never runs. It is kept, retired, until the next drag writes the pasteboard
+    /// over (`tests/terminate.rs` quits with one on a pasteboard).
+    #[test]
+    fn a_delegate_a_pane_lets_go_of_stays_for_its_provider_until_the_next_drag() {
+        let delegate =
+            FilePromise::carried(0, |_, _| None, 0, 0, "a.txt".to_owned(), &promise_queue());
+        let provider = NSFilePromiseProvider::initWithFileType_delegate(
+            NSFilePromiseProvider::alloc(),
+            &NSString::from_str("public.plain-text"),
+            ProtocolObject::from_ref(&*delegate),
+        );
+        let kept = Kept::new(delegate);
+        // The provider's `delegate` is a weak load that is autoreleased: a pool of its own, or the
+        // delegate lives till the test's thread is done.
+        let has = || objc2::rc::autoreleasepool(|_| provider.delegate().is_some());
+        assert!(has(), "the pane keeps it");
+        assert!(!kept.ivars().retired.load(Ordering::Acquire));
+        drop(kept);
+        assert!(has(), "let go of, it is kept for the provider");
+        next_drag();
+        assert!(
+            !has(),
+            "and gone with the drag that writes the pasteboard over"
+        );
+    }
+
+    /// No path hands a pane, or keeps in the writers of a drag, a delegate that is not a [`Kept`]:
+    /// a bare one let go of is the provider left without its delegate.
+    #[test]
+    fn every_delegate_a_pane_holds_is_a_kept_one() {
+        let promise = include_str!("promise.rs");
+        let promise = &promise[..promise.find("#[cfg(test)]").expect("its tests")];
+        assert!(promise.contains("promises: Vec<(Retained<NSDraggingSession>, Kept)>"));
+        assert!(promise.contains("delegates: Vec<Kept>"));
+        assert!(
+            !promise.contains("Vec<Retained<FilePromise>>") || promise.contains("static LEFT"),
+            "the only list of bare ones is the one a Kept hands them to"
+        );
+        let carry = include_str!("carry.rs");
+        assert!(carry.contains("pub(crate) delegates: Vec<crate::promise::Kept>"));
+        assert!(!carry.contains("Vec<Retained<FilePromise>>"));
     }
 }
