@@ -1,5 +1,4 @@
-//! What a copy of files in a page (⌘C, ⌘X) is offered to **Finder** as (specification §9.8; lspen
-//! set 005, decision 9).
+//! What a copy of files in a page (⌘C, ⌘X) is offered to **Finder** as (specification §9.8).
 //!
 //! Finder's Paste takes files and not the promise a drag takes, and a file URL that is made when it
 //! is asked for is asked for at ⌘C, on the main thread, so no lazy provider is put on the
@@ -17,15 +16,16 @@
 //!
 //! The paste of Finder is always a copy: a cut leaves its source, and Finder says nothing of what
 //! it pasted. A pane of bateri that pastes the record asks the program as before, unless the files
-//! are whole on this Mac and its machine is not theirs, and then reads them from here
-//! ([`fetched_copy`]).
+//! are whole on this Mac and its machine is not theirs, and then reads them from here, from links
+//! of its own to them ([`fetched_copy`]: what is read goes on being there when the copy is gone).
 //!
 //! The copy that was fetched is deleted when the pasteboard goes to another owner (looked at every
-//! [`BOARD_LOOK`]), when another copy is made, and when bateri quits ([`end_offers`]) — and not
-//! with the record: files that were written beside it are still the pasteboard's while it is ours.
+//! [`BOARD_LOOK`]), when another copy is made, and when bateri quits ([`end_offers`], which then
+//! also takes what is on the pasteboard of it) — and not with the record: files that were written
+//! beside it are still the pasteboard's while it is ours.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use bt_shell_common::native_view::pane_carry::{LEND_WAIT, Lends, Lent};
@@ -126,13 +126,18 @@ struct Cache {
 thread_local! {
     static OFFERS: RefCell<Vec<Offer>> = const { RefCell::new(Vec::new()) };
     static CACHE: RefCell<Option<Cache>> = const { RefCell::new(None) };
+    /// The folders of links that panes read a fetched copy by: deleted when bateri quits, not
+    /// before (a program may be reading them still).
+    static LINKED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
 
 impl TerminalPane {
     /// Whether the files of this pane's program are on this Mac: it proved that it sees the folder
-    /// bateri keeps for it (§8.11), and the pane is not on a server's account.
+    /// bateri keeps for it (§8.11), which bateri keeps (one this Mac's), and the pane is not on a
+    /// server's account.
     fn files_are_on_this_mac(&self) -> bool {
         self.server_target().is_none()
+            && self.carry_stage().is_some()
             && self
                 .session()
                 .and_then(|session| session.here_said())
@@ -156,6 +161,16 @@ impl TerminalPane {
                     .flatten()
             })
             .collect();
+        // A copy made while the page was asked (it is drained under the asking, and may deliver
+        // the next copy) is the pasteboard's now: this one is not.
+        if copied_change(token).is_none() {
+            if let Some(session) = self.session() {
+                for handle in handles.iter().flatten() {
+                    session.forget_lend(handle);
+                }
+            }
+            return;
+        }
         let slots = names
             .iter()
             .map(|name| {
@@ -239,10 +254,15 @@ impl TerminalPane {
             let lends = offer.lends.take()?;
             let waiting = lends.waiting();
             for (slot, lent) in offer.slots.iter_mut().zip(lends.into_lent()) {
+                // What is written on the pasteboard is a path that is there, said in full: a program
+                // that lends another is fetched from instead.
                 if matches!(slot, Slot::Asked)
                     && let Some(lent) = lent
                 {
-                    *slot = Slot::Lent(PathBuf::from(lent.path));
+                    let path = PathBuf::from(lent.path);
+                    if path.is_absolute() && std::fs::symlink_metadata(&path).is_ok() {
+                        *slot = Slot::Lent(path);
+                    }
                 }
             }
             let wanted: Vec<(usize, String)> = offer
@@ -302,15 +322,23 @@ impl TerminalPane {
                 });
             });
             let place = self.deliver_for_finder(drag, index, landing, settle);
-            OFFERS.with_borrow_mut(|offers| {
-                let slot = offers
-                    .iter_mut()
-                    .find(|offer| offer.number == number)
-                    .and_then(|offer| offer.slots.get_mut(index));
-                if let Some(Slot::Fetching(handle)) = slot {
-                    *handle = place;
+            // The page that was told is drained, and what it delivers may be a copy that ended
+            // this offer: the place that was made for it is given up, and no more are asked for.
+            let alive = OFFERS.with_borrow_mut(|offers| {
+                let Some(offer) = offers.iter_mut().find(|offer| offer.number == number) else {
+                    return false;
+                };
+                if let Some(Slot::Fetching(handle)) = offer.slots.get_mut(index) {
+                    handle.clone_from(&place);
                 }
+                true
             });
+            if !alive {
+                if let Some(place) = place {
+                    self.give_up_delivery(&place);
+                }
+                break;
+            }
         }
     }
 
@@ -351,12 +379,15 @@ impl TerminalPane {
             if !ours {
                 return None;
             }
-            let now = clipboard::write_pane_files_and_paths(&board, &offer.token, paths)?;
-            restamp(&offer.token, now).then_some(now)
+            let (now, with_files) =
+                clipboard::write_pane_files_and_paths(&board, &offer.token, paths)?;
+            restamp(&offer.token, now).then_some((now, with_files))
         });
-        let (Some(change), Some(paths)) = (written, paths) else {
-            if let Some(dir) = &offer.dir {
-                let _ = std::fs::remove_dir_all(dir);
+        // Where the system took no files the record alone is on the pasteboard, and what was
+        // fetched has no one to be for.
+        let (Some((change, true)), Some(paths)) = (written, paths) else {
+            if let Some(dir) = offer.dir {
+                remove_later(dir);
             }
             return;
         };
@@ -370,29 +401,92 @@ impl TerminalPane {
         if let Some(before) = CACHE.with_borrow_mut(|held| held.replace(cache))
             && let Some(dir) = before.dir
         {
-            let _ = std::fs::remove_dir_all(dir);
+            remove_later(dir);
         }
     }
 }
 
+/// A folder is deleted off the main thread: a copy of many files is many to delete.
+fn remove_later(dir: PathBuf) {
+    std::thread::spawn(move || {
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+/// `from` is linked to `to`, a folder with the folders in it made again and the files in them
+/// linked (one disk: the files are not copied, and are there while a link is).
+fn link_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    let kind = std::fs::symlink_metadata(from)?.file_type();
+    if kind.is_dir() {
+        std::fs::create_dir(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            link_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else if kind.is_symlink() {
+        std::os::unix::fs::symlink(std::fs::read_link(from)?, to)
+    } else {
+        std::fs::hard_link(from, to)
+    }
+}
+
 /// The files of the copy `token` when they were all fetched into this Mac and are still on the
-/// pasteboard: where a pane that is not on their machine reads them, in their order.
+/// pasteboard: where a pane that is not on their machine reads them, in their order. They are
+/// links of the paste's own (the fetched copy is deleted with the pasteboard, which may be while
+/// a program reads them), deleted when bateri quits. `None` where there are none or they could
+/// not be linked: the program is asked for them as before.
 pub(crate) fn fetched_copy(token: &str) -> Option<Vec<PathBuf>> {
-    CACHE.with_borrow(|held| {
+    let paths = CACHE.with_borrow(|held| {
         held.as_ref()
             .filter(|cache| cache.token == token && cache.fetched)
             .map(|cache| cache.paths.clone())
-    })
+    })?;
+    let dir = relay_root()?.join(format!("paste-{}", fresh_number()));
+    std::fs::create_dir_all(&dir).ok()?;
+    LINKED.with_borrow_mut(|linked| linked.push(dir.clone()));
+    let mut made = Vec::new();
+    for path in &paths {
+        let to = dir.join(path.file_name()?);
+        link_tree(path, &to).ok()?;
+        made.push(to);
+    }
+    Some(made)
 }
 
 /// What was offered to Finder is let go of: the offers that are on their way are given up (the
 /// programs that write for them are told, and what they wrote is deleted) and the copy that was
 /// fetched is deleted. `by` finds the panes to tell; where bateri quits it is `None`, since the
-/// programs end with it.
+/// programs end with it: what is deleted is then deleted at once, what the pasteboard was given
+/// of it is taken off it, and the links panes read by go too.
 pub(crate) fn end_offers(by: Option<(PaneLookup, MainThreadMarker)>) {
-    let offers = OFFERS.with_borrow_mut(std::mem::take);
-    let cache = CACHE.with_borrow_mut(Option::take);
-    for offer in offers {
+    end_matching(by, None);
+}
+
+/// [`end_offers`] for the copy `only` names, or for every one.
+fn end_matching(by: Option<(PaneLookup, MainThreadMarker)>, only: Option<&str>) {
+    let this = |token: &str| only.is_none_or(|only| only == token);
+    let (ended, kept): (Vec<Offer>, Vec<Offer>) = OFFERS
+        .with_borrow_mut(std::mem::take)
+        .into_iter()
+        .partition(|offer| this(&offer.token));
+    OFFERS.with_borrow_mut(|offers| offers.extend(kept));
+    let cache = CACHE.with_borrow_mut(|held| {
+        if held.as_ref().is_some_and(|cache| this(&cache.token)) {
+            held.take()
+        } else {
+            None
+        }
+    });
+    let quitting = by.is_none();
+    let remove = |dir: PathBuf| {
+        if quitting {
+            let _ = std::fs::remove_dir_all(dir);
+        } else {
+            remove_later(dir);
+        }
+    };
+    for offer in ended {
         let source = by.and_then(|(lookup, mtm)| lookup(mtm, offer.source));
         if let Some(source) = &source {
             for slot in &offer.slots {
@@ -407,17 +501,30 @@ pub(crate) fn end_offers(by: Option<(PaneLookup, MainThreadMarker)>) {
             }
             let_go(source, offer.drag);
         }
-        if let Some(dir) = &offer.dir {
+        if let Some(dir) = offer.dir {
+            remove(dir);
+        }
+    }
+    if let Some(cache) = cache
+        && let Some(dir) = cache.dir
+    {
+        // Files that are about to be gone are not left on a pasteboard that is still ours.
+        let board = NSPasteboard::generalPasteboard();
+        if quitting && board.changeCount() == cache.change {
+            clipboard::clear_pane_files(&board);
+        }
+        remove(dir);
+    }
+    if quitting {
+        for dir in LINKED.with_borrow_mut(std::mem::take) {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
-    if let Some(dir) = cache.and_then(|cache| cache.dir) {
-        let _ = std::fs::remove_dir_all(dir);
-    }
 }
 
-/// Looks at the pasteboard after [`BOARD_LOOK`] while the copy `token` has files offered or on it:
-/// where it has gone to another owner, they are let go of.
+/// Looks at the pasteboard after [`BOARD_LOOK`] while the copy `token` has files offered or a
+/// copy that was fetched on it: where it has gone to another owner, they are let go of. A copy
+/// that has no files of its own to delete (the files are the person's, lent) is not looked at.
 fn watch_board(lookup: PaneLookup, token: String) {
     let Ok(when) = DispatchTime::try_from(BOARD_LOOK) else {
         return;
@@ -426,22 +533,21 @@ fn watch_board(lookup: PaneLookup, token: String) {
     let _ = DispatchQueue::main().after(when, move || {
         // audit: a block running on the main queue is by definition on the main thread.
         let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
-        let live = OFFERS.with_borrow(|offers| offers.iter().any(|offer| offer.token == token))
-            || CACHE.with_borrow(|held| held.as_ref().is_some_and(|cache| cache.token == token));
+        let held = CACHE.with_borrow(|held| {
+            held.as_ref()
+                .filter(|cache| cache.token == token && cache.dir.is_some())
+                .map(|cache| cache.change)
+        });
+        let live = held.is_some()
+            || OFFERS.with_borrow(|offers| offers.iter().any(|offer| offer.token == token));
         if !live {
             return;
         }
-        let change = copied_change(&token).or_else(|| {
-            CACHE.with_borrow(|held| {
-                held.as_ref()
-                    .filter(|cache| cache.token == token)
-                    .map(|cache| cache.change)
-            })
-        });
+        let change = copied_change(&token).or(held);
         if change.is_some_and(|change| NSPasteboard::generalPasteboard().changeCount() == change) {
             watch_board(lookup, token);
         } else {
-            end_offers(Some((lookup, mtm)));
+            end_matching(Some((lookup, mtm)), Some(&token));
         }
     });
 }
@@ -500,6 +606,61 @@ mod tests {
         assert!(!offer(vec![Slot::Fetched("/d/a".into())], false).fetched_all());
     }
 
+    /// The page is drained under the asking for paths and under the telling of a place, and what it
+    /// delivers may be the next copy: an offer whose record is gone is not made, a place that was
+    /// made for an offer that ended is given up, and a path a program lent is one that is there.
+    /// Source scans, because a pane needs a window server.
+    #[test]
+    fn a_copy_that_was_made_while_the_page_was_asked_is_not_offered_and_its_places_are_given_up() {
+        let source = include_str!("pane_offer.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let body = |name: &str| {
+            let at = source.find(name).unwrap_or_else(|| panic!("{name}"));
+            &source[at..at + source[at..].find("\n    }\n").expect("its end")]
+        };
+        let offer = body("    pub(crate) fn offer_to_finder(");
+        let guard = offer
+            .find("copied_change(token).is_none()")
+            .expect("the guard");
+        assert!(offer.find(".ask_lend(").expect("asked") < guard, "{offer}");
+        assert!(
+            guard < offer.find("OFFERS.with_borrow_mut").expect("kept"),
+            "{offer}"
+        );
+        let lent = body("    fn offer_lent(");
+        assert!(
+            lent.contains("path.is_absolute()") && lent.contains("symlink_metadata(&path)"),
+            "{lent}"
+        );
+        let told = lent.find("deliver_for_finder(").expect("the place");
+        assert!(lent[told..].contains("give_up_delivery(&place)"), "{lent}");
+    }
+
+    /// What a program reads of a fetched copy is its own links: they are there when the copy is
+    /// deleted, with the folders made again and every file with the bytes it had.
+    #[test]
+    fn a_fetched_copy_is_read_by_links_that_outlive_it() {
+        let root = std::env::temp_dir().join(format!("bateri-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (from, to) = (root.join("from"), root.join("to"));
+        std::fs::create_dir_all(from.join("folder/inner")).expect("folders");
+        std::fs::write(from.join("folder/inner/a.txt"), "bytes").expect("a file");
+        std::fs::write(from.join("b.txt"), "b").expect("a file");
+        std::fs::create_dir_all(&to).expect("the links' folder");
+        link_tree(&from.join("folder"), &to.join("folder")).expect("a folder");
+        link_tree(&from.join("b.txt"), &to.join("b.txt")).expect("a file");
+        std::fs::remove_dir_all(&from).expect("the copy is deleted");
+        assert_eq!(
+            std::fs::read_to_string(to.join("folder/inner/a.txt")).expect("still there"),
+            "bytes"
+        );
+        assert_eq!(
+            std::fs::read_to_string(to.join("b.txt")).expect("still there"),
+            "b"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Source scans, because a pane needs a window server. The files are put on the pasteboard only
     /// where it still holds this record's token **and** the change it was written at (a copy since
     /// is another's: an old fetch must never write its files over a newer copy), and the record is
@@ -518,7 +679,7 @@ mod tests {
         assert!(body.contains("copied_change(&offer.token)"), "{body}");
         assert!(body.contains("restamp(&offer.token, now)"), "{body}");
         // What is fetched is deleted where it is not put on the pasteboard.
-        assert!(body.contains("remove_dir_all(dir)"), "{body}");
+        assert!(body.contains("remove_later(dir)"), "{body}");
     }
 
     /// What was fetched lives with the pasteboard and not with the record: the record is let go of
@@ -547,6 +708,8 @@ mod tests {
         let watched = include_str!("pane_offer.rs");
         let watched = &watched[watched.find("fn watch_board(").expect("the watch")..];
         assert!(watched.contains("changeCount() == change"));
+        // Only the copy that was looked at is let go of: the next copy's offers are its own.
+        assert!(watched.contains("end_matching(Some((lookup, mtm)), Some(&token))"));
     }
 
     /// The paste of the record is first wherever the pasteboard is read for files: the files that

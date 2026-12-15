@@ -56,9 +56,12 @@ thread_local! {
     static COPIED: RefCell<Option<Copied>> = const { RefCell::new(None) };
 }
 
-/// The token of the record the process holds, if it holds one.
-fn held_token() -> Option<String> {
-    COPIED.with_borrow(|held| held.as_ref().map(|copied| copied.token.clone()))
+/// The token of the record the process holds and the change of the pasteboard it is held to.
+fn held_record() -> Option<(String, isize)> {
+    COPIED.with_borrow(|held| {
+        held.as_ref()
+            .map(|copied| (copied.token.clone(), copied.change))
+    })
 }
 
 /// The change of the pasteboard the record `token` was written at, where that is the record held.
@@ -145,9 +148,8 @@ impl TerminalPane {
             // a pane that is not on the machine they came from reads them there, and does not ask
             // the program for them again.
             let fetched = (self.files_mode() == Some(true) && !self.on_machine_of(&origin.pane))
-                .then(held_token)
-                .flatten()
-                .and_then(|token| fetched_copy(&token));
+                .then(|| held_record().and_then(|(token, _)| fetched_copy(&token)))
+                .flatten();
             if let Some(paths) = fetched {
                 let paths: Vec<String> = paths
                     .iter()
@@ -171,10 +173,16 @@ impl TerminalPane {
             // there, so the cut is spent with the move, and the files that were offered to Finder
             // for it are not on the pasteboard any more.
             if taken && moves {
-                let token = held_token();
+                let held = held_record();
                 self.drop_copied();
                 end_offers(Some((self.lookup(), self.mtm())));
-                if token.is_some() {
+                // Only where the pasteboard is still what the record left: a copy made while
+                // the page was drained is the person's, and stays.
+                let ours = held.is_some_and(|(token, change)| {
+                    clipboard::read_pane_files(&board)
+                        .is_some_and(|(said, now)| said == token && now == change)
+                });
+                if ours {
                     clipboard::clear_pane_files(&board);
                 }
             }

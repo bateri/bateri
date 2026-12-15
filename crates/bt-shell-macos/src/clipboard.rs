@@ -109,14 +109,14 @@ pub(crate) fn write_pane_files(board: &NSPasteboard, token: &str) -> Option<isiz
 /// As [`write_pane_files`], with the files themselves beside the token, for an application to paste
 /// (Finder's Paste does not take a promise): one pasteboard item for each path, a file URL in each,
 /// and the token in the first. The token is read back as it was, and the number of the change that
-/// wrote all of it is the one to hold the record to. `None` where `paths` is empty; where the
-/// system would not take the items, the token alone is written again, so that the record is never
-/// lost to this.
+/// wrote all of it is the one to hold the record to, and whether the files are on it. `None`
+/// where `paths` is empty or nothing could be written; where the system would not take the
+/// items, the token alone is written again (`false`), so that the record is never lost to this.
 pub(crate) fn write_pane_files_and_paths(
     board: &NSPasteboard,
     token: &str,
     paths: &[PathBuf],
-) -> Option<isize> {
+) -> Option<(isize, bool)> {
     if paths.is_empty() {
         return None;
     }
@@ -139,10 +139,10 @@ pub(crate) fn write_pane_files_and_paths(
         })
         .collect();
     if board.writeObjects(&NSArray::from_retained_slice(&items)) {
-        return Some(board.changeCount());
+        return Some((board.changeCount(), true));
     }
     let written = board.setString_forType(&NSString::from_str(token), pane_files_type());
-    written.then(|| board.changeCount())
+    written.then(|| (board.changeCount(), false))
 }
 
 /// The pasteboard is emptied by bateri itself: files it put there are not there any more.
@@ -356,7 +356,9 @@ pub(crate) mod tests {
         std::fs::write(dir.join("a.txt"), "a").expect("a file");
         let paths = vec![dir.join("b.txt"), dir.join("folder"), dir.join("a.txt")];
         let token = "0123456789abcdef0123456789abcdef";
-        let change = write_pane_files_and_paths(&board, token, &paths).expect("written");
+        let (change, with_files) =
+            write_pane_files_and_paths(&board, token, &paths).expect("written");
+        assert!(with_files);
         assert_eq!(
             read_pane_files(&board),
             Some((token.to_owned(), change)),
