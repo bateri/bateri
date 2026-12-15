@@ -8725,6 +8725,8 @@ impl TerminalPane {
                     None => session.folder_opened(open, Err(bt_core::pencere::ReadError::Io)),
                 },
                 Action::LetGo { handles } => {
+                    // A file of another pane that was given and is let go of is no longer fetched.
+                    self.carried_let_go(&handles);
                     if let Some(files) = self.view_files() {
                         files.let_go(&handles);
                     }

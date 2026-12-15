@@ -308,7 +308,7 @@ enum Finished {
 /// A file given to the view as it is now, if it is as it was given.
 fn same(file: &File, source: &GivenFile) -> Result<(), StageError> {
     let meta = file.metadata().map_err(|_| StageError::Gone)?;
-    if !meta.is_file() || meta.len() != source.size || meta.modified().ok() != source.modified {
+    if !source.is_as_given(&meta) {
         return Err(StageError::Gone);
     }
     Ok(())
@@ -647,11 +647,17 @@ fn take_part(
     let earlier = lock(&ground.parts).remove(handle);
     let part = if offset == 0 {
         drop(earlier);
-        match &place.child {
+        let part = match &place.child {
             Some(child) => child.folder.create_part(handle),
             None => Part::create(&place.target, handle),
         }
-        .map_err(fetch_error)?
+        .map_err(fetch_error)?;
+        // A file that is read as it is written is read by a descriptor of the part, as it is
+        // where the program writes it with `write`.
+        if let Some(stream) = place.landing.as_ref().and_then(|landing| landing.stream()) {
+            stream.begin(part.file.try_clone().map_err(fetch_error)?);
+        }
+        part
     } else {
         match earlier {
             Some(part) if part.length == offset => part,
@@ -659,6 +665,13 @@ fn take_part(
         }
     };
     Ok((place, part))
+}
+
+/// Tells the stream of a file that is read as it is written how far the part has got.
+pub(super) fn advance_stream(place: &Place, part: &Part) {
+    if let Some(stream) = place.landing.as_ref().and_then(|landing| landing.stream()) {
+        stream.advance(part.length);
+    }
 }
 
 /// Reads the pipe at `pipe` into the part of the save `handle` names until the file is `size` long,
@@ -718,6 +731,7 @@ fn run_fetch(
                 part.length += read as u64;
                 got += read as u64;
                 last = Instant::now();
+                advance_stream(&place, &part);
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 if !stage::ready(&reading, true, POLL_MS) && last.elapsed() > waits.silent_for {
@@ -1413,6 +1427,41 @@ exec sh -c "$last"
         assert_eq!(*lock(&rig.marked), [target]);
         // It is kept: it is not given up now.
         assert_eq!(rig.files.stop_place(&handle, Ending::Cancelled), None);
+    }
+
+    /// A program that writes a file it carries into another pane's place through a pipe, as it does
+    /// with `write`, is read as it writes: the stream of the place is told how far the part is.
+    #[test]
+    fn a_pipe_the_program_fills_feeds_the_stream_of_a_file_that_is_read_as_it_is_written() {
+        let rig = Rig::new("fetch-streamed");
+        let file = bytes(300 * 1024 + 7);
+        let stream = Stream::new(file.len() as u64, None, || {});
+        let target = rig.home.join("streamed.bin");
+        let handle = "3".repeat(32);
+        rig.files.keep_dropped(
+            &handle,
+            target.clone(),
+            file.len() as u64,
+            Settle::streamed(Arc::clone(&stream), |_| {}),
+        );
+        rig.files.fetch(1, &handle, 0, file.len() as u64, PIPE);
+        assert_eq!(rig.next(), Told::PipeReady(1));
+        let path = rig.pipe();
+        let sent = file.clone();
+        let program = thread::spawn(move || {
+            let mut pipe = fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("opens");
+            pipe.write_all(&sent).expect("the bytes");
+        });
+        assert_eq!(rig.next(), Told::Fetched(1, Ok(file.len() as u64)));
+        program.join().expect("the program");
+        // What a pane that reads it asks of the stream is the file, and it is whole.
+        wait_until("the stream to be whole", || stream.is_whole());
+        let read = stream.read(0, file.len() as u64).expect("the bytes");
+        assert!(read == file, "the stream holds what the pipe carried");
+        assert!(fs::read(&target).expect("the saved file") == file);
     }
 
     #[test]

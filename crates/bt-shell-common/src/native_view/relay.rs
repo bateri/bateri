@@ -1,6 +1,5 @@
 //! A file that crosses from the pane whose program carries it to the pane whose program reads it,
-//! written by the one and read by the other **at once** (specification §8.13; set lspen/005,
-//! decision 4).
+//! written by the one and read by the other **at once** (specification §8.13).
 //!
 //! The bytes go through bateri's own folder on this Mac, because the two programs may be on
 //! different machines and no byte of one reaches the other any other way. The source's program
@@ -38,7 +37,7 @@ use bt_core::pencere::{FileError, StageError};
 
 use super::files::{lock, read_error};
 
-/// How many bytes written and not yet read a folder's next file waits for (decision 4: the next
+/// How many bytes written and not yet read a folder's next file waits for (the next
 /// file's `made` is held while this much of the ones before it is still in bateri's folder).
 pub const WINDOW: u64 = 16 * 1024 * 1024;
 

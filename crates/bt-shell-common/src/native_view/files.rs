@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -146,6 +146,10 @@ pub struct GivenFile {
     pub path: PathBuf,
     pub size: u64,
     pub modified: Option<SystemTime>,
+    /// The device and the file number of the file as it was given: a read opens the path again, and
+    /// what it opens is read only if it is that file (a link put in the place of a folder of the
+    /// path since is another).
+    pub identity: Option<(u64, u64)>,
 }
 
 impl GivenFile {
@@ -168,7 +172,18 @@ impl GivenFile {
             path: path.to_owned(),
             size: meta.len(),
             modified: meta.modified().ok(),
+            identity: Some((meta.dev(), meta.ino())),
         })
+    }
+
+    /// Whether `meta`, of the file that was opened, is the file as it was given.
+    pub(super) fn is_as_given(&self, meta: &fs::Metadata) -> bool {
+        meta.is_file()
+            && meta.len() == self.size
+            && meta.modified().ok() == self.modified
+            && self
+                .identity
+                .is_none_or(|identity| identity == (meta.dev(), meta.ino()))
     }
 }
 
@@ -971,10 +986,15 @@ impl Worker {
                 } => {
                     let row = lock(&self.table).get(&folder).cloned();
                     let result = match row {
-                        Some(Row::Dir(dir)) => dir.open(&parts).map(|given| {
+                        Some(Row::Dir(dir)) => dir.open(&parts).and_then(|given| {
                             let size = given.size;
-                            lock(&self.table).insert(file, Row::Given(given));
-                            Some(size)
+                            let mut table = lock(&self.table);
+                            // A folder let go of while the file was opened takes it with it.
+                            if !matches!(table.get(&folder), Some(Row::Dir(_))) {
+                                return Err(ReadError::Gone);
+                            }
+                            table.insert(file, Row::Given(given));
+                            Ok(Some(size))
                         }),
                         _ => Err(ReadError::Gone),
                     };
@@ -1419,7 +1439,7 @@ fn read_range(source: &GivenFile, offset: u64, length: u64) -> Result<Vec<u8>, F
     let file = fs::File::open(&source.path).map_err(read_error)?;
     // The file that is open is the one looked at: what is checked is what is read.
     let meta = file.metadata().map_err(read_error)?;
-    if !meta.is_file() || meta.len() != source.size || meta.modified().ok() != source.modified {
+    if !source.is_as_given(&meta) {
         return Err(FileError::Gone);
     }
     if offset > source.size {

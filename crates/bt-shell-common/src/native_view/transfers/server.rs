@@ -435,6 +435,7 @@ pub(super) fn run_fetch(
         part.length += read as u64;
         got += read as u64;
         last = Instant::now();
+        super::advance_stream(&place, &part);
     }
     // The program has closed its end when it has written the file; the script ends with it, and
     // takes the pipe with it before the program hears that the file is saved.

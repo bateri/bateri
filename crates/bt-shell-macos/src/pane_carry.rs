@@ -168,6 +168,13 @@ impl TerminalPane {
         }
     }
 
+    /// Whether the program of this pane and the program of `other` are on one machine: they prove it
+    /// to each other, and a pane is on the machine of its own program (the files cut in it and
+    /// pasted in another folder of it are moved).
+    fn on_machine_of(&self, other: &TerminalPane) -> bool {
+        other.id() == self.id() || same_machine(&self.carry_machine(), &other.carry_machine())
+    }
+
     /// The answer of this pane to a drag of `carry`, out of `origin`, that is over it: `None` where
     /// this pane is not one that takes files (a terminal takes it as it did), and otherwise the
     /// operation — a move where the two programs are on one machine and `mask` allows it, a copy
@@ -186,7 +193,7 @@ impl TerminalPane {
     /// As [`Self::carried_files_over`]; where the files are **pasted** and not dragged, the pane
     /// that copied them may be this one (a drag let go on the pane it began in does nothing, a paste
     /// into another folder of it is what ⌘V is for).
-    fn carried_files_for(
+    pub(crate) fn carried_files_for(
         &self,
         origin: &Origin,
         carry: &Carry,
@@ -200,7 +207,7 @@ impl TerminalPane {
         if (origin.pane.id() == self.id() && !pasting) || origin.drag.is_none() {
             return refused;
         }
-        let same = same_machine(&self.carry_machine(), &origin.pane.carry_machine());
+        let same = self.on_machine_of(&origin.pane);
         if !same && carry.files.iter().any(|file| file.folder) {
             return refused;
         }
@@ -250,7 +257,7 @@ impl TerminalPane {
             return false;
         }
         let moving = operation == NSDragOperation::Move;
-        let same = moving || same_machine(&self.carry_machine(), &origin.pane.carry_machine());
+        let same = moving || self.on_machine_of(&origin.pane);
         sweep();
         let mut entries = Vec::new();
         let mut indexes = Vec::new();
@@ -476,28 +483,46 @@ impl TerminalPane {
     /// written lets go of its own when it is whole ([`Self::fetch_ended`]).
     pub(crate) fn carried_ended(&self) {
         let id = self.id();
-        let (idle, fetching, ready): (Vec<_>, Vec<_>, Vec<_>) =
-            CARRIED.with_borrow_mut(|carried| {
-                let (mut idle, mut fetching, mut ready) = (Vec::new(), Vec::new(), Vec::new());
-                carried.retain(|(pane, _), fetch| {
-                    if *pane != id {
-                        return true;
-                    }
-                    match &fetch.state {
-                        FetchState::Idle => idle.push((fetch.source, fetch.drag)),
-                        FetchState::Fetching { stream, place, .. } => fetching.push((
-                            fetch.source,
-                            fetch.drag,
-                            place.clone(),
-                            Arc::clone(stream),
-                        )),
-                        FetchState::Ready(stream) => ready.push(Arc::clone(stream)),
-                        FetchState::Failed => {}
-                    }
-                    false
-                });
-                (idle, fetching, ready)
-            });
+        let ended = CARRIED.with_borrow_mut(|carried| {
+            let keys: Vec<_> = carried
+                .keys()
+                .filter(|(pane, _)| *pane == id)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| carried.remove(&key))
+                .collect()
+        });
+        self.carried_given_up(ended);
+    }
+
+    /// The program of this pane let go of files of other panes it was given (`forget`): what is of
+    /// them is as it is when the view ends, for these alone.
+    pub(crate) fn carried_let_go(&self, handles: &[String]) {
+        let id = self.id();
+        let gone = CARRIED.with_borrow_mut(|carried| {
+            handles
+                .iter()
+                .filter_map(|handle| carried.remove(&(id, handle.clone())))
+                .collect()
+        });
+        self.carried_given_up(gone);
+    }
+
+    /// What is of the files that are no longer wanted: the panes that carried them let go of their
+    /// drags, the program that writes one is told it is not wanted, and what was written is deleted.
+    fn carried_given_up(&self, fetches: Vec<Fetch>) {
+        let (mut idle, mut fetching, mut ready) = (Vec::new(), Vec::new(), Vec::new());
+        for fetch in fetches {
+            match fetch.state {
+                FetchState::Idle => idle.push((fetch.source, fetch.drag)),
+                FetchState::Fetching { stream, place, .. } => {
+                    fetching.push((fetch.source, fetch.drag, place, stream));
+                }
+                FetchState::Ready(stream) => ready.push(stream),
+                FetchState::Failed => {}
+            }
+        }
         // What was not read to its end is no longer wanted: it is deleted, not kept until the
         // pane it came from ends.
         for stream in ready {
@@ -1281,7 +1306,11 @@ mod tests {
             "{ask}"
         );
         let ended = body("pub(crate) fn carried_ended(");
-        assert!(ended.contains("stream.delete()"), "{ended}");
-        assert!(ended.contains("give_up_delivery("), "{ended}");
+        assert!(ended.contains("carried_given_up("), "{ended}");
+        let given_up = body("fn carried_given_up(");
+        assert!(given_up.contains("stream.delete()"), "{given_up}");
+        assert!(given_up.contains("give_up_delivery("), "{given_up}");
+        let let_go = body("pub(crate) fn carried_let_go(");
+        assert!(let_go.contains("carried_given_up("), "{let_go}");
     }
 }

@@ -1,5 +1,5 @@
 //! The files a program's page copies or cuts (⌘C, ⌘X) and pastes (⌘V), through the system's
-//! pasteboard (specification §9.8 and §12.3; set lspen/005, decision 10).
+//! pasteboard (specification §9.8 and §12.3).
 //!
 //! **The pasteboard never says what is pasted.** What a page copies is kept here, in the process,
 //! as a record of the drag it counts as ([`TerminalPane::keep_drag`], the same record a drag out of
@@ -112,7 +112,15 @@ impl TerminalPane {
             } else {
                 NSDragOperation::Copy
             };
-            self.take_carried(&origin, &carry, corner, mask, true);
+            let moves = cut
+                && self.carried_files_for(&origin, &carry, mask, true)
+                    == Some(NSDragOperation::Move);
+            let taken = self.take_carried(&origin, &carry, corner, mask, true);
+            // Files that were moved are not where they were: a second paste would move what is not
+            // there, so the cut is spent with the move.
+            if taken && moves {
+                self.drop_copied();
+            }
             return;
         }
         let paths = dropped_paths(&board);

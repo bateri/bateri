@@ -276,6 +276,7 @@ impl GivenDir {
             path,
             size: meta.len(),
             modified: meta.modified().ok(),
+            identity: Some((meta.dev(), meta.ino())),
         })
     }
 }
@@ -567,6 +568,40 @@ mod tests {
         );
         fs::remove_dir_all(dir.0.join("x")).expect("removed");
         assert_eq!(given.list(1 << 19).err(), Some(ReadError::Gone));
+    }
+
+    /// The file that was opened is read by its path again: a folder of the path that is a link to
+    /// another folder since, with a file of the same name, length and time, is not the file given.
+    #[test]
+    fn a_path_that_leads_to_another_file_since_is_not_the_file_that_was_opened() {
+        let dir = Dir::new("swap");
+        dir.put("sub/a.txt", b"abc");
+        let outside = Dir::new("swap-outside");
+        outside.put("a.txt", b"xyz");
+        let given = GivenDir::of(&dir.0).expect("a folder");
+        let opened = given
+            .open(&["sub".to_owned(), "a.txt".to_owned()])
+            .expect("the file");
+        let meta_of = |path: &Path| fs::File::open(path).and_then(|file| file.metadata());
+        assert!(opened.is_as_given(&meta_of(&opened.path).expect("the file as it is")));
+        // The same length and the same time, in another folder the folder is then made a link to.
+        let modified = fs::metadata(&opened.path)
+            .and_then(|meta| meta.modified())
+            .expect("a time");
+        fs::File::options()
+            .write(true)
+            .open(outside.0.join("a.txt"))
+            .and_then(|file| file.set_modified(modified))
+            .expect("the time");
+        fs::remove_dir_all(dir.0.join("sub")).expect("removed");
+        symlink(&outside.0, dir.0.join("sub")).expect("a link");
+        let now = meta_of(&opened.path).expect("what the path leads to");
+        assert_eq!(now.len(), opened.size);
+        assert_eq!(now.modified().ok(), opened.modified);
+        assert!(
+            !opened.is_as_given(&now),
+            "it is another file, whatever its length and time"
+        );
     }
 
     /// A file is opened by its parts without a link followed: a link, or one among the parts, is
