@@ -14,6 +14,7 @@ of every installed copy. A version without a section is not released.
 
 ### Added
 
+- **For pen authors: lists, bars and dialogs can move.** A list moves its rows as they come and go (`motion`), a progress bar follows its value, and a dialog, modal or palette now fades out as it fades in; `truncate("fade", points)` says how far from the end a cut name starts to thin out. Each is a page option, and `pencere.has` tells whether this bateri has it.
 - **Drag files from one program pane to another.** A pane whose program takes files takes what you drag out of another: on one machine it moves them (⌥ copies), and across machines it copies, a large file arriving while it is still being sent. Dropping on the pane you dragged from does nothing, and the pane you dropped on takes the keyboard.
 - **Drag a folder from one program pane to another, across machines too.** It arrives as a folder from Finder does: the first files are there while the rest is still being sent, files the source could not read are named at the end, and stopping it leaves nothing behind.
 - **A folder you drop on a program is read by the program, whether or not it runs on this Mac.** The program lists the folder and reads the files in it one at a time, so a folder dropped on a program over SSH arrives too, with the files it could not read named at the end. A link inside is taken as a link and never followed.

@@ -63,7 +63,7 @@ end
 -- What the page says of what it looks at, where there is nothing to show of it.
 local function words_of(target)
 	if target == nil then
-		return "Connecting to the pane…"
+		return "Connecting to the pane"
 	elseif target.gone then
 		return "The pane is gone."
 	elseif not target.page then
@@ -243,7 +243,7 @@ local function tree_view(target)
 		-- Asked here, so that the first level is asked for before anything is opened.
 		local read = q:get("children", { path = {} }, { stamp = stamp })
 		if read.data == nil then
-			return quiet(read.status == "failed" and "The page has not been drawn yet." or "Reading the page…")
+			return quiet(read.status == "failed" and "The page has not been drawn yet." or "Reading the page")
 		end
 		root.count = #read.data.children
 	end
@@ -268,7 +268,7 @@ local function details_view()
 	end
 	local read = q:get("node", { path = node.path }, { stamp = stamp })
 	if read.data == nil then
-		return quiet(read.status == "failed" and "That element is not in the page now." or "Reading the element…")
+		return quiet(read.status == "failed" and "That element is not in the page now." or "Reading the element")
 	end
 	local rows = rows_of(read.data)
 	return pencere.div():size_full():child(u:grid("details", {
