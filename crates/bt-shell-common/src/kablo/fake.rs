@@ -241,6 +241,12 @@ pub struct Bridge {
     /// The server answers a request for its list only when told to ([`Bridge::hold_lists`]): how
     /// many requests wait.
     lists_held: Option<u32>,
+    /// The terminals whose relay does not answer ([`Bridge::unanswering`]), with how many requests
+    /// for their status wait.
+    unanswering: BTreeMap<SessionId, u32>,
+    /// The server answers a request for one terminal's status only when told to
+    /// ([`Bridge::hold_statuses`]): the terminals asked about, in order.
+    statuses_held: Option<Vec<SessionId>>,
     /// The `pong`s that wait.
     held: VecDeque<Packet>,
     /// How many connections have been greeted.
@@ -280,6 +286,8 @@ impl Bridge {
             stalled: false,
             created_held: None,
             lists_held: None,
+            unanswering: BTreeMap::new(),
+            statuses_held: None,
             held: VecDeque::new(),
             connections: 0,
             received: Vec::new(),
@@ -322,11 +330,57 @@ impl Bridge {
         }
     }
 
+    /// The answers to the requests for a terminal's status wait from now on until
+    /// [`Bridge::release_statuses`]: a server that is slow to say what a terminal is.
+    pub fn hold_statuses(&mut self) {
+        self.statuses_held.get_or_insert_with(Vec::new);
+    }
+
+    /// Every request for a terminal's status since [`Bridge::hold_statuses`] is answered, with
+    /// what the server has now, and the next ones at once.
+    pub fn release_statuses(&mut self) {
+        for id in self.statuses_held.take().unwrap_or_default() {
+            match self.status(&id) {
+                Some(status) => self.send(&Packet::about(id, Message::StatusReply(status))),
+                None => self.error(Some(&id), ErrorCode::UNKNOWN_SESSION, "no such terminal"),
+            }
+        }
+    }
+
+    /// The relay of `id` stops answering: the list has a row for it that says only that it is
+    /// there and broken, with no process id, as kablo's has for a relay that does not answer it in
+    /// time, and a request for its status waits until [`Bridge::answers`].
+    pub fn unanswering(&mut self, id: &SessionId) {
+        self.unanswering.entry(id.clone()).or_insert(0);
+    }
+
+    /// The relay of `id` answers again: the requests for its status that wait are answered, and
+    /// the next ones at once.
+    pub fn answers(&mut self, id: &SessionId) {
+        for _ in 0..self.unanswering.remove(id).unwrap_or(0) {
+            if let Some(status) = self.status(id) {
+                self.send(&Packet::about(id.clone(), Message::StatusReply(status)));
+            }
+        }
+    }
+
+    /// How many requests for the status of `id` wait for its relay ([`Bridge::unanswering`]).
+    pub fn unanswered(&self, id: &SessionId) -> u32 {
+        self.unanswering.get(id).copied().unwrap_or(0)
+    }
+
     fn send_list(&mut self) {
         let all: Vec<Status> = self
             .sessions
             .keys()
-            .filter_map(|id| self.status(id))
+            .filter_map(|id| {
+                if self.unanswering.contains_key(id) {
+                    let mut broken = Status::new(id.clone());
+                    broken.state = State::BROKEN;
+                    return Some(broken);
+                }
+                self.status(id)
+            })
             .collect();
         self.send(&Packet::connection(Message::ListReply(all)));
     }
@@ -1152,7 +1206,11 @@ impl Bridge {
                 }
             }
             Message::Status => {
-                if let Some(status) = self.status(&id) {
+                if let Some(waiting) = self.unanswering.get_mut(&id) {
+                    *waiting += 1;
+                } else if let Some(held) = self.statuses_held.as_mut() {
+                    held.push(id);
+                } else if let Some(status) = self.status(&id) {
                     self.send(&Packet::about(id, Message::StatusReply(status)));
                 }
             }

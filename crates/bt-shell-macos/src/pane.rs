@@ -6323,8 +6323,13 @@ impl TerminalPane {
         let Some(running) = session.running_command() else {
             return settled;
         };
+        // A terminal whose pid is still to come (one found again, before its relay or the list
+        // says it) is looked at again with the next output; one that will have none is not.
         let Some(child) = session.child_pid() else {
-            return settled;
+            return RemoteProbeOutcome {
+                undecided: !session.child_settled(),
+                changed: false,
+            };
         };
         let before = self.program_kind();
         let mut memo = self.ivars().program_memo.get();
@@ -6399,8 +6404,10 @@ impl TerminalPane {
         else {
             return false;
         };
+        // A terminal whose pid is still to come (one found again, before its relay or the list
+        // says it) is looked at again with the next output; one that will have none is not.
         let Some(child) = session.child_pid() else {
-            return false;
+            return !session.child_settled();
         };
         if !session.reader_alive() || session.running_command().is_none() {
             return false;
@@ -11453,6 +11460,38 @@ mod tests {
         // And nothing else starts them for a terminal shown again: one moment, not two.
         assert_eq!(pane.matches("note_program_in_front(").count(), 1);
         assert_eq!(pane.matches("Self::front_polled").count(), 2);
+    }
+
+    /// A probe that finds no pid looks again with the next output while one is still to come (a
+    /// terminal found again whose relay has not said it), and not when none will: a probe asked
+    /// once too early otherwise left the pane a shell under a program for as long as it ran. A
+    /// source scan.
+    #[test]
+    fn a_probe_that_finds_no_pid_looks_again_while_one_is_to_come() {
+        let pane = include_str!("pane.rs");
+        let pane = &pane[..pane.find("#[cfg(test)]").unwrap_or(pane.len())];
+        let body_of = |name: &str| {
+            let at = pane.find(name).unwrap_or_else(|| panic!("{name}"));
+            &pane[at..at + pane[at..].find("\n    }\n").expect("its end")]
+        };
+        let identity = body_of("    pub(crate) fn probe_identity(");
+        let no_pid = identity
+            .find("let Some(child) = session.child_pid() else {")
+            .expect("the pid");
+        assert!(
+            identity[no_pid..].contains("undecided: !session.child_settled()"),
+            "{identity}"
+        );
+        let program = body_of("    pub(crate) fn probe_program(");
+        let no_pid = program
+            .find("let Some(child) = session.child_pid() else {")
+            .expect("the pid");
+        assert!(
+            program[no_pid..].starts_with(
+                "let Some(child) = session.child_pid() else {\n            return !session.child_settled();"
+            ),
+            "{program}"
+        );
     }
 
     #[test]

@@ -3443,8 +3443,15 @@ impl Core {
         for _ in 0..64 {
             let now = Instant::now();
             for account in std::mem::take(&mut self.relist) {
+                // The terminals panes wait to be shown again are asked themselves too: the list
+                // waits for every terminal of the machine to answer, and says nothing of the
+                // program of one whose relay did not ([`Core::heard_of_found`]).
+                let found_again = self.found_again_on(&account);
                 if let Some(client) = self.hub.client_mut(&account) {
                     client.list();
+                    for terminal in &found_again {
+                        client.status(terminal);
+                    }
                 }
             }
             let accounts: Vec<String> = self.accounts.keys().cloned().collect();
@@ -3516,6 +3523,7 @@ impl Core {
                                 self.found(&account, list);
                                 self.listed_for_surveys(&account, list);
                             }
+                            Event::Status(status) => self.told_by_itself(&account, status),
                             Event::Lost { cause } => {
                                 self.lost_for_surveys(&account);
                                 self.answer_pictures(&account, None, None);
@@ -5518,9 +5526,10 @@ impl Core {
         awaiting.resumed = resume;
         if found {
             self.carry_local(hold, &mut awaiting.parts);
-            // A terminal found again is answered by the server's list of its terminals, which has
-            // the process id of its program: the list is asked for now, and again when the
-            // connection comes up.
+            // A terminal found again is answered with the process id of its program by the
+            // terminal itself and by the server's list of its terminals, whichever comes first
+            // ([`Core::heard_of_found`]): both are asked now, and again when the connection
+            // comes up.
             self.relist.insert(account.to_owned());
         }
         self.awaiting.insert(hold, awaiting);
@@ -5639,9 +5648,8 @@ impl Core {
         self.carry_local(hold, &mut awaiting.parts);
     }
 
-    /// The server listed its terminals: the panes that wait for one found again have the process
-    /// id of its program, and one the server does not have is let go of — the pane gets a new
-    /// terminal on its stream ([`Core::resumed_gone`]).
+    /// The server listed its terminals: each pane that waits for one found again is told what the
+    /// list says of it ([`Core::heard_of_found`]).
     fn found(&mut self, account: &str, list: &[Status]) {
         if !local::is_account(account) {
             return;
@@ -5657,31 +5665,67 @@ impl Core {
             })
             .collect();
         for (hold, terminal) in waiting {
-            // One whose program ended while the bateri was away is no terminal to show: the pane
-            // is given a new one, as it is when the server's word of the end comes before the
-            // list's (the ending is the same either way, and the old terminal is marked to end,
-            // which tells the server it was seen).
-            let Some(status) = list
-                .iter()
-                .find(|status| status.id == terminal && status.exit.is_none())
-            else {
-                self.resumed_gone(hold);
-                continue;
-            };
-            let Some(awaiting) = self.awaiting.remove(&hold) else {
-                continue;
-            };
-            let line = awaiting.parts.trace.slow_line(
-                awaiting.parts.pane.as_str(),
-                self.shared.backend.slow_open(),
-                Instant::now(),
-            );
-            if let Some(line) = line {
-                self.shared.backend.log_line(&line);
-            }
-            awaiting.parts.pid.set(status.pid);
+            let status = list.iter().find(|status| status.id == terminal);
+            self.heard_of_found(hold, status);
         }
         self.open_gates();
+    }
+
+    /// A terminal said what it is ([`Client::status`], asked with every list): the pane that waits
+    /// for it to be shown again is told, as by the list ([`Core::heard_of_found`]).
+    fn told_by_itself(&mut self, account: &str, status: &Status) {
+        if !local::is_account(account) {
+            return;
+        }
+        let hold = self.awaiting.iter().find_map(|(hold, awaiting)| {
+            (awaiting.resumed.as_ref() == Some(&status.id)).then_some(*hold)
+        });
+        if let Some(hold) = hold {
+            self.heard_of_found(hold, Some(status));
+            self.open_gates();
+        }
+    }
+
+    /// The terminals of `account` that panes wait for to be shown again: none but this Mac's.
+    fn found_again_on(&self, account: &str) -> Vec<SessionId> {
+        if !local::is_account(account) {
+            return Vec::new();
+        }
+        self.awaiting
+            .values()
+            .filter_map(|awaiting| awaiting.resumed.clone())
+            .collect()
+    }
+
+    /// What the server said of the terminal the pane `hold` waits to be shown again: its row in
+    /// the list (`None` for a list without one) or its own word. A terminal the server does not
+    /// have, or whose program ended while the bateri was away, is no terminal to show: the pane is
+    /// given a new one, as it is when the server's word of the end comes first (the ending is the
+    /// same either way, and the old terminal is marked to end, which tells the server it was
+    /// seen). One that names no process is no answer: kablo lists a terminal whose relay did not
+    /// answer it in time as broken, with nothing of its program, and the pane would be settled
+    /// with no pid and never know what runs in it. It waits for the terminal's own word, which
+    /// comes when its relay answers. Else the pane has the process id of its program.
+    fn heard_of_found(&mut self, hold: HoldId, status: Option<&Status>) {
+        let Some(status) = status.filter(|status| status.exit.is_none()) else {
+            self.resumed_gone(hold);
+            return;
+        };
+        if status.pid == 0 {
+            return;
+        }
+        let Some(awaiting) = self.awaiting.remove(&hold) else {
+            return;
+        };
+        let line = awaiting.parts.trace.slow_line(
+            awaiting.parts.pane.as_str(),
+            self.shared.backend.slow_open(),
+            Instant::now(),
+        );
+        if let Some(line) = line {
+            self.shared.backend.log_line(&line);
+        }
+        awaiting.parts.pid.set(status.pid);
     }
 
     /// The terminal a pane was to be shown again is not there (the server does not list it, or

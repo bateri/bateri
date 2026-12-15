@@ -6592,6 +6592,62 @@ fn the_pane_after_a_kablo_that_could_not_be_reached_is_given_its_terminal_when_i
     );
 }
 
+/// A terminal found again is told the process id of its program by the terminal itself, and not
+/// only by kablo's list of the machine's terminals, which waits for every relay to answer: one that
+/// is slow held back the pid of every pane, and one that did not answer it at all was listed with
+/// no pid, which settled its pane with none — the pane never knew what ran in it. Such a row is no
+/// answer: the pane waits, and is told when the terminal's relay answers.
+#[test]
+fn a_terminal_found_again_is_told_its_pid_by_itself_and_a_row_that_has_none_is_no_answer() {
+    let ledger = Arc::new(Ledger::memory());
+    let world = Fake::new(Bridge::new(Age::Current));
+    let first = Rig::kept("local-own-status", world.clone(), ledger.clone(), END_GRACE);
+    // Two panes, each with its terminal; the second's relay will not answer.
+    let (pane, other_pane) = (
+        a_pane(),
+        PaneUuid::parse("6B2F3E4D-5C6B-7A89-98A7-B6C5D4E3F2A1").expect("a pane"),
+    );
+    let one = open_local(&first, &pane).expect("a terminal");
+    let two = open_local(&first, &other_pane).expect("a terminal");
+    let other = ledger.local_terminal_of(&other_pane).expect("its terminal");
+    drop((one, two));
+    first.service.stop();
+    world.bridge().hold_lists();
+    world.bridge().unanswering(&other);
+
+    let second = Service::start_with(&first.dir, world.clone(), ledger.clone(), END_GRACE)
+        .expect("a second service");
+    let ask = |pane: &PaneUuid| {
+        let (stream, ask) =
+            LocalAsk::new(pane, a_shell(), MAC, a_launch(), second.found_again(pane))
+                .expect("a request");
+        second.submit_local(ask);
+        stream
+    };
+    let stream = ask(&pane);
+    let unanswered = ask(&other_pane);
+    // The list waits; the terminal says its pid itself.
+    until("the pid, from the terminal", || {
+        stream.pid.get() == Some(crate::kablo::fake::FAKE_PID)
+    });
+    until("the other asked", || world.bridge().unanswered(&other) > 0);
+    assert!(!unanswered.pid.is_settled(), "its relay has not answered");
+
+    // The list comes, with a row that says nothing of the other's program, and then its relay
+    // answers: in that order, on the one connection.
+    {
+        let mut bridge = world.bridge();
+        bridge.release_lists();
+        bridge.answers(&other);
+    }
+    until("the other's pid, when its relay answers", || {
+        unanswered.pid.get() == Some(crate::kablo::fake::FAKE_PID)
+    });
+    assert!(!unanswered.status.is_ordinary());
+    assert_eq!(ledger.local_terminal_of(&other_pane), Some(other));
+    second.stop();
+}
+
 /// A terminal found again may have a program that lives: it is waited for however long kablo does
 /// not come, and is neither ended nor made an ordinary shell for the reason a new one is.
 #[test]
@@ -7832,10 +7888,12 @@ fn a_terminal_the_server_does_not_have_is_made_again_for_the_pane_and_the_old_on
         .expect("the pane's terminal");
     assert_ne!(made, lost);
     assert!(world.bridge().has(&made));
-    assert!(
-        ledger.ending(local::ACCOUNT).contains(&lost),
-        "the one that is not there is marked to end, so that it is not found again"
-    );
+    // The one that is not there is not found again: marked to end, and forgotten once the server
+    // says, to the question the pane asked the terminal itself, that it does not have it.
+    until("the one that is not there forgotten", || {
+        !ledger.terminals_of(local::ACCOUNT).contains(&lost)
+    });
+    assert!(!ledger.ending(local::ACCOUNT).contains(&lost));
 }
 
 #[test]
@@ -8354,12 +8412,13 @@ fn a_terminal_found_again_and_left_running_is_not_named_for_the_pane_that_has_a_
 /// The terminal found again is attached, and the server has not said what runs in it yet, when
 /// the person's choice comes: it has come, and the choice is not taken — what was typed before it
 /// went to the terminal, which is not hidden behind a shell; what is typed after goes there too.
-/// The click ends the pane's wait all the same, at once: the line goes, and the pid comes with the
-/// server's list.
+/// The click ends the pane's wait all the same, at once: the line goes, and the pid comes when the
+/// server says it.
 #[test]
 fn a_choice_that_comes_after_the_terminal_found_again_was_attached_is_not_taken() {
     let back = Comeback::leaves("local-chose-late", b"x\r\n");
     back.world.bridge().hold_lists();
+    back.world.bridge().hold_statuses();
     let second = back.arrives();
     let (stream, ask) = LocalAsk::new(
         &back.pane,
@@ -8373,7 +8432,7 @@ fn a_choice_that_comes_after_the_terminal_found_again_was_attached_is_not_taken(
     until("the terminal attached", || {
         back.world.bridge().is_attached(&back.terminal)
     });
-    assert!(!stream.pid.is_settled(), "its list has not come");
+    assert!(!stream.pid.is_settled(), "the server has not said it");
     let pid = stream.pid.clone();
     // What the pane does when its wait is over: the line goes.
     let wait_over = Arc::new(AtomicBool::new(false));
@@ -8404,9 +8463,10 @@ fn a_choice_that_comes_after_the_terminal_found_again_was_attached_is_not_taken(
     until("the pane's wait over at the click", || {
         wait_over.load(Ordering::SeqCst)
     });
-    assert!(!pid.is_settled(), "the list has not come");
+    assert!(!pid.is_settled(), "the server has not said it");
     assert_eq!(pid.get(), None);
     back.world.bridge().release_lists();
+    back.world.bridge().release_statuses();
     until("the terminal's program", || pid.get().is_some());
     assert!(!status.is_ordinary(), "a shell took the pane");
     assert_eq!(pid.get(), Some(crate::kablo::fake::FAKE_PID));
@@ -8431,6 +8491,7 @@ fn a_choice_that_comes_after_the_terminal_found_again_was_attached_is_not_taken(
 fn a_choice_not_taken_is_offered_again_when_the_terminal_found_again_is_gone_after_all() {
     let back = Comeback::leaves("local-chose-late-gone", b"x\r\n");
     back.world.bridge().hold_lists();
+    back.world.bridge().hold_statuses();
     back.world.bridge().hold_created();
     let second = back.arrives();
     let (stream, ask) = LocalAsk::new(
@@ -8481,9 +8542,10 @@ fn a_choice_not_taken_is_offered_again_when_the_terminal_found_again_is_gone_aft
     until("the pane's wait over at the click", || {
         wait_over.load(Ordering::SeqCst) == 1
     });
-    // The terminal is gone after all: its program ended before the list came.
+    // The terminal is gone after all: its program ended before the server said what it was.
     back.world.bridge().exit(&back.terminal, Exit::Code(0));
     back.world.bridge().release_lists();
+    back.world.bridge().release_statuses();
     until("a new terminal asked for the pane", || {
         back.ledger
             .local_terminal_of(&back.pane)

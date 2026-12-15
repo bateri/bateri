@@ -3118,15 +3118,14 @@ impl Drop for Stopped {
     }
 }
 
-/// A terminal found again is shown from its own connection, and what runs in it is said by
-/// kablo's list of the machine's terminals, which waits for every one of them to answer. Beside a
-/// terminal whose relay does not answer (it is busy, or stuck) the past is read well before the
-/// pid is known: nothing that reads the running program may start at the end of the past alone,
-/// or it finds no process to ask about and the pane shows a shell at its prompt, dock and all,
-/// over a program that runs.
+/// Two terminals found again, the relay of one stopped (busy, or stuck). kablo's list of the
+/// machine's terminals waits for every relay to answer, and lists one that did not in time as
+/// broken, with no process id. The pane of the other is told its pid by its own relay, not after
+/// the list; the pane of the stopped one is told when its relay goes on. It was settled with no
+/// pid, and never knew what ran in it (a shell's icon, the prompt bar under a program).
 #[test]
 #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
-fn a_terminal_found_again_beside_a_relay_that_does_not_answer_is_not_asked_about_before_its_pid() {
+fn a_terminal_found_again_is_told_its_pid_by_its_relay_and_one_that_was_stopped_when_it_goes_on() {
     use crate::kablo::service::LocalAsk;
     let Some(bundle) = release() else {
         eprintln!("SKIPPED: there is no kablo release to run (../kablo/dist or KABLO_DIST)");
@@ -3211,47 +3210,46 @@ fn a_terminal_found_again_beside_a_relay_that_does_not_answer_is_not_asked_about
     assert_eq!(unsafe { libc::kill(relay, libc::SIGSTOP) }, 0);
     let stopped = Stopped(relay);
 
-    // The next bateri: the first pane finds its terminal and reads its past, and the list that
-    // says its pid is still waiting for the relay that does not answer.
+    // The next bateri finds both terminals.
     let service = Service::start(&service_dir, backend, ledger.clone()).expect("a second service");
-    let mut options = plain_options(script, &ground.home);
-    options.pane_uuid = Some(panes[0].clone());
-    let launch = options.child_launch();
-    let (spec, size) = new_session(&launch, 1000);
-    let (stream, ask) = LocalAsk::new(
-        &panes[0],
-        spec,
-        size,
-        launch,
-        service.found_again(&panes[0]),
-    )
-    .unwrap_or_else(|_| panic!("a stream for the pane"));
-    service.submit_local(ask);
-    let session = bt_core::Session::streamed(
-        options,
-        Arc::new(Ends::default()) as Arc<dyn bt_core::Wake>,
-        stream,
-    )
-    .expect("a session over the stream");
-    assert!(session.is_shown_again());
+    let shown_again = |pane: &bt_core::PaneUuid| {
+        let mut options = plain_options(script, &ground.home);
+        options.pane_uuid = Some(pane.clone());
+        let launch = options.child_launch();
+        let (spec, size) = new_session(&launch, 1000);
+        let (stream, ask) = LocalAsk::new(pane, spec, size, launch, service.found_again(pane))
+            .unwrap_or_else(|_| panic!("a stream for the pane"));
+        service.submit_local(ask);
+        bt_core::Session::streamed(
+            options,
+            Arc::new(Ends::default()) as Arc<dyn bt_core::Wake>,
+            stream,
+        )
+        .expect("a session over the stream")
+    };
+    let session = shown_again(&panes[0]);
+    let unanswered = shown_again(&panes[1]);
+    assert!(session.is_shown_again() && unanswered.is_shown_again());
+    // The first pane: its past, and its pid from its own relay.
     waits_for("the past read", || !session.replaying());
     assert!(shows(&session, "READY"));
-    assert_eq!(
-        session.child_pid(),
-        None,
-        "the past was read before the list said the pid: the list waits for the other relay"
-    );
-    assert!(
-        !session.front_known(),
-        "nothing asks what runs in the terminal while there is no process to ask about"
-    );
-    waits_for("the pid", || session.front_known());
+    waits_for("its pid", || session.front_known());
     assert!(session.child_pid().is_some_and(|pid| pid > 1));
+    // The second waits for its relay, whatever the list said of it meanwhile.
+    assert!(!unanswered.child_settled(), "its relay has not answered");
 
+    // Its relay goes on: its past, and its pid.
     drop(stopped);
+    waits_for("the other's past read", || !unanswered.replaying());
+    assert!(shows(&unanswered, "READY"));
+    waits_for("the other's pid", || unanswered.child_pid().is_some());
+    assert!(unanswered.front_known());
+
     service.end_all(&panes, Duration::from_secs(10));
-    waits_for("the session to see the end", || !session.reader_alive());
-    drop(session);
+    waits_for("the sessions to see the end", || {
+        !session.reader_alive() && !unanswered.reader_alive()
+    });
+    drop((session, unanswered));
     service.stop();
 }
 
