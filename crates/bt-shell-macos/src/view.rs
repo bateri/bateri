@@ -2580,7 +2580,7 @@ fn dropped_address(board: &NSPasteboard) -> Option<String> {
 /// web address would find a root-anchored path on the input line. The rule
 /// is "only file URLs" and a text/URL drop is out of scope; the
 /// registration was right, the code was missing.
-fn dropped_paths(board: &NSPasteboard) -> Vec<String> {
+pub(crate) fn dropped_paths(board: &NSPasteboard) -> Vec<String> {
     let classes: Retained<NSArray<AnyClass>> = NSArray::from_slice(&[NSURL::class()]);
     // SAFETY: both conditions of the signature are met - the class array
     // carries a real class (`NSURL`) and no options dictionary is given (`None`).

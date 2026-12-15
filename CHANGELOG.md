@@ -18,6 +18,7 @@ of every installed copy. A version without a section is not released.
 
 ### Changed
 
+- **A program pane can copy or cut files for another pane to paste, and paste what Finder copied.** The newest copy wins, wherever it was made; pasting is the same as dropping: a move on one machine for a cut, a copy otherwise.
 - **Dropping a program's files on a terminal pane types the path only if the file is on that terminal's machine.** A file from another machine is copied into the folder the shell is in, nothing is typed, and the transfer line says where it went. Every path you drop, from Finder or from a program, now has a space after it.
 
 ### Fixed

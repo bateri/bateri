@@ -90,8 +90,8 @@ use bt_shell_common::kablo::ledger::{ViewMark, WaitCause};
 use bt_shell_common::kablo::roster::Background;
 use bt_shell_common::kablo::service::{Answer, PaneLink, Shown};
 use bt_shell_common::native_view::{
-    Bars, CarryOut, Cursor as PageCursor, Fault as PageFault, Fill as PageFill, GesturePhase,
-    Host as PageDriveHost, Id as PageId, Input, Key as PageKey, Keyboard, LookSlot,
+    Bars, CarryOut, CopyFiles, Cursor as PageCursor, Fault as PageFault, Fill as PageFill,
+    GesturePhase, Host as PageDriveHost, Id as PageId, Input, Key as PageKey, Keyboard, LookSlot,
     Menu as PageMenu, Mods as PageMods, Opening, PageEditors, PageHandle, Panel as PagePanel,
     Phase, Point as PagePoint, Press as PagePress, Rect as PageRect, Route, Scrolling,
     TerminalLook, caret_width_pt, copy_key, terminal_look,
@@ -9094,6 +9094,7 @@ impl TerminalPane {
     /// ([`PageHost::ended`]), and is not said twice.
     fn note_view_end(&self, ending: &bt_core::pencere::Ending, program: Option<&str>) {
         self.carried_ended();
+        self.copied_ended();
         let said = self.ivars().view_end_said.replace(false);
         if said
             && matches!(
@@ -10657,6 +10658,14 @@ impl PageDriveHost for PageHost<'_> {
             .map_or(Osc52::Off, |session| session.osc52());
         if self.up() && mode.lets_a_page_copy(by_person) {
             clipboard::copy(&NSPasteboard::generalPasteboard(), Some(text));
+        }
+    }
+
+    /// The page copied or cut files (⌘C, ⌘X): they are put on the pasteboard by name of a record the
+    /// process keeps ([`TerminalPane::copy_pane_files`]).
+    fn copy_files(&mut self, files: CopyFiles) {
+        if self.up() {
+            self.0.copy_pane_files(files);
         }
     }
 

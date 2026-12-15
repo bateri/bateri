@@ -27,7 +27,7 @@ use objc2_app_kit::{
     NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardTypePNG,
     NSPasteboardTypeString, NSPasteboardTypeTIFF,
 };
-use objc2_foundation::{NSArray, NSData, NSDictionary, NSString};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, ns_string};
 
 /// How many times bateri itself wrote the pasteboard ([`copy`] is its only way to): a count that
 /// says whether a change of the pasteboard was the person's own copy in bateri (a key, a menu
@@ -81,6 +81,32 @@ pub(crate) fn copy(board: &NSPasteboard, text: Option<String>) -> bool {
     // sequential; the tests set up the same order with
     // [`tests::pasteboard_lock`].
     unsafe { board.setString_forType(&string, NSPasteboardTypeString) }
+}
+
+/// The pasteboard type of the files a pane's page copied: its content names the record of them that
+/// bateri keeps in the process ([`crate::pane_board`]) and nothing else, so that what is pasted is
+/// never what the pasteboard says but what the record holds, and only while the pasteboard is
+/// the one the record was written to.
+pub(crate) fn pane_files_type() -> &'static NSString {
+    ns_string!("dev.bateri.pane-files")
+}
+
+/// Puts `token` (the name of a record of copied files) on the pasteboard in place of what was
+/// there, as the only thing on it: the number of the pasteboard's change that this is, for the
+/// record to be held to, or `None` where it could not be written.
+pub(crate) fn write_pane_files(board: &NSPasteboard, token: &str) -> Option<isize> {
+    OWN_WRITES.fetch_add(1, Ordering::Relaxed);
+    board.clearContents();
+    let string = NSString::from_str(token);
+    let written = board.setString_forType(&string, pane_files_type());
+    written.then(|| board.changeCount())
+}
+
+/// The token of the copied files on the pasteboard, if it holds that type, and the number of the
+/// change the pasteboard is at.
+pub(crate) fn read_pane_files(board: &NSPasteboard) -> Option<(String, isize)> {
+    let token = board.stringForType(pane_files_type())?.to_string();
+    Some((token, board.changeCount()))
 }
 
 /// Reads the text on the pasteboard. If there is none (`None`) pasting is silent.
@@ -241,6 +267,29 @@ pub(crate) mod tests {
         };
         assert!(copy(&board, Some("hello".to_owned())));
         assert_eq!(read(&board).as_deref(), Some("hello"));
+    }
+
+    /// The token of copied files is the only thing a write of them puts on the board, a read gives
+    /// back what was written with the change that wrote it, and any later write is another change.
+    #[test]
+    fn the_token_of_copied_files_is_held_to_the_change_that_wrote_it() {
+        let _pasteboard = pasteboard_lock();
+        let Some(board) = board() else {
+            eprintln!("{HEADLESS}");
+            return;
+        };
+        assert_eq!(read_pane_files(&board), None, "no token on a board of text");
+        let change = write_pane_files(&board, "0123456789abcdef0123456789abcdef").expect("written");
+        assert_eq!(
+            read_pane_files(&board),
+            Some(("0123456789abcdef0123456789abcdef".to_owned(), change))
+        );
+        assert_eq!(read(&board), None, "no words are on the board with it");
+        // Anything written after it, here or in another application, is another change.
+        assert!(copy(&board, Some("later".to_owned())));
+        assert_eq!(read_pane_files(&board), None);
+        let again = write_pane_files(&board, "ffffffffffffffffffffffffffffffff").expect("written");
+        assert_ne!(again, change);
     }
 
     #[test]

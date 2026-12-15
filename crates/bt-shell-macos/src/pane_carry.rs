@@ -180,11 +180,24 @@ impl TerminalPane {
         carry: &Carry,
         mask: NSDragOperation,
     ) -> Option<NSDragOperation> {
+        self.carried_files_for(origin, carry, mask, false)
+    }
+
+    /// As [`Self::carried_files_over`]; where the files are **pasted** and not dragged, the pane
+    /// that copied them may be this one (a drag let go on the pane it began in does nothing, a paste
+    /// into another folder of it is what ⌘V is for).
+    fn carried_files_for(
+        &self,
+        origin: &Origin,
+        carry: &Carry,
+        mask: NSDragOperation,
+        pasting: bool,
+    ) -> Option<NSDragOperation> {
         if self.files_mode() != Some(true) || carry.files.is_empty() {
             return None;
         }
         let refused = Some(NSDragOperation::None);
-        if origin.pane.id() == self.id() || origin.drag.is_none() {
+        if (origin.pane.id() == self.id() && !pasting) || origin.drag.is_none() {
             return refused;
         }
         let same = same_machine(&self.carry_machine(), &origin.pane.carry_machine());
@@ -215,7 +228,19 @@ impl TerminalPane {
         at: PagePoint,
         mask: NSDragOperation,
     ) -> bool {
-        let Some(operation) = self.carried_files_over(origin, carry, mask) else {
+        self.take_carried(origin, carry, at, mask, false)
+    }
+
+    /// [`Self::take_pane_carry`] for a drop (`pasting` false) or a paste ([`Self::paste_pane_files`]).
+    pub(crate) fn take_carried(
+        &self,
+        origin: &Origin,
+        carry: &Carry,
+        at: PagePoint,
+        mask: NSDragOperation,
+        pasting: bool,
+    ) -> bool {
+        let Some(operation) = self.carried_files_for(origin, carry, mask, pasting) else {
             return false;
         };
         let (Some(session), Some(drag)) = (self.session(), origin.drag) else {
@@ -765,7 +790,7 @@ impl TerminalPane {
 
 /// The pane `carrier` lets go of one hold of its drag `drag`: with the last, what it kept of the drag is forgotten,
 /// the promises it made to other applications for it too.
-fn let_go(carrier: &TerminalPane, drag: u64) {
+pub(crate) fn let_go(carrier: &TerminalPane, drag: u64) {
     let last = carrier.finder_drops().borrow_mut().drags_mut().unpin(drag);
     if last {
         carrier.forget_drag(drag);
