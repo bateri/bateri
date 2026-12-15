@@ -28,14 +28,15 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::SystemTime;
 
 use bt_core::Session;
 use bt_core::pencere::{
-    Entry, EntryError, FetchError, FileError, FileGrant, FolderPage, ReadError, StageError, ViewId,
+    Entry, EntryError, FetchError, FileError, FileGrant, FolderPage, Left, ReadError, StageError,
+    ViewId,
 };
 use pencere_sandbox::ImageLimits;
 use pencere_view::{FileEntry, Saving};
@@ -43,8 +44,9 @@ use pencere_view::{FileEntry, Saving};
 use super::folders::{Folder, has_room};
 use super::places::{Ending, Landing, Naming, Place, Settle};
 use super::reading::GivenDir;
-use super::relay::Stream;
+use super::relay::{Readable, Stream, Waker};
 use super::transfers::{Ground, Transfers, Waits};
+use super::tree::{Listing, Tree};
 use crate::stage::Way;
 
 /// The name a file the person gave has for the view that draws it: `file:` and its handle.
@@ -215,6 +217,9 @@ pub(super) enum Row {
     /// A folder the person gave, which the program lists a page at a time and opens the files of
     /// (§8.14).
     Dir(Arc<GivenDir>),
+    /// A folder another pane's program is building, which this view's program lists a page at a time
+    /// and opens the files of as it is built (§8.14, [`Tree`]).
+    RelayDir(Arc<Tree>),
 }
 
 enum Job {
@@ -254,17 +259,23 @@ enum Job {
     Finish {
         finish: u32,
         folder: String,
+        left: Vec<Left>,
     },
     AbortFolder {
         folder: String,
     },
+    /// What a parked `list` or read waits on has changed: they are looked at again. The flag, where
+    /// there is one, is the waker's: it is let down before they are looked at.
+    Look(Option<Arc<AtomicBool>>),
+    /// Bytes of the files of a folder were read: the `make`s that waited for them are looked at again.
+    Release(Option<Arc<AtomicBool>>),
 }
 
 /// The files of the view a pane shows: its handles and the thread that reads and writes them.
 pub struct ViewFiles {
     table: Arc<Mutex<HashMap<String, Row>>>,
     /// The worker's queue, made by the first job.
-    jobs: Mutex<Option<Sender<Job>>>,
+    jobs: Arc<Mutex<Option<Sender<Job>>>>,
     outcomes: Arc<dyn Outcomes>,
     quarantine: Quarantine,
     /// The folder of files the pane made itself, made by the first (see [`Self::scratch`]).
@@ -291,7 +302,7 @@ impl ViewFiles {
     pub fn new(outcomes: Arc<dyn Outcomes>, quarantine: Quarantine) -> Self {
         Self {
             table: Arc::default(),
-            jobs: Mutex::new(None),
+            jobs: Arc::default(),
             outcomes,
             quarantine,
             scratch: Mutex::new(None),
@@ -378,6 +389,36 @@ impl ViewFiles {
         lock(&self.table).insert(handle.to_owned(), Row::Relayed(stream));
     }
 
+    /// `handle` names a folder another pane's program is building, which this view's program lists a
+    /// page at a time and opens the files of as it is built (§8.14, [`Tree`]). To be called before
+    /// the handle is told to the page.
+    pub fn keep_relay_dir(&self, handle: &str, tree: Arc<Tree>) {
+        tree.link()
+            .on_reader(self.waker(|queued| Job::Look(Some(queued))));
+        lock(&self.table).insert(handle.to_owned(), Row::RelayDir(tree));
+    }
+
+    /// What is told, on whichever thread, to have the worker look again at what it parked or held.
+    /// The worker is started now, so that nobody who wakes it has to. Many wakes are one job.
+    fn waker(&self, job: fn(Arc<AtomicBool>) -> Job) -> Waker {
+        self.send(Job::Look(None));
+        let queued = Arc::new(AtomicBool::new(false));
+        let jobs = Arc::downgrade(&self.jobs);
+        Box::new(move || {
+            if queued.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let sent = jobs.upgrade().is_some_and(|jobs| {
+                lock(&jobs)
+                    .as_ref()
+                    .is_some_and(|sender| sender.send(job(Arc::clone(&queued))).is_ok())
+            });
+            if !sent {
+                queued.store(false, Ordering::Release);
+            }
+        })
+    }
+
     /// `handle` names the place `target` the person chose in the Save panel. To be called before
     /// the handle is told to the page.
     pub fn keep_save(&self, handle: &str, target: PathBuf) {
@@ -402,13 +443,30 @@ impl ViewFiles {
         lock(&self.table).insert(handle.to_owned(), Row::Folder(folder));
     }
 
+    /// `handle` names the folder the program of another pane is asked for, to be built as
+    /// [`Self::keep_dropped_folder`]'s is, and read by the program of the pane that wants it as it is
+    /// built, by `tree`: what the folder's files have written and the other has not read is what the
+    /// next file waits on ([`WINDOW`](super::WINDOW)). `target` is only where its hidden folder is.
+    pub fn keep_relayed_folder(
+        &self,
+        handle: &str,
+        target: PathBuf,
+        settle: Settle,
+        tree: Arc<Tree>,
+    ) {
+        tree.link()
+            .on_writer(self.waker(|queued| Job::Release(Some(queued))));
+        let folder = Folder::relayed(handle, target, settle, tree);
+        lock(&self.table).insert(handle.to_owned(), Row::Folder(folder));
+    }
+
     /// The place of an application's promise `handle` names, if it names one: a file's or a
     /// folder's.
     fn landing(&self, handle: &str) -> Option<Arc<Landing>> {
         match lock(&self.table).get(handle)? {
             Row::Save(place) => place.landing.clone(),
             Row::Folder(folder) => Some(folder.landing()),
-            Row::Given(_) | Row::Relayed(_) | Row::Dir(_) => None,
+            Row::Given(_) | Row::Relayed(_) | Row::Dir(_) | Row::RelayDir(_) => None,
         }
     }
 
@@ -458,10 +516,12 @@ impl ViewFiles {
         };
         // A folder's program is patient as long as a fetch of any file of it is: they run under
         // the handles of the files and not the folder's.
+        // So is a folder built for another pane, whose next file waits for what that pane has not
+        // yet read: the program waits on the terminal then, and is not silent.
         let fetching = self.transfers.fetching(handle)
-            || self
-                .folder(handle)
-                .is_some_and(|folder| folder.fetching(&self.transfers));
+            || self.folder(handle).is_some_and(|folder| {
+                folder.fetching(&self.transfers) || folder.held().load(Ordering::Acquire) > 0
+            });
         if touches != seen || fetching {
             Watch::Moving(touches)
         } else {
@@ -504,7 +564,9 @@ impl ViewFiles {
     pub fn given(&self, handle: &str) -> Option<GivenFile> {
         match lock(&self.table).get(handle)? {
             Row::Given(source) => Some(source.clone()),
-            Row::Save(_) | Row::Folder(_) | Row::Relayed(_) | Row::Dir(_) => None,
+            Row::Save(_) | Row::Folder(_) | Row::Relayed(_) | Row::Dir(_) | Row::RelayDir(_) => {
+                None
+            }
         }
     }
 
@@ -557,15 +619,30 @@ impl ViewFiles {
     /// gave and the files opened in them are held no more. A read that is out for one is answered
     /// as of a file that is gone, and the session ignores the answer.
     pub fn let_go(&self, handles: &[String]) {
-        let mut table = lock(&self.table);
-        for handle in handles {
-            if matches!(
-                table.get(handle),
-                Some(Row::Given(_) | Row::Dir(_) | Row::Relayed(_))
-            ) {
-                table.remove(handle);
+        let gone: Vec<Row> = {
+            let mut table = lock(&self.table);
+            let mut gone = Vec::new();
+            for handle in handles {
+                if matches!(
+                    table.get(handle),
+                    Some(Row::Given(_) | Row::Dir(_) | Row::Relayed(_) | Row::RelayDir(_))
+                ) && let Some(row) = table.remove(handle)
+                {
+                    gone.push(row);
+                }
+            }
+            gone
+        };
+        // What another pane's program wrote for a view that lets go of it is not kept.
+        for row in gone {
+            match row {
+                Row::Relayed(stream) => stream.delete(),
+                Row::RelayDir(tree) => tree.discard(),
+                _ => {}
             }
         }
+        // A read of what was let go of that is parked is answered as of a file that is gone.
+        self.send(Job::Look(None));
     }
 
     /// Writes `bytes` at `offset` of the save `handle` names; with `end` they are the last, and
@@ -600,11 +677,13 @@ impl ViewFiles {
     }
 
     /// Gives the folder `folder` names its name, after the writes before it; what came of it is told
-    /// to the session ([`Outcomes::folder_finished`]).
-    pub fn finish_folder(&self, finish: u32, folder: &str) {
+    /// to the session ([`Outcomes::folder_finished`]). `left` is what the program could not send:
+    /// told to the pane that reads a folder built for it, with the last page of its listing.
+    pub fn finish_folder(&self, finish: u32, folder: &str, left: Vec<Left>) {
         self.send(Job::Finish {
             finish,
             folder: folder.to_owned(),
+            left,
         });
     }
 
@@ -682,6 +761,9 @@ impl ViewFiles {
                 quarantine: Arc::clone(&self.quarantine),
                 parts: Arc::clone(&self.parts),
                 floor: Arc::clone(&self.floor),
+                lists: Vec::new(),
+                reads: Vec::new(),
+                held: Vec::new(),
             };
             if std::thread::Builder::new()
                 .name("view-files".into())
@@ -711,7 +793,7 @@ impl ViewFiles {
             }
             Job::List { list, .. } => self.outcomes.folder_listed(list, Err(ReadError::Io)),
             Job::OpenIn { open, .. } => self.outcomes.folder_opened(open, Err(ReadError::Io)),
-            Job::Abort { .. } | Job::AbortFolder { .. } => {}
+            Job::Abort { .. } | Job::AbortFolder { .. } | Job::Look(_) | Job::Release(_) => {}
         }
     }
 }
@@ -901,6 +983,32 @@ pub fn place_dropped_folder(
     })
 }
 
+/// The place the program of the pane that carries a **folder** is asked for the folder to be built in,
+/// for the pane that reads it as it is built ([`Tree`]): as [`place_dropped_folder`] makes it, with the
+/// tree told every entry and every file read by the other pane as it is written. `target` is only where the
+/// hidden folder is made beside; `settle` is told how the folder ended.
+pub fn place_relayed_folder(
+    session: &Session,
+    files: &ViewFiles,
+    view: ViewId,
+    name: &str,
+    target: PathBuf,
+    settle: Settle,
+    tree: Arc<Tree>,
+) -> Option<Saving> {
+    let Some(dropped) = session.grant_dropped_folder(view, name) else {
+        settle.end(Ending::Failed(
+            "The view that carried the folder has ended.".to_owned(),
+        ));
+        return None;
+    };
+    files.keep_relayed_folder(&dropped.handle, target, settle, tree);
+    Some(Saving {
+        handle: dropped.handle,
+        name: dropped.name,
+    })
+}
+
 /// The terminal gives up the place `handle` names, which an application asked for (the promise ends
 /// as `ending` says, with nothing written left): the session is told first, so that the program is
 /// refused what it sends for it and told `cancelled` for a fetch that was under way, and then the
@@ -927,9 +1035,115 @@ struct Worker {
     parts: Arc<Mutex<HashMap<String, Part>>>,
     /// How much of the disk a drop leaves free at the least.
     floor: Arc<AtomicU64>,
+    /// The `list`s of folders another pane is building that have no entry to give yet.
+    lists: Vec<Parked>,
+    /// The reads of files another pane is writing that are of bytes not written yet.
+    reads: Vec<Parked>,
+    /// The `make`s of files of folders built for another pane that wait for its reads, in order.
+    held: Vec<Held>,
+}
+
+/// A `list` or a read that waits for the other pane.
+struct Parked {
+    id: u32,
+    handle: String,
+    /// The budget of a `list`, the offset of a read.
+    a: u64,
+    /// The length of a read.
+    b: u64,
+}
+
+/// A `make` of a file that waits.
+struct Held {
+    make: u32,
+    folder: String,
+    parts: Vec<String>,
+    entry: Entry,
 }
 
 impl Worker {
+    /// A page of the folder `handle` names, which waits where it is of a folder being built and has
+    /// no entry to give.
+    fn list(&mut self, list: u32, handle: &str, budget: usize) {
+        let row = lock(&self.table).get(handle).cloned();
+        let result = match row {
+            Some(Row::Dir(dir)) => dir.list(budget),
+            Some(Row::RelayDir(tree)) => match tree.list(budget) {
+                Listing::Page(page) => Ok(page),
+                Listing::Wait => {
+                    self.lists.push(Parked {
+                        id: list,
+                        handle: handle.to_owned(),
+                        a: budget as u64,
+                        b: 0,
+                    });
+                    return;
+                }
+                Listing::Failed(error) => Err(error),
+            },
+            _ => Err(ReadError::Gone),
+        };
+        self.outcomes.folder_listed(list, result);
+    }
+
+    /// A read of the file `handle` names, which waits where it is of a file another pane is
+    /// writing and the bytes are not there.
+    fn read(&mut self, read: u32, handle: &str, offset: u64, length: u64) {
+        let row = lock(&self.table).get(handle).cloned();
+        let result = match row {
+            Some(Row::Given(source)) => read_range(&source, offset, length),
+            Some(Row::Relayed(stream)) => match stream.readable(offset, length) {
+                Readable::Now => stream.read(offset, length),
+                Readable::Later => {
+                    self.reads.push(Parked {
+                        id: read,
+                        handle: handle.to_owned(),
+                        a: offset,
+                        b: length,
+                    });
+                    return;
+                }
+                Readable::Never => Err(FileError::Gone),
+            },
+            _ => Err(FileError::Gone),
+        };
+        self.outcomes.file_read(read, result);
+    }
+
+    /// What waited for another pane is looked at again.
+    fn look_again(&mut self) {
+        for parked in std::mem::take(&mut self.lists) {
+            self.list(
+                parked.id,
+                &parked.handle,
+                usize::try_from(parked.a).unwrap_or(0),
+            );
+        }
+        for parked in std::mem::take(&mut self.reads) {
+            self.read(parked.id, &parked.handle, parked.a, parked.b);
+        }
+    }
+
+    /// The `make`s that waited for another pane's reads are done, in their order, as far as the
+    /// reads have gone.
+    fn release(&mut self) {
+        let mut blocked: Vec<String> = Vec::new();
+        for held in std::mem::take(&mut self.held) {
+            let found = self.folder(&held.folder);
+            let stops = blocked.contains(&held.folder) || found.as_ref().is_some_and(|f| f.holds());
+            if stops {
+                blocked.push(held.folder.clone());
+                self.held.push(held);
+                continue;
+            }
+            if let Some(folder) = &found {
+                folder.held().fetch_sub(1, Ordering::AcqRel);
+            }
+            let result = self.make(&held.folder, held.parts, held.entry);
+            self.outcomes.entry_made(held.make, result);
+        }
+    }
+
     fn run(mut self, jobs: &Receiver<Job>) {
         for job in jobs {
             match job {
@@ -939,14 +1153,7 @@ impl Worker {
                     offset,
                     length,
                 } => {
-                    let row = lock(&self.table).get(&handle).cloned();
-                    let result = match row {
-                        Some(Row::Given(source)) => read_range(&source, offset, length),
-                        // The pane that parks a read of such a file asks the stream first.
-                        Some(Row::Relayed(stream)) => stream.read(offset, length),
-                        _ => Err(FileError::Gone),
-                    };
-                    self.outcomes.file_read(read, result);
+                    self.read(read, &handle, offset, length);
                 }
                 Job::Write {
                     write,
@@ -971,12 +1178,7 @@ impl Worker {
                     handle,
                     budget,
                 } => {
-                    let row = lock(&self.table).get(&handle).cloned();
-                    let result = match row {
-                        Some(Row::Dir(dir)) => dir.list(budget),
-                        _ => Err(ReadError::Gone),
-                    };
-                    self.outcomes.folder_listed(list, result);
+                    self.list(list, &handle, budget);
                 }
                 Job::OpenIn {
                     open,
@@ -996,6 +1198,18 @@ impl Worker {
                             table.insert(file, Row::Given(given));
                             Ok(Some(size))
                         }),
+                        // A file of a folder another pane is building is read as it is written; its
+                        // length is said only when it is whole.
+                        Some(Row::RelayDir(tree)) => {
+                            tree.open(&parts).and_then(|(stream, size)| {
+                                let mut table = lock(&self.table);
+                                if !matches!(table.get(&folder), Some(Row::RelayDir(_))) {
+                                    return Err(ReadError::Gone);
+                                }
+                                table.insert(file, Row::Relayed(stream));
+                                Ok(size)
+                            })
+                        }
                         _ => Err(ReadError::Gone),
                     };
                     self.outcomes.folder_opened(open, result);
@@ -1006,6 +1220,8 @@ impl Worker {
                     if let Some(landing) = self.landing(&handle) {
                         landing.close(Ending::Cancelled);
                     }
+                    // So has whoever reads a file of a folder built for another pane.
+                    self.fail_stream(&handle);
                     forget_child(&self.table, &handle);
                 }
                 Job::Make {
@@ -1014,13 +1230,35 @@ impl Worker {
                     parts,
                     entry,
                 } => {
-                    let result = self.make(&folder, parts, entry);
-                    self.outcomes.entry_made(make, result);
+                    // The next file of a folder built for another pane waits while what the files
+                    // before it wrote has not been read: the program is not answered, and goes on
+                    // when it is. The ones that wait are answered in the order they came.
+                    let waits = matches!(entry, Entry::File { .. })
+                        && (self.held.iter().any(|held| held.folder == folder)
+                            || self.folder(&folder).is_some_and(|found| found.holds()));
+                    if waits {
+                        if let Some(found) = self.folder(&folder) {
+                            found.held().fetch_add(1, Ordering::AcqRel);
+                        }
+                        self.held.push(Held {
+                            make,
+                            folder,
+                            parts,
+                            entry,
+                        });
+                    } else {
+                        let result = self.make(&folder, parts, entry);
+                        self.outcomes.entry_made(make, result);
+                    }
                 }
-                Job::Finish { finish, folder } => {
+                Job::Finish {
+                    finish,
+                    folder,
+                    left,
+                } => {
                     let found = self.folder(&folder);
                     let result = match &found {
-                        Some(folder) => folder.finish(),
+                        Some(folder) => folder.finish(left),
                         None => Err(FileError::Io),
                     };
                     if let Some(folder) = &found {
@@ -1033,6 +1271,20 @@ impl Worker {
                         folder.abort();
                         self.let_go_of_children(&folder);
                     }
+                    // What waited to be made is answered as for a folder that is over.
+                    self.release();
+                }
+                Job::Look(queued) => {
+                    if let Some(queued) = queued {
+                        queued.store(false, Ordering::Release);
+                    }
+                    self.look_again();
+                }
+                Job::Release(queued) => {
+                    if let Some(queued) = queued {
+                        queued.store(false, Ordering::Release);
+                    }
+                    self.release();
                 }
             }
         }
@@ -1043,7 +1295,7 @@ impl Worker {
         match lock(&self.table).get(handle)? {
             Row::Save(place) => place.landing.clone(),
             Row::Folder(folder) => Some(folder.landing()),
-            Row::Given(_) | Row::Relayed(_) | Row::Dir(_) => None,
+            Row::Given(_) | Row::Relayed(_) | Row::Dir(_) | Row::RelayDir(_) => None,
         }
     }
 
@@ -1084,11 +1336,11 @@ impl Worker {
             Entry::Folder => folder.make_folder(&parts).map(|()| None),
             Entry::Link { target } => folder.make_link(&parts, &target),
             Entry::File { handle } => {
-                let (parent, name) = folder.make_file(&parts)?;
+                let (parent, name, stream) = folder.make_file(&parts)?;
                 folder.add_child(&handle);
                 lock(&self.table).insert(
                     handle,
-                    Row::Save(Place::of_folder(Arc::clone(&folder), parent, name)),
+                    Row::Save(Place::of_folder(Arc::clone(&folder), parent, name, stream)),
                 );
                 Ok(None)
             }
@@ -1096,9 +1348,23 @@ impl Worker {
         }
     }
 
+    /// The file `handle` names, a file of a folder another pane reads as it is built, will not be
+    /// whole: what waits for it is told so.
+    fn fail_stream(&self, handle: &str) {
+        let stream = match lock(&self.table).get(handle) {
+            Some(Row::Save(place)) => place.child.as_ref().and_then(|child| child.stream.clone()),
+            _ => None,
+        };
+        if let Some(stream) = stream {
+            stream.fail();
+        }
+    }
+
     /// A write that failed ends the promise of the application that asked for the file, if there
     /// is one: the program is told it failed and cannot send the file again.
     fn fail_place(&self, handle: &str, error: FileError) {
+        // The pane that reads the file as it is written is told it will not come.
+        self.fail_stream(handle);
         // A file of a folder that a disk with no room stopped says so for the folder, which the
         // session stops (`space`) and the application is told the disk is full of; the file alone
         // fails otherwise, and the folder goes on without it.
@@ -1167,14 +1433,20 @@ impl Worker {
                 return Err(FileError::Space);
             }
         }
+        // A file the pane that reads the folder does not want (it left it out) is not kept: what the program
+        // sends of it is answered, and nothing is written.
+        if place.stream().is_some_and(|stream| stream.is_forgone()) {
+            parts.remove(handle);
+            return Ok(());
+        }
         if offset == 0 && !parts.contains_key(handle) {
             let part = match &place.child {
-                Some(child) => child.folder.create_part(handle),
+                Some(child) => child.folder.create_part(handle, child.stream.as_ref()),
                 None => Part::create(&place.target, handle),
             };
             let part = part.map_err(write_error)?;
             // A file that is read as it is written is read by a descriptor of the part.
-            if let Some(stream) = place.landing.as_ref().and_then(|landing| landing.stream()) {
+            if let Some(stream) = place.stream() {
                 stream.begin(part.file.try_clone().map_err(write_error)?);
             }
             parts.insert(handle.to_owned(), part);
@@ -1194,7 +1466,7 @@ impl Worker {
         // ([`ViewFiles::stop_place`], [`ViewFiles::watch`]) is not to wait for it.
         drop(parts);
         // What is written is read at once; the end waits for the place to be named.
-        if let Some(stream) = place.landing.as_ref().and_then(|landing| landing.stream()) {
+        if let Some(stream) = place.stream() {
             stream.advance(written);
         }
         if let Some(part) = finished {

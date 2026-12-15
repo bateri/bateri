@@ -8695,14 +8695,15 @@ impl TerminalPane {
                     Some(files) => files.make_entry(make, &folder, parts, entry),
                     None => session.entry_made(make, Err(bt_core::pencere::EntryError::Io)),
                 },
-                // The entries the source did not send (`left`) are the cross-machine relay's to
-                // tell the target (`pane_carry`); a folder built for an application has none.
+                // The entries the source did not send (`left`) are told to the pane that reads the
+                // folder as it is built, with the end of its listing; a folder built for an
+                // application has none to tell.
                 Action::FinishFolder {
                     finish,
                     folder,
-                    left: _,
+                    left,
                 } => match self.view_files() {
-                    Some(files) => files.finish_folder(finish, &folder),
+                    Some(files) => files.finish_folder(finish, &folder, left),
                     None => session.folder_finished(finish, Err(bt_core::pencere::FileError::Io)),
                 },
                 // A folder the person gave the view (§8.14): a page of its entries and the files in
@@ -8711,10 +8712,15 @@ impl TerminalPane {
                     list,
                     folder,
                     budget,
-                } => match self.view_files() {
-                    Some(files) => files.list_folder(list, &folder, budget),
-                    None => session.folder_listed(list, Err(bt_core::pencere::ReadError::Io)),
-                },
+                } => {
+                    // A folder another pane carried is asked of it when this is the first thing the
+                    // program asks of it, and is listed as it is built (`pane_carry`).
+                    self.carried_folder_listed(&folder);
+                    match self.view_files() {
+                        Some(files) => files.list_folder(list, &folder, budget),
+                        None => session.folder_listed(list, Err(bt_core::pencere::ReadError::Io)),
+                    }
+                }
                 Action::OpenInFolder {
                     open,
                     folder,

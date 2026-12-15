@@ -32,11 +32,11 @@ const MAX_TARGET: usize = 4096;
 
 /// The most entries a page has, whatever the budget: a page the program reads is a page the person
 /// waits for.
-const MOST_ENTRIES: usize = 4000;
+pub(super) const MOST_ENTRIES: usize = 4000;
 
 /// The most that is said of what was left out (§8.14), and how deep the walk goes before it takes a
 /// folder for one it will not enter: a descriptor stays open for each level.
-const MOST_LEFT: usize = 1000;
+pub(super) const MOST_LEFT: usize = 1000;
 const MOST_DEPTH: usize = 100;
 
 /// A folder the person gave.
@@ -392,7 +392,7 @@ fn leave(left: &mut Vec<Left>, path: String, reason: &str) {
 }
 
 /// What an entry costs of a page, over-counted: its words and the field names around them.
-fn cost(text: &str) -> usize {
+pub(super) fn cost(text: &str) -> usize {
     96 + 2 * text.len()
 }
 

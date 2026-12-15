@@ -15,6 +15,7 @@ of every installed copy. A version without a section is not released.
 ### Added
 
 - **Drag files from one program pane to another.** A pane whose program takes files takes what you drag out of another: on one machine it moves them (⌥ copies), and across machines it copies, a large file arriving while it is still being sent. Dropping on the pane you dragged from does nothing, and the pane you dropped on takes the keyboard.
+- **Drag a folder from one program pane to another, across machines too.** It arrives as a folder from Finder does: the first files are there while the rest is still being sent, files the source could not read are named at the end, and stopping it leaves nothing behind.
 - **A folder you drop on a program is read by the program, whether or not it runs on this Mac.** The program lists the folder and reads the files in it one at a time, so a folder dropped on a program over SSH arrives too, with the files it could not read named at the end. A link inside is taken as a link and never followed.
 
 ### Changed
@@ -24,6 +25,8 @@ of every installed copy. A version without a section is not released.
 
 ### Fixed
 
+- **A copy made in a program pane can be pasted as many times as you like**, as in Finder. The second paste used to fail with "the terminal refused the file".
+- **The pane you drop a program's files on takes the keyboard**, whether the paths were typed or the files copied, and a drop on a terminal says so when it could not take them.
 - **Dragging out of a program works when bateri is behind another window.** The window you drag to stays in front.
 - **A view that could not open again is not offered again.** A program whose view was refused, failed or was not taken up after a restart was offered it once more at every launch, and whatever ran in the pane by then got the offer, a shell at its prompt too. bateri now offers it once it knows what runs in the terminal, never to a shell, and forgets a view that did not come back. The log says why.
 - **A program is recognized after bateri restarts.** A terminal that came back could show a shell's icon, or the prompt bar under a running program such as Claude Code, for as long as the program ran. It happened most beside a terminal that was slow to answer, and a terminal that did not answer at all now waits for it.

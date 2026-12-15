@@ -56,10 +56,12 @@ mod reading;
 mod relay;
 mod surfaces;
 mod transfers;
+mod tree;
 pub use carried::{Drags, Offer, Promise, Refusal, Wanted, dropped_names, offer};
 pub use files::{
     DropWay, FILE_SCHEME, GivenFile, Outcomes, Quarantine, ViewFiles, Watch, drop_way,
-    entries_given, give_up_place, place_dropped, place_dropped_folder, place_saved,
+    entries_given, give_up_place, place_dropped, place_dropped_folder, place_relayed_folder,
+    place_saved,
 };
 pub use inspector::{Asked, Inspect, Responder, Subject, Target, inspect, inspector_page, tell};
 pub use look::{LookSlot, caret_width_pt, terminal_look};
@@ -77,7 +79,8 @@ pub use pencere_drive::{
 pub use pencere_sandbox::{Assets, Fault, ImageLimits, ModuleLimits, Script, sounds};
 use pencere_sandbox::{FigureKey, Images, draw_figure, figure_key};
 pub use places::{Ending, Settle};
-pub use relay::{Readable, Stream, WINDOW};
+pub use relay::{Link, Readable, Stream, WINDOW};
+pub use tree::Tree;
 // What a page asks of the trackpad's motor and of the speaker, and the kit's ready patterns and
 // sounds: the host plays them, and the shell has no other way to name these types.
 pub use pencere_view::{

@@ -288,6 +288,9 @@ pub(super) struct Child {
     pub(super) folder: Arc<Folder>,
     pub(super) parent: Vec<String>,
     pub(super) name: String,
+    /// The stream of the file where the folder is read as it is built (another pane's program reads
+    /// it as this one's writes it).
+    pub(super) stream: Option<Arc<Stream>>,
 }
 
 impl Place {
@@ -301,7 +304,12 @@ impl Place {
     }
 
     /// The place of the file `name` of the folders `parent` of `folder`.
-    pub(super) fn of_folder(folder: Arc<Folder>, parent: Vec<String>, name: String) -> Self {
+    pub(super) fn of_folder(
+        folder: Arc<Folder>,
+        parent: Vec<String>,
+        name: String,
+        stream: Option<Arc<Stream>>,
+    ) -> Self {
         Self {
             target: std::path::PathBuf::new(),
             landing: None,
@@ -309,8 +317,18 @@ impl Place {
                 folder,
                 parent,
                 name,
+                stream,
             }),
         }
+    }
+
+    /// The stream of the file, where it is read as it is written: the promise's, or the folder's for
+    /// a file of one that is read as it is built.
+    pub(super) fn stream(&self) -> Option<&Arc<Stream>> {
+        self.landing
+            .as_ref()
+            .and_then(|landing| landing.stream())
+            .or_else(|| self.child.as_ref().and_then(|child| child.stream.as_ref()))
     }
 
     /// The place an application asked for, which promises the file when it is named.
@@ -330,9 +348,13 @@ impl Place {
         // A file of a folder is named by the folder, in the folder, when it lands: never by a path
         // (and never a place the person chose, which is replaced).
         if let Some(child) = &self.child {
-            return child
-                .folder
-                .land(part, &child.parent, &child.name, quarantine);
+            return child.folder.land(
+                part,
+                &child.parent,
+                &child.name,
+                child.stream.as_ref(),
+                quarantine,
+            );
         }
         let Some(landing) = &self.landing else {
             part.keep(&self.target).map_err(Naming::Io)?;

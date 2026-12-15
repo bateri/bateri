@@ -24,12 +24,17 @@
 //! is written and not yet read ([`Stream::unread`]) is what a folder's next file waits on past
 //! [`WINDOW`]: **the files of a folder cross one at a time at the window's pace, and a single file
 //! is never held** (the largest file that crosses is what the disk has free, less its floor).
+//!
+//! **A file whose length is not known** ([`Stream::of_unknown_size`]) is one of a folder another pane's
+//! program is sending (§8.14: the host says no length of a file that is still being written): a
+//! read of it is answered when the bytes it asks for are all there (a short answer comes only with
+//! the end), and its length is said when the file is whole ([`Stream::finish_sized`]).
 
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -56,6 +61,8 @@ struct State {
     /// The part, read by the descriptor the writer opened it with; `None` before the first byte
     /// and after the file was deleted.
     file: Option<Arc<File>>,
+    /// How long the file is: [`UNKNOWN`] until it is whole, for a file whose length was not said.
+    size: u64,
     written: u64,
     /// How much of the file has been read **in order from its start**: a read that begins where
     /// the ones before it ended makes it longer, and one that does not (a program that reads the
@@ -65,6 +72,74 @@ struct State {
     end: End,
     /// The file was deleted (it was read to its end, or let go).
     deleted: bool,
+    /// The file is not wanted (the reader will not open it): what it was written for it is deleted and
+    /// what comes of it after is not kept.
+    forgone: bool,
+    /// What was written and not read is not counted by the folder's window any more (the file was
+    /// deleted, or failed).
+    released: bool,
+}
+
+/// The length of a file whose length is not known yet.
+const UNKNOWN: u64 = u64::MAX;
+
+/// What the files of one folder that crosses share: how much is written and not yet read of all of
+/// them (what the folder's next file waits for), and who is told when the one side has moved that
+/// the other waits on: the reader when bytes come, the writer when bytes are read.
+#[derive(Default)]
+pub struct Link {
+    unread: AtomicU64,
+    reader: Mutex<Option<Waker>>,
+    writer: Mutex<Option<Waker>>,
+}
+
+/// What a side of a [`Link`] is told with, on whichever thread the other side moved.
+pub type Waker = Box<dyn Fn() + Send + Sync>;
+
+impl Link {
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// How many bytes are written and not yet read of the files of the folder.
+    #[must_use]
+    pub fn unread(&self) -> u64 {
+        self.unread.load(Ordering::Acquire)
+    }
+
+    /// The reader is told with `waker` whenever something it waits on has changed.
+    pub fn on_reader(&self, waker: Waker) {
+        *lock(&self.reader) = Some(waker);
+    }
+
+    /// The writer is told with `waker` whenever bytes were read, or a file was let go of.
+    pub fn on_writer(&self, waker: Waker) {
+        *lock(&self.writer) = Some(waker);
+    }
+
+    pub(super) fn wake_reader(&self) {
+        if let Some(waker) = &*lock(&self.reader) {
+            waker();
+        }
+    }
+
+    pub(super) fn wake_writer(&self) {
+        if let Some(waker) = &*lock(&self.writer) {
+            waker();
+        }
+    }
+
+    fn add(&self, bytes: u64) {
+        self.unread.fetch_add(bytes, Ordering::AcqRel);
+    }
+
+    fn sub(&self, bytes: u64) {
+        self.unread
+            .update(Ordering::AcqRel, Ordering::Acquire, |unread| {
+                unread.saturating_sub(bytes)
+            });
+    }
 }
 
 /// Whether the bytes a read asks for can be given.
@@ -79,14 +154,16 @@ pub enum Readable {
 
 /// A file written by one program and read by another.
 pub struct Stream {
-    size: u64,
-    /// The folder the file is in, which is deleted with it.
+    /// What is deleted with the file: the folder it is in, or the file itself (the part of a file of a
+    /// folder).
     dir: Option<PathBuf>,
     state: Mutex<State>,
     wake: Condvar,
     /// Said, on the writer's thread and with no lock held, whenever something that a read waits on
     /// changed: the way a pane that parked a read finds out.
     told: Box<dyn Fn() + Send + Sync>,
+    /// What the files of the folder this one is of share, if it is one.
+    link: Option<Arc<Link>>,
 }
 
 impl Stream {
@@ -99,24 +176,52 @@ impl Stream {
         told: impl Fn() + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
-            size,
             dir,
-            state: Mutex::new(State {
-                file: None,
-                written: 0,
-                consumed: 0,
-                end: End::Open,
-                deleted: false,
-            }),
+            state: Mutex::new(Self::begun(size)),
             wake: Condvar::new(),
             told: Box::new(told),
+            link: None,
         })
     }
 
-    /// How long the file will be.
+    /// A file of a folder that is to be written, whose length is not known until it is whole: the part
+    /// is at `path`, which is deleted with the file, and what is written and not read of it counts for
+    /// the folder's window ([`Link::unread`]), whose reader is told when bytes come.
+    #[must_use]
+    pub fn of_unknown_size(path: PathBuf, link: Arc<Link>) -> Arc<Self> {
+        let told = Arc::clone(&link);
+        Arc::new(Self {
+            dir: Some(path),
+            state: Mutex::new(Self::begun(UNKNOWN)),
+            wake: Condvar::new(),
+            told: Box::new(move || told.wake_reader()),
+            link: Some(link),
+        })
+    }
+
+    fn begun(size: u64) -> State {
+        State {
+            file: None,
+            size,
+            written: 0,
+            consumed: 0,
+            end: End::Open,
+            deleted: false,
+            forgone: false,
+            released: false,
+        }
+    }
+
+    /// How long the file will be: [`u64::MAX`] while it is not known.
     #[must_use]
     pub fn size(&self) -> u64 {
-        self.size
+        lock(&self.state).size
+    }
+
+    /// Where the part is, and so what is deleted with the file.
+    #[must_use]
+    pub(super) fn path(&self) -> Option<&std::path::Path> {
+        self.dir.as_deref()
     }
 
     /// The writer made the part: `file` is its descriptor, which can be read as well as written.
@@ -135,7 +240,14 @@ impl Stream {
     pub(super) fn advance(&self, written: u64) {
         {
             let mut state = lock(&self.state);
-            state.written = state.written.max(written);
+            let more = written.saturating_sub(state.written);
+            state.written += more;
+            if more > 0
+                && !state.released
+                && let Some(link) = &self.link
+            {
+                link.add(more);
+            }
         }
         self.changed();
     }
@@ -145,6 +257,29 @@ impl Stream {
         {
             let mut state = lock(&self.state);
             if state.end == End::Open {
+                if state.size == UNKNOWN {
+                    state.size = state.written;
+                }
+                state.end = End::Whole;
+            }
+        }
+        self.changed();
+    }
+
+    /// The file is whole, and is `size` bytes long.
+    pub(super) fn finish_sized(&self, size: u64) {
+        {
+            let mut state = lock(&self.state);
+            if state.end == End::Open {
+                state.size = size;
+                let more = size.saturating_sub(state.written);
+                state.written += more;
+                if more > 0
+                    && !state.released
+                    && let Some(link) = &self.link
+                {
+                    link.add(more);
+                }
                 state.end = End::Whole;
             }
         }
@@ -153,13 +288,34 @@ impl Stream {
 
     /// The file will not be whole: what waits for it is told it is gone.
     pub(super) fn fail(&self) {
-        {
+        let freed = {
             let mut state = lock(&self.state);
+            let mut freed = false;
             if state.end == End::Open {
                 state.end = End::Broken;
+                freed = self.release(&mut state);
             }
-        }
+            freed
+        };
         self.changed();
+        if freed && let Some(link) = &self.link {
+            link.wake_writer();
+        }
+    }
+
+    /// What was written and not read no longer counts for the folder's window: `true` where it did.
+    fn release(&self, state: &mut State) -> bool {
+        if state.released {
+            return false;
+        }
+        state.released = true;
+        match &self.link {
+            Some(link) => {
+                link.sub(state.written.saturating_sub(state.consumed));
+                true
+            }
+            None => false,
+        }
     }
 
     fn changed(&self) {
@@ -171,6 +327,13 @@ impl Stream {
     #[must_use]
     pub fn is_whole(&self) -> bool {
         lock(&self.state).end == End::Whole
+    }
+
+    /// Whether the file is not wanted any more: nobody will read it, and what is written for it is
+    /// not kept ([`Self::forgo`]).
+    #[must_use]
+    pub(super) fn is_forgone(&self) -> bool {
+        lock(&self.state).forgone
     }
 
     /// How many bytes are written and not yet read: what a folder's next file is held for while it
@@ -189,15 +352,15 @@ impl Stream {
     #[must_use]
     pub fn readable(&self, offset: u64, length: u64) -> Readable {
         let state = lock(&self.state);
-        self.readable_in(&state, offset, length)
+        Self::readable_in(&state, offset, length)
     }
 
-    fn readable_in(&self, state: &State, offset: u64, length: u64) -> Readable {
+    fn readable_in(state: &State, offset: u64, length: u64) -> Readable {
         if state.end == End::Broken {
             return Readable::Never;
         }
-        let end = offset.saturating_add(length).min(self.size);
-        let there = if end >= self.size {
+        let end = offset.saturating_add(length).min(state.size);
+        let there = if end >= state.size {
             state.end == End::Whole
         } else {
             state.written >= end
@@ -207,7 +370,7 @@ impl Stream {
         }
         // What was deleted is gone, but the end of the file is still told: a read at its end asks
         // for nothing.
-        if state.deleted && offset < self.size {
+        if state.deleted && offset < state.size {
             return Readable::Never;
         }
         Readable::Now
@@ -218,17 +381,23 @@ impl Stream {
     /// reads of a file that is going to be whole are parked until they can be given). A read that
     /// reaches the end deletes the file.
     pub(super) fn read(&self, offset: u64, length: u64) -> Result<Vec<u8>, FileError> {
-        if offset > self.size {
-            return Err(FileError::Range);
-        }
-        let wanted = length.min(self.size - offset);
-        let file = {
+        let (file, size) = {
             let state = lock(&self.state);
-            if self.readable_in(&state, offset, length) != Readable::Now {
+            if offset > state.size {
+                // A file of a folder is read past its end by the reads a program has out when it is
+                // told its end: they are answered with no bytes.
+                return if self.link.is_some() && state.end == End::Whole {
+                    Ok(Vec::new())
+                } else {
+                    Err(FileError::Range)
+                };
+            }
+            if Self::readable_in(&state, offset, length) != Readable::Now {
                 return Err(FileError::Gone);
             }
-            state.file.clone()
+            (state.file.clone(), state.size)
         };
+        let wanted = length.min(size - offset);
         let mut bytes = vec![0; usize::try_from(wanted).map_err(|_| FileError::Range)?];
         if wanted > 0 {
             let file = file.ok_or(FileError::Gone)?;
@@ -254,13 +423,29 @@ impl Stream {
     /// The reader has read the file from `from` to `to`; the file is deleted when what was read in
     /// order from its start reaches its end.
     pub(super) fn consumed(&self, from: u64, to: u64) {
-        let ended = {
+        let (ended, freed) = {
             let mut state = lock(&self.state);
+            let mut freed = false;
             if from <= state.consumed {
-                state.consumed = state.consumed.max(to.min(self.size));
+                let now = state.consumed.max(to.min(state.size));
+                let more = now - state.consumed;
+                state.consumed = now;
+                if more > 0
+                    && !state.released
+                    && let Some(link) = &self.link
+                {
+                    link.sub(more);
+                    freed = true;
+                }
             }
-            state.consumed >= self.size && state.end == End::Whole
+            (
+                state.consumed >= state.size && state.end == End::Whole,
+                freed,
+            )
         };
+        if freed && let Some(link) = &self.link {
+            link.wake_writer();
+        }
         if ended {
             self.delete();
         }
@@ -280,17 +465,17 @@ impl Stream {
             if cancel.load(Ordering::Acquire) {
                 return None;
             }
-            if state.end == End::Broken || (state.deleted && at < self.size) {
+            if state.end == End::Broken || (state.deleted && at < state.size) {
                 return Some(Err(StageError::Gone));
             }
-            if state.end == End::Whole && at >= self.size {
+            if state.end == End::Whole && at >= state.size {
                 return Some(Ok(0));
             }
             // The last byte waits for the file to be whole, as it does for a read.
             let limit = if state.end == End::Whole {
-                self.size
-            } else if state.written >= self.size {
-                self.size.saturating_sub(1)
+                state.size
+            } else if state.written >= state.size {
+                state.size.saturating_sub(1)
             } else {
                 state.written
             };
@@ -307,23 +492,49 @@ impl Stream {
 
     /// Deletes the file: what is read from now on is gone, except the end of the file.
     pub fn delete(&self) {
-        {
+        let freed = {
             let mut state = lock(&self.state);
             state.deleted = true;
             state.file = None;
+            self.release(&mut state)
+        };
+        if let Some(path) = &self.dir {
+            remove_path(path);
         }
-        if let Some(dir) = &self.dir {
-            let _ = fs::remove_dir_all(dir);
+        // What waits for it is answered as for a file that is gone.
+        self.wake.notify_all();
+        if freed && let Some(link) = &self.link {
+            link.wake_writer();
         }
+    }
+
+    /// The reader will not read the file (the program left it out): it is deleted, and what the
+    /// writer sends of it after is not kept.
+    pub(super) fn forgo(&self) {
+        lock(&self.state).forgone = true;
+        self.delete();
     }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
         // What is left of a file nobody holds any more (the views that wrote and read it ended).
-        if let Some(dir) = &self.dir {
-            let _ = fs::remove_dir_all(dir);
+        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if let Some(link) = &self.link
+            && !state.released
+        {
+            link.sub(state.written.saturating_sub(state.consumed));
         }
+        if let Some(path) = &self.dir {
+            remove_path(path);
+        }
+    }
+}
+
+/// Removes what is at `path`, a file or a folder with all that is in it; nothing is followed.
+fn remove_path(path: &std::path::Path) {
+    if fs::remove_file(path).is_err() {
+        let _ = fs::remove_dir_all(path);
     }
 }
 

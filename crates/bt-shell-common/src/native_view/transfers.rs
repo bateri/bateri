@@ -467,8 +467,9 @@ fn pour_file(
     waits: Waits,
 ) -> Option<Result<u64, StageError>> {
     let mut buffer = vec![0u8; PIECE];
-    let size = source.size();
-    while *at < size {
+    // The file ends where nothing more is ready: a file the person gave has the length it was given, and
+    // one another pane's program writes says its end when it is whole (its length may not be known till then).
+    loop {
         if cancel.load(Ordering::Acquire) {
             return None;
         }
@@ -476,7 +477,10 @@ fn pour_file(
             Ok(ready) => ready,
             Err(error) => return Some(Err(error)),
         };
-        let wanted = usize::try_from(ready.min(size - *at)).map_or(PIECE, |left| left.min(PIECE));
+        if ready == 0 {
+            break;
+        }
+        let wanted = usize::try_from(ready).map_or(PIECE, |left| left.min(PIECE));
         let read = match source.read_at(&mut buffer[..wanted], *at) {
             // A file that ends sooner than it said has changed.
             Ok(0) => return Some(Err(StageError::Gone)),
@@ -496,7 +500,7 @@ fn pour_file(
     if let Err(error) = source.check() {
         return Some(Err(error));
     }
-    Some(Ok(size))
+    Some(Ok(*at))
 }
 
 /// How many times a pipe whose writing end closed with nothing poured is given its end again.
@@ -648,13 +652,13 @@ fn take_part(
     let part = if offset == 0 {
         drop(earlier);
         let part = match &place.child {
-            Some(child) => child.folder.create_part(handle),
+            Some(child) => child.folder.create_part(handle, child.stream.as_ref()),
             None => Part::create(&place.target, handle),
         }
         .map_err(fetch_error)?;
         // A file that is read as it is written is read by a descriptor of the part, as it is
         // where the program writes it with `write`.
-        if let Some(stream) = place.landing.as_ref().and_then(|landing| landing.stream()) {
+        if let Some(stream) = place.stream() {
             stream.begin(part.file.try_clone().map_err(fetch_error)?);
         }
         part
@@ -669,7 +673,7 @@ fn take_part(
 
 /// Tells the stream of a file that is read as it is written how far the part has got.
 pub(super) fn advance_stream(place: &Place, part: &Part) {
-    if let Some(stream) = place.landing.as_ref().and_then(|landing| landing.stream()) {
+    if let Some(stream) = place.stream() {
         stream.advance(part.length);
     }
 }

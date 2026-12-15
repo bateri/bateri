@@ -4192,6 +4192,11 @@ return {
         finished: u32,
         aborted: u32,
         calls: u32,
+        /// What a program that reads a folder as it is built asked of the pane: the reads in the
+        /// stream, the pages, the files opened.
+        read: u32,
+        listed: u32,
+        opened: u32,
     }
 
     impl FolderPane {
@@ -4211,6 +4216,9 @@ return {
                 finished: 0,
                 aborted: 0,
                 calls: 0,
+                read: 0,
+                listed: 0,
+                opened: 0,
             };
             crate::child::wait_until("the view to start", || {
                 pane.pump();
@@ -4245,9 +4253,13 @@ return {
                         self.made += 1;
                         self.files.make_entry(make, &folder, parts, entry);
                     }
-                    Action::FinishFolder { finish, folder, .. } => {
+                    Action::FinishFolder {
+                        finish,
+                        folder,
+                        left,
+                    } => {
                         self.finished += 1;
-                        self.files.finish_folder(finish, &folder);
+                        self.files.finish_folder(finish, &folder, left);
                     }
                     Action::AbortFolder { folder } => {
                         self.aborted += 1;
@@ -4267,8 +4279,55 @@ return {
                         self.unstaged += 1;
                         self.files.unstage(transfer);
                     }
+                    Action::ReadFile {
+                        read,
+                        handle,
+                        offset,
+                        length,
+                        ..
+                    } => {
+                        self.read += 1;
+                        self.files.read(read, &handle, offset, length);
+                    }
+                    Action::ListFolder {
+                        list,
+                        folder,
+                        budget,
+                    } => {
+                        self.listed += 1;
+                        self.files.list_folder(list, &folder, budget);
+                    }
+                    Action::OpenInFolder {
+                        open,
+                        folder,
+                        parts,
+                        file,
+                    } => {
+                        self.opened += 1;
+                        self.files.open_in_folder(open, &folder, parts, &file);
+                    }
+                    Action::LetGo { handles } => self.files.let_go(&handles),
                     _ => {}
                 }
+            }
+        }
+
+        /// As [`Self::answer`], with the pane `other` (the program on the other side of a folder that
+        /// crosses) pumped as well: each waits for what the other does.
+        fn answer_between(&mut self, id: u32, other: &mut Self) -> String {
+            let wanted = format!(r#""response":{{"id":{id},"#);
+            let since = std::time::Instant::now();
+            loop {
+                other.pump();
+                self.pump();
+                if let Some(text) = self.said.iter().find(|text| text.contains(&wanted)) {
+                    return text.clone();
+                }
+                assert!(
+                    since.elapsed() < std::time::Duration::from_secs(120),
+                    "no answer to call {id}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
 
@@ -4518,6 +4577,188 @@ return {
         });
         assert_eq!(names_in(&out), ["photos", "photos 2"]);
         session.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder that crosses from the program of one pane to the program of another, both real
+    /// (`demopen --files`: `send_folder` and `receive_folder`), **as the first builds it**: the second lists it a
+    /// page at a time and reads each file while the first still sends, the tree it gets is the one the first has
+    /// (a file larger than the window crossing alone, what the first could not send said to be left out), nothing
+    /// is left in the folder of the tree or beside the place, and a folder given up in the middle leaves nothing on
+    /// either side and ends both programs.
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_folder_crosses_between_two_real_programs_as_it_is_built_and_a_given_up_one_leaves_nothing()
+    {
+        use crate::native_view::{
+            Ending, Settle, Tree, ViewFiles, give_up_place, place_relayed_folder,
+        };
+
+        let src_session = demopen_session("--files");
+        let tgt_session = demopen_session("--files");
+        let dir = std::env::temp_dir().join(format!("bateri-folders-relay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (source, out, into) = (dir.join("source"), dir.join("out"), dir.join("into"));
+        for folder in [&source, &out, &into] {
+            std::fs::create_dir_all(folder).expect("a directory");
+        }
+        // A file larger than the window, so that the files after it are held until the other has read it.
+        make_source(
+            &source,
+            usize::try_from(crate::native_view::WINDOW).expect("a size") + (1 << 20),
+        );
+        // A pipe of the system is none of what a folder crosses with.
+        let fifo =
+            std::ffi::CString::new(source.join("pipe").to_str().expect("a path")).expect("a name");
+        // SAFETY: a NUL-terminated path that lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let files_of = |session: &Arc<bt_core::Session>| {
+            Arc::new(ViewFiles::new(
+                Arc::new(Arc::downgrade(session)),
+                Arc::new(|_: &std::path::Path| {}),
+            ))
+        };
+        let (src_files, tgt_files) = (files_of(&src_session), files_of(&tgt_session));
+        let mut src = FolderPane::new(&src_session, &src_files);
+        let mut tgt = FolderPane::new(&tgt_session, &tgt_files);
+        let view = src_session.view_id().expect("a view runs");
+        let promise = || {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let settle = Settle::new(move |ending| {
+                let _ = sender.send(ending);
+            });
+            (settle, receiver)
+        };
+        // What the pane that is given the folder does: a handle for the program that reads, and the tree
+        // that joins it to the program that builds.
+        let cross = |name: &str, store: &std::path::Path| {
+            let (settle, ended) = promise();
+            std::fs::create_dir_all(store).expect("a folder");
+            let tree = Tree::new(store.to_path_buf());
+            let handle = tgt_session.grant_folder().expect("a handle for the folder");
+            tgt_files.keep_relay_dir(&handle, Arc::clone(&tree));
+            let place = place_relayed_folder(
+                &src_session,
+                &src_files,
+                view,
+                name,
+                out.join(name),
+                settle,
+                tree,
+            )
+            .expect("a place");
+            (place, handle, ended)
+        };
+
+        // The whole folder crosses.
+        let store = dir.join("store-one");
+        let (place, handle, kept) = cross("photos", &store);
+        let sent = src.call(
+            "send_folder",
+            &format!(
+                r#"{{"handle":"{}","from":"{}"}}"#,
+                place.handle,
+                source.display()
+            ),
+        );
+        let received = tgt.call(
+            "receive_folder",
+            &format!(
+                r#"{{"handle":"{handle}","to":"{}"}}"#,
+                into.join("photos").display()
+            ),
+        );
+        let got = tgt.answer_between(received, &mut src);
+        assert!(
+            got.contains(r#""files":5"#) && got.contains(r#""links":2"#),
+            "{got}"
+        );
+        assert!(
+            got.contains(r#""path":"pipe""#) && got.contains(r#""reason":"Special""#),
+            "what the first could not send is said to be left out: {got}"
+        );
+        let said = src.answer_between(sent, &mut tgt);
+        assert!(
+            said.contains(r#""files":5"#) && said.contains(r#""left_out":1"#),
+            "{said}"
+        );
+        assert_eq!(
+            kept.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the promise ended"),
+            Ending::Done
+        );
+        std::fs::remove_file(source.join("pipe")).expect("the pipe");
+        assert_eq!(tree_of(&into.join("photos")), tree_of(&source));
+        assert!(
+            tgt.read > 0 && tgt.listed >= 1 && tgt.opened == 5,
+            "{} {} {}",
+            tgt.read,
+            tgt.listed,
+            tgt.opened
+        );
+        assert_eq!(src.fetched + tgt.fetched, 0, "no pipe was offered");
+        crate::child::wait_until("nothing is left beside the place", || {
+            src.pump();
+            tgt.pump();
+            names_in(&out).is_empty() && names_in(&store).is_empty()
+        });
+        // The program lets the folder go: the pane holds nothing of it, and the folder of the tree is gone.
+        let forgotten = tgt.call("forget", &format!(r#"{{"handle":"{handle}"}}"#));
+        let _ = tgt.answer_between(forgotten, &mut src);
+        crate::child::wait_until("the pane to hold nothing of the folder", || {
+            tgt.pump();
+            tgt_files.rows() == 0 && !store.exists()
+        });
+
+        // The folder is given up in the middle (the person stops it): both programs end, nothing is left.
+        let many = dir.join("many");
+        std::fs::create_dir_all(&many).expect("a folder");
+        for at in 0..400 {
+            std::fs::write(many.join(format!("f{at:03}.txt")), format!("file {at}"))
+                .expect("a file");
+        }
+        let store = dir.join("store-two");
+        let (place, handle, cancelled) = cross("many", &store);
+        let sent = src.call(
+            "send_folder",
+            &format!(
+                r#"{{"handle":"{}","from":"{}"}}"#,
+                place.handle,
+                many.display()
+            ),
+        );
+        let received = tgt.call(
+            "receive_folder",
+            &format!(
+                r#"{{"handle":"{handle}","to":"{}"}}"#,
+                into.join("many").display()
+            ),
+        );
+        src.until("some of the folder to be made", |src| src.made >= 20);
+        assert!(give_up_place(
+            &src_session,
+            &src_files,
+            &place.handle,
+            Ending::Cancelled
+        ));
+        tgt_files.let_go(std::slice::from_ref(&handle));
+        let said = src.answer_between(sent, &mut tgt);
+        assert!(said.contains(r#""error""#), "{said}");
+        let got = tgt.answer_between(received, &mut src);
+        assert!(got.contains(r#""error""#), "{got}");
+        assert_eq!(
+            cancelled
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the promise ended"),
+            Ending::Cancelled
+        );
+        crate::child::wait_until("nothing to be left", || {
+            src.pump();
+            tgt.pump();
+            names_in(&out).is_empty() && !store.exists() && !into.join("many").exists()
+        });
+        src_session.shutdown();
+        tgt_session.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

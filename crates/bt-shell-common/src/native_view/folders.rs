@@ -24,6 +24,13 @@
 //! anything is, never by the name that was free when it was asked for — and under the lock of the
 //! folder's promise, so that a folder that is named or given up never has a file land in it after.
 //! A link is made with the target as the program said it, which is never read.
+//!
+//! **A folder built for another pane** ([`Folder::relayed`]) is built the same way and named by no
+//! one: each entry is told to the [`Tree`] the other pane's program lists it by, a file is a part in
+//! the tree's own folder that the other pane reads as it is written ([`super::relay::Stream`]), and
+//! when the program says the folder is whole the tree is told so, with what it left out. The
+//! next file is not made until the others' unread bytes are less than [`super::WINDOW`]
+//! ([`Folder::holds`]).
 
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
@@ -33,14 +40,16 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use bt_core::pencere::{EntryError, FileError};
+use bt_core::pencere::{EntryError, FileError, Left};
 
 use super::files::{NAME_MAX, Part, Quarantine, lock, write_error};
 use super::places::{Ending, Landing, MOST_NAMES, Naming, Settle, no_file_text};
+use super::relay::{Stream, WINDOW};
 use super::transfers::Transfers;
+use super::tree::Tree;
 use crate::download::{free_space_of, keep_both_names};
 
 /// Whether a disk with `free` bytes (`None`: it could not be asked) takes `extra` more and still has `floor`.
@@ -91,10 +100,38 @@ pub(super) struct Folder {
     /// A disk with no room stopped the folder: the application is told that and not only that
     /// it was cancelled.
     full: AtomicBool,
+    /// Where the folder is told to, as it is built, where it is built for another pane's program
+    /// to list and read.
+    relay: Option<Arc<Tree>>,
+    /// How many of the program's `make`s of files are held, waiting for the others' bytes to be read.
+    held: AtomicUsize,
 }
+
+/// What the place of a file is to know of where it goes: the folders it is in, its name, and the stream another
+/// pane reads it by where the folder is built for one.
+pub(super) type MadeFile = (Vec<String>, String, Option<Arc<Stream>>);
 
 impl Folder {
     pub(super) fn new(handle: &str, target: PathBuf, settle: Settle) -> Arc<Self> {
+        Self::with_relay(handle, target, settle, None)
+    }
+
+    /// A folder built for another pane's program, which reads it as it is built by `tree`.
+    pub(super) fn relayed(
+        handle: &str,
+        target: PathBuf,
+        settle: Settle,
+        tree: Arc<Tree>,
+    ) -> Arc<Self> {
+        Self::with_relay(handle, target, settle, Some(tree))
+    }
+
+    fn with_relay(
+        handle: &str,
+        target: PathBuf,
+        settle: Settle,
+        relay: Option<Arc<Tree>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             landing: Landing::new(0, settle),
             target,
@@ -102,7 +139,22 @@ impl Folder {
             root: Mutex::new(Root::Unmade),
             children: Mutex::new(HashSet::new()),
             full: AtomicBool::new(false),
+            relay,
+            held: AtomicUsize::new(0),
         })
+    }
+
+    /// Whether the next file of the folder waits: the files before it have this much written and not
+    /// yet read by the pane that reads them ([`WINDOW`]). A single file is never held.
+    pub(super) fn holds(&self) -> bool {
+        self.relay
+            .as_ref()
+            .is_some_and(|tree| tree.unread() >= WINDOW)
+    }
+
+    /// How many `make`s of files wait for [`Self::holds`] to end.
+    pub(super) fn held(&self) -> &AtomicUsize {
+        &self.held
     }
 
     pub(super) fn landing(&self) -> Arc<Landing> {
@@ -169,7 +221,11 @@ impl Folder {
         self.with_build(
             |error| entry_error(&error),
             |build| build.make_folder(parts),
-        )
+        )?;
+        match &self.relay {
+            Some(tree) if !tree.add_folder(parts) => Err(EntryError::Io),
+            _ => Ok(()),
+        }
     }
 
     /// A link at `parts` that points at `target`, under the next free name where the name is
@@ -179,19 +235,35 @@ impl Folder {
         parts: &[String],
         target: &str,
     ) -> Result<Option<String>, EntryError> {
-        self.with_build(
+        let landed = self.with_build(
             |error| entry_error(&error),
             |build| build.make_link(parts, target),
-        )
+        )?;
+        if let Some(tree) = &self.relay {
+            // The link is told under the name it landed under.
+            let mut at = parts.to_vec();
+            if let (Some(last), Some(name)) = (at.last_mut(), &landed) {
+                last.clone_from(name);
+            }
+            if !tree.add_link(&at, target) {
+                return Err(EntryError::Io);
+            }
+        }
+        Ok(landed)
     }
 
     /// The folders on the way to the file `parts` are made, and what the file's place is to know
     /// of where it goes: the folders it is in and its name.
-    pub(super) fn make_file(&self, parts: &[String]) -> Result<(Vec<String>, String), EntryError> {
-        self.with_build(
+    pub(super) fn make_file(&self, parts: &[String]) -> Result<MadeFile, EntryError> {
+        let (parent, name) = self.with_build(
             |error| entry_error(&error),
             |build| build.prepare_file(parts),
-        )
+        )?;
+        let stream = match &self.relay {
+            Some(tree) => Some(tree.add_file(parts).ok_or(EntryError::Io)?),
+            None => None,
+        };
+        Ok((parent, name, stream))
     }
 
     /// Whether the disk the folder is built on can take `extra` more bytes and still have `floor`
@@ -210,8 +282,20 @@ impl Folder {
         )
     }
 
-    /// The part of the file whose place `handle` names: made new, outside the tree.
-    pub(super) fn create_part(&self, handle: &str) -> io::Result<Part> {
+    /// The part of the file whose place `handle` names: made new, outside the tree; where the file is
+    /// read by another pane as it is written, in the folder of the tree it is told to, where it stays
+    /// when it is whole.
+    pub(super) fn create_part(
+        &self,
+        handle: &str,
+        stream: Option<&Arc<Stream>>,
+    ) -> io::Result<Part> {
+        if self.relay.is_some()
+            && let Some(path) = stream.and_then(|stream| stream.path())
+        {
+            let path = path.to_path_buf();
+            return self.with_build(|error| error, |_| Part::create_at(path));
+        }
         self.with_build(
             |error| error,
             |build| Part::create_at(build.parts_path.join(handle)),
@@ -227,8 +311,20 @@ impl Folder {
         mut part: Part,
         parent: &[String],
         name: &str,
+        stream: Option<&Arc<Stream>>,
         quarantine: &Quarantine,
     ) -> Result<(), Naming> {
+        // A file that another pane reads as it is written stays where it is: it is told whole, and
+        // is deleted when it has been read.
+        if let (Some(_), Some(stream)) = (&self.relay, stream) {
+            return self
+                .landing
+                .while_waiting(|| {
+                    part.mark_kept();
+                    stream.finish_sized(part.length);
+                })
+                .ok_or(Naming::Over);
+        }
         part.sync().map_err(Naming::Io)?;
         quarantine(part.path());
         let landed = self.landing.while_waiting(|| {
@@ -251,10 +347,28 @@ impl Folder {
     /// application hears it is there. What is not whole, or is not wanted, is thrown away and the
     /// program is told it did not get its name (`Err`; the session says `cancelled` of a folder the
     /// person gave up).
-    pub(super) fn finish(&self) -> Result<(), FileError> {
+    pub(super) fn finish(&self, left: Vec<Left>) -> Result<(), FileError> {
         if !self.touch() {
+            self.fail_relay();
             self.discard();
             return Err(FileError::Io);
+        }
+        if let Some(tree) = &self.relay {
+            // Nothing is named: the folder is whole when the pane that lists it is told so, with
+            // what the program could not send, before the promise says it is there.
+            return match self.landing.name_with(|| Ok::<(), io::Error>(())) {
+                Ok(()) => {
+                    tree.finish(left);
+                    self.landing.say(Ending::Done);
+                    self.discard();
+                    Ok(())
+                }
+                Err(_) => {
+                    tree.fail();
+                    self.discard();
+                    Err(FileError::Io)
+                }
+            };
         }
         let named = self
             .landing
@@ -293,7 +407,15 @@ impl Folder {
             Ending::Cancelled
         };
         self.landing.close(ending);
+        self.fail_relay();
         self.discard();
+    }
+
+    /// The folder will not be whole: the pane that lists it is told so.
+    fn fail_relay(&self) {
+        if let Some(tree) = &self.relay {
+            tree.fail();
+        }
     }
 
     /// The hidden folder, with everything in it, is removed. What was named had left it. It is
@@ -312,6 +434,9 @@ impl Folder {
 
 impl Drop for Folder {
     fn drop(&mut self) {
+        // A folder that was built for another pane and ended before it was whole (the view ended)
+        // breaks the tree, which a whole one is not.
+        self.fail_relay();
         self.discard();
     }
 }
@@ -703,14 +828,22 @@ mod tests {
 
     use bt_core::pencere::{Entry, FetchError, StageError};
 
-    use super::super::files::{Outcomes, ViewFiles};
+    use super::super::files::{Outcomes, ViewFiles, Watch};
     use super::*;
     use crate::child::wait_until;
 
     const FOLDER: &str = "0123456789abcdef0123456789abcdef";
+    /// The handle the program that reads a folder built for it lists it by.
+    const TARGET: &str = "fedcba9876543210fedcba9876543210";
 
     #[derive(Debug, PartialEq)]
     enum Told {
+        Read(u32, Result<Vec<u8>, FileError>),
+        Listed(
+            u32,
+            Result<bt_core::pencere::FolderPage, bt_core::pencere::ReadError>,
+        ),
+        Opened(u32, Result<Option<u64>, bt_core::pencere::ReadError>),
         Written(u32, Result<(), FileError>),
         Made(u32, Result<Option<String>, EntryError>),
         Finished(u32, Result<(), FileError>),
@@ -719,7 +852,9 @@ mod tests {
     struct Tell(Mutex<Sender<Told>>);
 
     impl Outcomes for Tell {
-        fn file_read(&self, _: u32, _: Result<Vec<u8>, FileError>) {}
+        fn file_read(&self, read: u32, result: Result<Vec<u8>, FileError>) {
+            let _ = lock(&self.0).send(Told::Read(read, result));
+        }
         fn file_written(&self, write: u32, result: Result<(), FileError>) {
             let _ = lock(&self.0).send(Told::Written(write, result));
         }
@@ -734,11 +869,18 @@ mod tests {
         fn fetched(&self, _: u32, _: Result<u64, FetchError>) {}
         fn folder_listed(
             &self,
-            _: u32,
-            _: Result<bt_core::pencere::FolderPage, bt_core::pencere::ReadError>,
+            list: u32,
+            result: Result<bt_core::pencere::FolderPage, bt_core::pencere::ReadError>,
         ) {
+            let _ = lock(&self.0).send(Told::Listed(list, result));
         }
-        fn folder_opened(&self, _: u32, _: Result<Option<u64>, bt_core::pencere::ReadError>) {}
+        fn folder_opened(
+            &self,
+            open: u32,
+            result: Result<Option<u64>, bt_core::pencere::ReadError>,
+        ) {
+            let _ = lock(&self.0).send(Told::Opened(open, result));
+        }
     }
 
     /// A folder is not let take the disk below the floor of free room: the write that would is refused as a full disk
@@ -811,6 +953,26 @@ mod tests {
     impl Rig {
         /// A folder called `name` asked for in a folder of its own; nothing is made on the disk.
         fn new(name: &str) -> Self {
+            Self::build(name, None)
+        }
+
+        /// A folder another pane reads as it is built: the files are the tree's, which the handle
+        /// `TARGET` names for the program that reads them.
+        fn relayed(name: &str) -> (Self, Arc<Tree>) {
+            static STORES: AtomicU32 = AtomicU32::new(0);
+            let store = std::env::temp_dir().join(format!(
+                "bateri-folders-store-{}-{}",
+                std::process::id(),
+                STORES.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&store).expect("a folder");
+            let tree = Tree::new(store);
+            let rig = Self::build(name, Some(Arc::clone(&tree)));
+            rig.files().keep_relay_dir(TARGET, Arc::clone(&tree));
+            (rig, tree)
+        }
+
+        fn build(name: &str, tree: Option<Arc<Tree>>) -> Self {
             static RIGS: AtomicU32 = AtomicU32::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "bateri-folders-{}-{}",
@@ -826,13 +988,13 @@ mod tests {
                 Arc::new(move |path: &Path| lock(&mark).push(path.to_owned())),
             );
             let (end, ends) = mpsc::channel();
-            files.keep_dropped_folder(
-                FOLDER,
-                dir.join(name),
-                Settle::new(move |ending| {
-                    let _ = end.send(ending);
-                }),
-            );
+            let settle = Settle::new(move |ending| {
+                let _ = end.send(ending);
+            });
+            match tree {
+                Some(tree) => files.keep_relayed_folder(FOLDER, dir.join(name), settle, tree),
+                None => files.keep_dropped_folder(FOLDER, dir.join(name), settle),
+            }
             Self {
                 files: Some(files),
                 told,
@@ -899,7 +1061,7 @@ mod tests {
 
         fn finish(&self) -> Result<(), FileError> {
             let id = self.id();
-            self.files().finish_folder(id, FOLDER);
+            self.files().finish_folder(id, FOLDER, Vec::new());
             match self.told() {
                 Told::Finished(finished, result) if finished == id => result,
                 other => panic!("{other:?}"),
@@ -1209,5 +1371,243 @@ mod tests {
         assert_eq!(rig.write("c001", 0, b"x", false), Ok(()));
         assert_eq!(watch(1), super::super::files::Watch::Moving(3));
         assert_eq!(watch(3), super::super::files::Watch::Stalled);
+    }
+
+    /// What the worker told, left for the test to look through: the answers of a folder that is read as
+    /// it is built come in the order the two programs make them, which a test does not decide.
+    fn pick(told: &mut Vec<Told>, wanted: impl Fn(&Told) -> bool) -> Told {
+        let at = told
+            .iter()
+            .position(wanted)
+            .unwrap_or_else(|| panic!("not told: {told:?}"));
+        told.remove(at)
+    }
+
+    impl Rig {
+        /// Nothing is told for a while: what was asked is waiting.
+        fn quiet(&self) {
+            assert!(
+                matches!(
+                    self.told.recv_timeout(Duration::from_millis(300)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ),
+                "something was told"
+            );
+        }
+
+        fn gather(&self, count: usize) -> Vec<Told> {
+            (0..count).map(|_| self.told()).collect()
+        }
+    }
+
+    /// The program that reads a folder as it is built lists it, opens its files and reads them while the
+    /// program that builds it still sends: a page that has nothing to give waits for the builder, a read
+    /// of bytes not written yet waits for them, and the end is told with what the builder left out, as the
+    /// folder's last page.
+    #[test]
+    fn a_folder_built_for_another_pane_is_listed_and_read_as_the_program_builds_it() {
+        let (rig, tree) = Rig::relayed("photos");
+        let files = rig.files();
+        // Nothing is made yet: the page waits, and nobody is told.
+        files.list_folder(1, TARGET, 1 << 19);
+        rig.quiet();
+        let made = rig.id();
+        files.make_entry(made, FOLDER, vec!["a".to_owned()], Entry::Folder);
+        let mut told = rig.gather(2);
+        assert_eq!(
+            pick(
+                &mut told,
+                |told| matches!(told, Told::Made(id, _) if *id == made)
+            ),
+            Told::Made(made, Ok(None))
+        );
+        let Told::Listed(1, Ok(page)) = pick(&mut told, |told| matches!(told, Told::Listed(1, _)))
+        else {
+            panic!("a page");
+        };
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].path, "a");
+        assert!(!page.end);
+
+        // A file, which the page tells before a byte of it is written, with no length.
+        assert_eq!(rig.file("a/one.txt", "c001"), Ok(None));
+        files.list_folder(2, TARGET, 1 << 19);
+        let Told::Listed(2, Ok(page)) = rig.told() else {
+            panic!("a page");
+        };
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(
+            (page.entries[0].kind.as_str(), page.entries[0].size),
+            ("file", None)
+        );
+        files.open_in_folder(3, TARGET, vec!["a".to_owned(), "one.txt".to_owned()], "one");
+        assert_eq!(rig.told(), Told::Opened(3, Ok(None)));
+
+        // The read waits for the bytes, and is answered when the program writes them.
+        files.read(4, "one", 0, 3);
+        rig.quiet();
+        let written = rig.id();
+        files.write(written, "c001", 0, b"one".to_vec(), true);
+        let mut told = rig.gather(2);
+        assert_eq!(
+            pick(
+                &mut told,
+                |told| matches!(told, Told::Written(id, _) if *id == written)
+            ),
+            Told::Written(written, Ok(()))
+        );
+        assert_eq!(
+            pick(&mut told, |told| matches!(told, Told::Read(4, _))),
+            Told::Read(4, Ok(b"one".to_vec()))
+        );
+        // The end of the file is nothing, and the file is deleted when it was read.
+        files.read(5, "one", 3, 100);
+        assert_eq!(rig.told(), Told::Read(5, Ok(Vec::new())));
+        assert!(!tree.store().join("f0").exists());
+
+        // The last page is asked for before the program is done, and is answered when it is.
+        files.list_folder(6, TARGET, 1 << 19);
+        rig.quiet();
+        let finished = rig.id();
+        files.finish_folder(
+            finished,
+            FOLDER,
+            vec![Left {
+                path: "a/secret".to_owned(),
+                reason: "unreadable".to_owned(),
+            }],
+        );
+        let mut told = rig.gather(2);
+        assert_eq!(
+            pick(
+                &mut told,
+                |told| matches!(told, Told::Finished(id, _) if *id == finished)
+            ),
+            Told::Finished(finished, Ok(()))
+        );
+        let Told::Listed(6, Ok(page)) = pick(&mut told, |told| matches!(told, Told::Listed(6, _)))
+        else {
+            panic!("the last page");
+        };
+        assert!(page.end && page.entries.is_empty());
+        assert_eq!(page.left.len(), 1);
+        assert_eq!(page.left[0].path, "a/secret");
+        assert_eq!(rig.ended(), Ending::Done);
+        // What the folder was built in is gone: nothing is left beside the place.
+        wait_until("the hidden folder to be gone", || rig.hidden().is_none());
+        assert!(rig.names().is_empty(), "{:?}", rig.names());
+    }
+
+    /// A folder is sent a file at a time at the pace of the pane that reads it: while a window's worth of what
+    /// was written has not been read, the next file is not made (the program waits for the terminal, which the
+    /// watch says is no silence), and it is made when the other pane has read what it needs to. The first file is
+    /// never held, however large.
+    #[test]
+    fn the_next_file_of_a_folder_for_another_pane_waits_for_what_that_pane_has_not_read() {
+        let (rig, _tree) = Rig::relayed("photos");
+        let files = rig.files();
+        assert_eq!(rig.file("big.bin", "c001"), Ok(None));
+        let chunk = vec![7_u8; 1 << 20];
+        let pieces = WINDOW >> 20;
+        for index in 0..pieces {
+            assert_eq!(
+                rig.write("c001", index << 20, &chunk, index + 1 == pieces),
+                Ok(())
+            );
+        }
+        let second = rig.id();
+        files.make_entry(
+            second,
+            FOLDER,
+            vec!["two.bin".to_owned()],
+            Entry::File {
+                handle: "c002".to_owned(),
+            },
+        );
+        rig.quiet();
+        let Watch::Moving(seen) = files.watch(FOLDER, 0) else {
+            panic!("the program has sent");
+        };
+        assert!(
+            matches!(files.watch(FOLDER, seen), Watch::Moving(_)),
+            "the program waits for the terminal, and is not silent"
+        );
+
+        // The other pane lists, opens and reads the first file: the next one is made.
+        files.list_folder(1, TARGET, 1 << 19);
+        let Told::Listed(1, Ok(page)) = rig.told() else {
+            panic!("a page");
+        };
+        assert_eq!(page.entries.len(), 1, "the held file is not made");
+        files.open_in_folder(2, TARGET, vec!["big.bin".to_owned()], "big");
+        assert_eq!(rig.told(), Told::Opened(2, Ok(Some(WINDOW))));
+        files.read(3, "big", 0, WINDOW);
+        let mut told = rig.gather(2);
+        assert_eq!(
+            pick(
+                &mut told,
+                |told| matches!(told, Told::Made(id, _) if *id == second)
+            ),
+            Told::Made(second, Ok(None))
+        );
+        let Told::Read(3, Ok(bytes)) = pick(&mut told, |told| matches!(told, Told::Read(3, _)))
+        else {
+            panic!("the bytes");
+        };
+        assert_eq!(u64::try_from(bytes.len()).expect("a length"), WINDOW);
+    }
+
+    /// A folder the program gives up is a folder that will not be whole: what waits for it (a page, a read) is
+    /// told it will not be, and the promise ends as a failure.
+    #[test]
+    fn a_folder_the_program_gives_up_breaks_what_the_other_pane_waits_on() {
+        let (rig, _tree) = Rig::relayed("photos");
+        let files = rig.files();
+        assert_eq!(rig.file("a.bin", "c001"), Ok(None));
+        files.list_folder(1, TARGET, 1 << 19);
+        assert!(matches!(rig.told(), Told::Listed(1, Ok(_))));
+        files.open_in_folder(2, TARGET, vec!["a.bin".to_owned()], "a");
+        assert_eq!(rig.told(), Told::Opened(2, Ok(None)));
+        files.read(3, "a", 0, 100);
+        files.list_folder(4, TARGET, 1 << 19);
+        rig.quiet();
+        files.abort_folder(FOLDER);
+        let mut told = rig.gather(2);
+        assert_eq!(
+            pick(&mut told, |told| matches!(told, Told::Read(3, _))),
+            Told::Read(3, Err(FileError::Gone))
+        );
+        assert_eq!(
+            pick(&mut told, |told| matches!(told, Told::Listed(4, _))),
+            Told::Listed(4, Err(bt_core::pencere::ReadError::Io))
+        );
+        assert!(matches!(rig.ended(), Ending::Failed(_) | Ending::Cancelled));
+    }
+
+    /// The program that reads a folder lets go of it and of its files: what is kept for them is deleted, and a page
+    /// or a read of them is `gone`.
+    #[test]
+    fn what_the_reading_program_lets_go_of_is_deleted_and_is_gone() {
+        let (rig, tree) = Rig::relayed("photos");
+        let files = rig.files();
+        rig.put("a.bin", "c001", b"abc");
+        files.list_folder(1, TARGET, 1 << 19);
+        assert!(matches!(rig.told(), Told::Listed(1, Ok(_))));
+        files.open_in_folder(2, TARGET, vec!["a.bin".to_owned()], "a");
+        assert_eq!(rig.told(), Told::Opened(2, Ok(Some(3))));
+        let part = tree.store().join("f0");
+        assert!(part.exists());
+        files.let_go(&["a".to_owned()]);
+        files.read(3, "a", 0, 3);
+        assert_eq!(rig.told(), Told::Read(3, Err(FileError::Gone)));
+        assert!(!part.exists());
+        assert_eq!(tree.unread(), 0);
+        files.let_go(&[TARGET.to_owned()]);
+        files.list_folder(4, TARGET, 1 << 19);
+        assert_eq!(
+            rig.told(),
+            Told::Listed(4, Err(bt_core::pencere::ReadError::Gone))
+        );
+        assert!(!tree.store().exists());
     }
 }

@@ -31,7 +31,7 @@ use bt_shell_common::native_view::pane_carry::{
     LEND_WAIT, Lends, Lent, Machine, TerminalWay, Way, same_machine, terminal_way, way,
 };
 use bt_shell_common::native_view::{
-    Carry, Ending, FileEntry, FileSource, Point as PagePoint, Readable, Settle, Stream,
+    Carry, Ending, FileEntry, FileSource, Point as PagePoint, Readable, Settle, Stream, Tree,
     dropped_names,
 };
 use dispatch2::{DispatchQueue, DispatchTime};
@@ -67,6 +67,9 @@ struct Fetch {
     source: u64,
     drag: u64,
     index: usize,
+    /// A folder, which the program lists and opens the files of as the pane that carried it builds it;
+    /// not a file read by position.
+    folder: bool,
     state: FetchState,
 }
 
@@ -98,6 +101,16 @@ enum FetchState {
     /// The file is whole, in a folder of the terminal's: reads are the file's, and it is kept until
     /// it is read to its end.
     Ready(Arc<Stream>),
+    /// The pane that carried the folder builds it, and the program of this pane lists it and opens
+    /// the files of it as it is built ([`Tree`]); what is of it is deleted when the program lets go.
+    Relaying {
+        tree: Arc<Tree>,
+        /// The place the carrying pane's program builds it by, which is given up if the folder is let go.
+        place: Option<String>,
+        /// The pane that carried it still holds its record of the drag for this folder: until the
+        /// folder is whole, or has failed.
+        held: bool,
+    },
     /// It will not come.
     Failed,
 }
@@ -178,9 +191,9 @@ impl TerminalPane {
     /// The answer of this pane to a drag of `carry`, out of `origin`, that is over it: `None` where
     /// this pane is not one that takes files (a terminal takes it as it did), and otherwise the
     /// operation — a move where the two programs are on one machine and `mask` allows it, a copy
-    /// where it allows that, and none for the pane the drag began in, for a drag nobody keeps the
-    /// files of, and for a folder that would have to cross machines (folders are read in pieces
-    /// only by `folder-read`).
+    /// where it allows that, and none for the pane the drag began in and for a drag nobody keeps the
+    /// files of. A folder is taken wherever it comes from: the program lists it and reads it as the
+    /// pane that carried it builds it (`folder-read`, §8.14).
     pub(crate) fn carried_files_over(
         &self,
         origin: &Origin,
@@ -208,9 +221,6 @@ impl TerminalPane {
             return refused;
         }
         let same = self.on_machine_of(&origin.pane);
-        if !same && carry.files.iter().any(|file| file.folder) {
-            return refused;
-        }
         Some(
             match way(
                 same,
@@ -267,8 +277,10 @@ impl TerminalPane {
                 continue;
             };
             let entry = if file.folder {
+                // A folder is a handle too: the program lists it and opens the files of it as the pane
+                // that carried it builds it (§8.14), wherever that pane's machine is.
                 FileEntry {
-                    handle: None,
+                    handle: session.grant_folder(),
                     name,
                     size: 0,
                     media_type: "inode/directory".to_owned(),
@@ -299,6 +311,12 @@ impl TerminalPane {
             indexes.push(index);
         }
         if entries.is_empty() {
+            // Not taken, and not for nothing: the person is told what happened to what they let go.
+            self.show_copy_line(
+                "Failed: this pane could not take these files",
+                TransferTone::Error,
+                "Failed".len(),
+            );
             return false;
         }
         // The bytes of the files are asked of the pane that carried them when they are first read,
@@ -320,6 +338,7 @@ impl TerminalPane {
                             source: origin.pane.id(),
                             drag,
                             index,
+                            folder: entry.folder,
                             state: FetchState::Idle,
                         },
                     );
@@ -463,8 +482,17 @@ impl TerminalPane {
                 entry.token.clone_from(&token);
             }
         }
-        // A folder is read by its path or not at all.
-        entries.retain(|entry| !entry.folder || entry.path.is_some());
+        // A folder with no handle (the session offers none) is read by its path or not at all: the
+        // person is told it was not taken, and why.
+        let given = entries.len();
+        entries.retain(|entry| !entry.folder || entry.handle.is_some() || entry.path.is_some());
+        if entries.len() < given {
+            self.show_copy_line(
+                "Failed: the program in this pane does not take a folder from another pane",
+                TransferTone::Error,
+                "Failed".len(),
+            );
+        }
         if entries.is_empty() {
             return;
         }
@@ -513,6 +541,7 @@ impl TerminalPane {
     /// drags, the program that writes one is told it is not wanted, and what was written is deleted.
     fn carried_given_up(&self, fetches: Vec<Fetch>) {
         let (mut idle, mut fetching, mut ready) = (Vec::new(), Vec::new(), Vec::new());
+        let mut relaying = Vec::new();
         for fetch in fetches {
             match fetch.state {
                 FetchState::Idle => idle.push((fetch.source, fetch.drag)),
@@ -520,6 +549,9 @@ impl TerminalPane {
                     fetching.push((fetch.source, fetch.drag, place, stream));
                 }
                 FetchState::Ready(stream) => ready.push(stream),
+                FetchState::Relaying { tree, place, held } => {
+                    relaying.push((fetch.source, fetch.drag, place, held, tree));
+                }
                 FetchState::Failed => {}
             }
         }
@@ -533,6 +565,19 @@ impl TerminalPane {
             if let Some(carrier) = lookup(self.mtm(), source) {
                 let_go(&carrier, drag);
             }
+        }
+        // A folder that is being built for this pane is given up as a file is: the program that builds it
+        // is told it is not wanted, and everything of it is thrown away.
+        for (source, drag, place, held, tree) in relaying {
+            if let Some(carrier) = lookup(self.mtm(), source) {
+                if let Some(place) = place {
+                    carrier.give_up_delivery(&place);
+                }
+                if held {
+                    let_go(&carrier, drag);
+                }
+            }
+            tree.discard();
         }
         // A file that is on its way is given up: the program that writes it is told it is not
         // wanted, and what it wrote is thrown away.
@@ -590,9 +635,14 @@ impl TerminalPane {
             let Some(fetch) = carried.get_mut(&(self.id(), handle.to_owned())) else {
                 return Next::Fail(ask);
             };
+            // A folder is listed and its files are opened: nothing of it is read by position.
+            if fetch.folder {
+                return Next::Fail(ask);
+            }
             match &mut fetch.state {
                 FetchState::Ready(_) => Next::Serve(ask),
-                FetchState::Failed => Next::Fail(ask),
+                // What is read by position is a file's: a folder is listed.
+                FetchState::Failed | FetchState::Relaying { .. } => Next::Fail(ask),
                 FetchState::Fetching {
                     stream, waiting, ..
                 } => match &ask {
@@ -731,6 +781,113 @@ impl TerminalPane {
                 };
             }
         });
+    }
+
+    /// The program of this pane lists the folder `handle` stands for, which another pane carried
+    /// (`Action::ListFolder`): when this is the first thing asked of it, the pane that carried it is asked
+    /// to build it, **for this pane to list and read as it is built** (§8.14, [`Tree`]); the entries
+    /// come as that pane's program makes them, the files as it writes them, and the end of the listing
+    /// when it is done. Nothing is done for a handle that is not one of those.
+    pub(crate) fn carried_folder_listed(&self, handle: &str) {
+        let start = CARRIED.with_borrow(|carried| {
+            let fetch = carried.get(&(self.id(), handle.to_owned()))?;
+            (fetch.folder && matches!(fetch.state, FetchState::Idle)).then_some((
+                fetch.source,
+                fetch.drag,
+                fetch.index,
+            ))
+        });
+        if let Some((source, drag, index)) = start {
+            self.start_relay(handle, source, drag, index);
+        }
+    }
+
+    /// Asks the pane `source` to build the folder `index` of the drag `drag` for this pane's program to
+    /// read as it is built; [`Self::folder_ended`] is told how it ended.
+    fn start_relay(&self, handle: &str, source: u64, drag: u64, index: usize) {
+        let lookup = self.lookup();
+        let carrier = lookup(self.mtm(), source);
+        let place = carrier.as_ref().and_then(|carrier| {
+            let wanted = carrier
+                .finder_drops()
+                .borrow()
+                .drags()
+                .peek(drag, index)
+                .ok()?;
+            let dir = relay_root()?.join(format!("{}", fresh_number()));
+            std::fs::create_dir_all(&dir).ok()?;
+            Some((dir, wanted))
+        });
+        let (Some(carrier), Some((dir, wanted)), Some(files)) = (carrier, place, self.view_files())
+        else {
+            self.folder_ended(handle, &Ending::Failed("It did not come.".to_owned()));
+            return;
+        };
+        let (id, key) = (self.id(), handle.to_owned());
+        let tree = Tree::new(dir.clone());
+        files.keep_relay_dir(handle, Arc::clone(&tree));
+        let settle = Settle::new(move |ending| {
+            DispatchQueue::main().exec_async(move || {
+                // audit: a block running on the main queue is by definition on the main thread.
+                let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
+                if let Some(pane) = lookup(mtm, id) {
+                    pane.folder_ended(&key, &ending);
+                }
+            });
+        });
+        let place = carrier.deliver_relayed_folder(
+            drag,
+            index,
+            dir.join(wanted.name),
+            Arc::clone(&tree),
+            settle,
+        );
+        CARRIED.with_borrow_mut(|carried| {
+            if let Some(fetch) = carried.get_mut(&(self.id(), handle.to_owned()))
+                && matches!(fetch.state, FetchState::Idle)
+            {
+                fetch.state = FetchState::Relaying {
+                    tree,
+                    place,
+                    held: true,
+                };
+            }
+        });
+    }
+
+    /// The pane that carried the folder `handle` stands for has built it, or has not: the tree says so
+    /// to what waits on it (it said it was whole before the promise ended; it is told it is not
+    /// otherwise), and the pane no longer has to keep the drag for this folder.
+    fn folder_ended(&self, handle: &str, ending: &Ending) {
+        let key = (self.id(), handle.to_owned());
+        let ended = CARRIED.with_borrow_mut(|carried| {
+            let fetch = carried.get_mut(&key)?;
+            let hold = (fetch.source, fetch.drag);
+            match &mut fetch.state {
+                FetchState::Relaying { tree, held, .. } => {
+                    let was = std::mem::replace(held, false);
+                    Some((Some(Arc::clone(tree)), was.then_some(hold)))
+                }
+                FetchState::Idle => {
+                    fetch.state = FetchState::Failed;
+                    Some((None, Some(hold)))
+                }
+                _ => None,
+            }
+        });
+        let Some((tree, hold)) = ended else {
+            return;
+        };
+        if *ending != Ending::Done
+            && let Some(tree) = tree
+        {
+            tree.fail();
+        }
+        if let Some((source, drag)) = hold
+            && let Some(carrier) = (self.lookup())(self.mtm(), source)
+        {
+            let_go(&carrier, drag);
+        }
     }
 
     /// Bytes of the file `handle` stands for have come, or it has ended: the reads that waited for
@@ -1312,5 +1469,54 @@ mod tests {
         assert!(given_up.contains("give_up_delivery("), "{given_up}");
         let let_go = body("pub(crate) fn carried_let_go(");
         assert!(let_go.contains("carried_given_up("), "{let_go}");
+    }
+
+    /// A folder another pane carries is taken wherever that pane is: it is given the program by a handle
+    /// that program lists, the pane that carried it builds it when the first page is asked for, for the
+    /// listing and the files to be read as it is built, and what is not taken is said on the pane's line
+    /// (the drop that does nothing and says nothing is what the person could not understand).
+    #[test]
+    fn a_folder_another_pane_carries_is_listed_as_it_is_built_and_what_is_not_taken_is_said() {
+        let source = include_str!("pane_carry.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let body = |name: &str| {
+            let at = source.find(name).unwrap_or_else(|| panic!("{name}"));
+            &source[at..at + source[at..].find("\n    }\n").expect("its end")]
+        };
+        let over = body("pub(crate) fn carried_files_for(");
+        assert!(
+            !over.contains(".folder"),
+            "no folder is refused for its machine: {over}"
+        );
+        let take = body("pub(crate) fn take_carried(");
+        assert!(take.contains("session.grant_folder()"), "{take}");
+        assert!(
+            take.contains("Failed:"),
+            "a drop that took nothing says so: {take}"
+        );
+        let give = body("fn give_pane_files(");
+        assert!(
+            give.contains("Failed:"),
+            "a folder that could not be given says so: {give}"
+        );
+        let start = body("fn start_relay(");
+        assert!(
+            start.contains("Tree::new(")
+                && start.contains("keep_relay_dir(")
+                && start.contains("deliver_relayed_folder("),
+            "{start}"
+        );
+        let ended = body("fn folder_ended(");
+        assert!(ended.contains("tree.fail()"), "{ended}");
+        let given_up = body("fn carried_given_up(");
+        assert!(given_up.contains("tree.discard()"), "{given_up}");
+        let pane = include_str!("pane.rs");
+        let list = &pane[pane.find("Action::ListFolder {").expect("the list")..];
+        let list = &list[..list.find("Action::OpenInFolder").expect("the next")];
+        assert!(
+            list.find("carried_folder_listed(").expect("a relay starts")
+                < list.find("list_folder(").expect("then listed"),
+            "{list}"
+        );
     }
 }

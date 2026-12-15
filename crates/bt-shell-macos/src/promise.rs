@@ -42,7 +42,8 @@ use block2::{DynBlock, RcBlock};
 use bt_core::HostMark;
 use bt_shell_common::kablo::served::Served;
 use bt_shell_common::native_view::{
-    Carry, Drags, Ending, Id, Settle, Watch, give_up_place, place_dropped, place_dropped_folder,
+    Carry, Drags, Ending, Id, Settle, Tree, Watch, give_up_place, place_dropped,
+    place_dropped_folder, place_relayed_folder,
 };
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::Message as _;
@@ -724,6 +725,32 @@ impl TerminalPane {
         landing: PathBuf,
         settle: Settle,
     ) -> Option<String> {
+        self.deliver_to_pane_as(drag, index, landing, settle, None)
+    }
+
+    /// As [`Self::deliver_to_pane`] for a **folder** the pane that is given it lists and reads as it is
+    /// built, by `tree` ([`bt_shell_common::native_view::Tree`]): nothing is named, and the files
+    /// are in the tree's folder, `landing` being only where its hidden folder is made. The promise is
+    /// ended when the program says the folder is whole, and the tree is then told of it.
+    pub(crate) fn deliver_relayed_folder(
+        &self,
+        drag: u64,
+        index: usize,
+        landing: PathBuf,
+        tree: Arc<Tree>,
+        settle: Settle,
+    ) -> Option<String> {
+        self.deliver_to_pane_as(drag, index, landing, settle, Some(tree))
+    }
+
+    fn deliver_to_pane_as(
+        &self,
+        drag: u64,
+        index: usize,
+        landing: PathBuf,
+        settle: Settle,
+        tree: Option<Arc<Tree>>,
+    ) -> Option<String> {
         // A pane of this terminal asks as often as it likes: a copy is pasted any number of times, as it is in
         // Finder, and each paste is a fetch of its own. What an application asks for is asked for once.
         let asked = self.finder_drops().borrow().drags().peek(drag, index);
@@ -746,7 +773,20 @@ impl TerminalPane {
             .map_or_else(|| wanted.name.clone(), str::to_owned);
         // A folder is the place its program builds the tree in, as for an application.
         let saving = if wanted.folder {
-            place_dropped_folder(session, &files, wanted.view, &written, landing, settle)
+            match tree {
+                Some(tree) => place_relayed_folder(
+                    session,
+                    &files,
+                    wanted.view,
+                    &written,
+                    landing,
+                    settle,
+                    tree,
+                ),
+                None => {
+                    place_dropped_folder(session, &files, wanted.view, &written, landing, settle)
+                }
+            }
         } else {
             place_dropped(
                 session,
@@ -1254,7 +1294,7 @@ mod tests {
             let at = source.find(name).unwrap_or_else(|| panic!("{name}"));
             &source[at..at + source[at..].find("\n    }\n").expect("its end")]
         };
-        let pane = body("    pub(crate) fn deliver_to_pane(");
+        let pane = body("    fn deliver_to_pane_as(");
         assert!(
             pane.contains(".peek(drag, index)") && !pane.contains(".ask(drag, index)"),
             "{pane}"
