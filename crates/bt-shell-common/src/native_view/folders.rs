@@ -296,9 +296,12 @@ impl Folder {
         self.discard();
     }
 
-    /// The hidden folder, with everything in it, is removed. What was named had left it.
+    /// The hidden folder, with everything in it, is removed. What was named had left it. It is
+    /// gone when this returns, whichever thread began to remove it: the one that finds the removal
+    /// under way waits for it (the pane that closes may be the process's last act).
     pub(super) fn discard(&self) {
-        let gone = std::mem::replace(&mut *lock(&self.root), Root::Gone);
+        let mut root = lock(&self.root);
+        let gone = std::mem::replace(&mut *root, Root::Gone);
         if let Root::Made(build) = gone {
             let path = build.path.clone();
             drop(build);
