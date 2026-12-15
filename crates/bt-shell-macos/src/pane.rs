@@ -2513,6 +2513,14 @@ pub struct PaneIvars {
     /// the program once its server says what is in front of it
     /// ([`TerminalPane::offer_owed_view`]). `None` when nothing is owed.
     view_owed: RefCell<Option<Resume>>,
+    /// A terminal of this Mac shown again had a program's view open: the program is owed a
+    /// restart, offered once what runs in the terminal is known ([`TerminalPane::front_polled`]
+    /// → [`TerminalPane::offer_restart_here`]).
+    restart_here: Cell<bool>,
+    /// The poll for what runs in the terminal ([`TerminalPane::front_polled`]) ran out of tries
+    /// before the terminal's pid came: it polls again when the pid is said
+    /// ([`TerminalPane::terminal_settled`]).
+    front_gave_up: Cell<bool>,
     /// The program's view waits behind a card: bateri quit unexpectedly with it open (or a page of
     /// it failed), so it is not offered a restart by itself ([`TerminalPane::restart_view_offered`]
     /// holds the offer back) until the person answers the card ([`TerminalPane::reopen_view`]).
@@ -3389,6 +3397,8 @@ impl TerminalPane {
             sounds_wake: Cell::new((0, None)),
             view_waits: RefCell::new(Waits::default()),
             view_owed: RefCell::new(None),
+            restart_here: Cell::new(false),
+            front_gave_up: Cell::new(false),
             view_hold: RefCell::new(None),
             view_program: RefCell::new(None),
             view_asking: pencere_view::ask::Asking::default(),
@@ -4423,6 +4433,9 @@ impl TerminalPane {
         self.ivars().wait_line.hide();
         if !self.still_waiting_for_terminal() {
             self.ivars().wait_ops.borrow_mut().take();
+            if self.ivars().front_gave_up.replace(false) {
+                self.after_on_main(0, REPLAY_POLL, Self::front_polled);
+            }
         }
     }
 
@@ -4741,7 +4754,12 @@ impl TerminalPane {
                     Some(resume) => {
                         self.ivars().view_owed.replace(Some(resume));
                     }
-                    None => self.restart_view_offered(&session, Session::restart_view),
+                    // One of this Mac: the offer waits for its past and its process
+                    // ([`Self::offer_restart_here`]). Made now, it cannot tell a shell at its
+                    // prompt — no mark says one yet, there is no pid to ask the tty with — and is
+                    // written into the shell's line, and its time runs before the terminal is
+                    // even attached.
+                    None => self.ivars().restart_here.set(true),
                 }
             }
             nudge_program(&session);
@@ -4907,6 +4925,9 @@ impl TerminalPane {
             self.after_on_main(tries + 1, REPLAY_POLL, Self::front_polled);
             return;
         }
+        // Out of tries, it knows no more than the launch did: it is asked again when the pid
+        // comes (a relay that answers after the bound).
+        self.ivars().front_gave_up.set(!session.front_known());
         // No mark may say that a command runs where the pane would read as a shell at its prompt,
         // dock and all, over the program: a program in the shell's place prints none, and the
         // marks of a command that started long ago can be gone with the start of the past (the
@@ -4922,11 +4943,40 @@ impl TerminalPane {
         {
             self.host().title_changed(self.ivars().id);
         }
+        // The restart the program is owed, now that what is in front of the terminal is known:
+        // not on a poll that ran out of tries, which knows nothing more than the launch did, and
+        // not over a terminal with no process of its own (the person chose an ordinary shell
+        // instead: the terminal and its program live on in kablo, for the next launch).
+        if session.front_known()
+            && session.child_pid().is_some()
+            && self.ivars().restart_here.replace(false)
+        {
+            self.offer_restart_here(&session);
+        }
         // The edges the past raised were not told ([`bt_core::Silence`]): a command that runs
         // now is news to the tab (its ring, its program's icon) and the probes that start from
         // it — the remote session, the program in front — run once, as for any command that
         // starts.
         Wake::command_started(&*self.ivars().wake);
+    }
+
+    /// The restart a terminal of this Mac shown again owes the program whose view was open
+    /// ([`Self::restart_here`]), offered once its past is read and its process known: the
+    /// conversation then sees a shell at its prompt, and the time the program has to open again
+    /// runs from a terminal that is there. A shell in front takes no offer (the program ended
+    /// while no bateri was there, or fell back and was quit): nothing is written, and the ledger
+    /// forgets the view, or it would offer it at every launch to whatever ran in the pane then —
+    /// the server's terminal does the same ([`Self::offer_owed_view`]). A program that has a view
+    /// again by itself (it said `hello` on its own) is owed nothing.
+    fn offer_restart_here(&self, session: &Arc<Session>) {
+        if session.view_state() != Some(State::Idle) {
+            return;
+        }
+        self.restart_view_offered(session, Session::restart_view);
+        if self.ivars().view_hold.borrow().is_none() && session.view_state() != Some(State::Offered)
+        {
+            self.host().view_changed(self.uuid(), false, None);
+        }
     }
 
     /// The screen the last frame drew changed: the dock goes away or comes
@@ -8565,7 +8615,7 @@ impl TerminalPane {
                     // An open that ended before a view ran has no view to name it: whose it
                     // was is what the ledger kept of the view the program had.
                     let whose = program.clone().or_else(|| {
-                        open_ended(&ending)
+                        no_view_came(&ending)
                             .then(|| self.host().view_mark(self.uuid()))
                             .flatten()
                             .and_then(|mark| mark.program)
@@ -9203,20 +9253,24 @@ impl TerminalPane {
         self.host().program_changed(self.ivars().id);
     }
 
-    /// An open ended before its view ran and the program was told so ([`open_ended`]: the
-    /// terminal refused it, its files were late, it failed): the program has no view, whatever
-    /// the ledger kept of one from before the terminal was shown again. The ledger forgets it,
-    /// so the program is not offered its view again at the next launch, where what is in front of
-    /// the terminal by then may be another program (the editor a program fell back to), which
-    /// would read the offer as keys.
+    /// No view came of an open or of a restart's offer ([`no_view_came`]: the terminal refused
+    /// the open, its files were late, it failed; the program let the offer pass): the program has
+    /// no view, whatever the ledger kept of one from before the terminal was shown again. The
+    /// ledger forgets it, so the program is not offered its view again at the next launch, where
+    /// what is in front of the terminal by then may be another program (the editor a program fell
+    /// back to), which would read the offer as keys. A program that opens again writes it again.
     ///
     /// Not while something of a view is up or waits behind its card: that end is another open's,
-    /// and the view the ledger knows goes on.
+    /// and the view the ledger knows goes on. Nor while the terminal is away or its program is owed
+    /// a restart ([`Self::owe_view`]): an offer that runs out then was not let pass, and is made
+    /// again when the terminal is back.
     fn forget_view_that_did_not_open(&self, ending: &bt_core::pencere::Ending) {
-        if !open_ended(ending)
+        if !no_view_came(ending)
             || self.program_page_up()
             || self.view_host().is_some()
             || self.ivars().view_hold.borrow().is_some()
+            || self.ivars().view_owed.borrow().is_some()
+            || self.connection().is_passive()
         {
             return;
         }
@@ -10425,12 +10479,16 @@ fn why_of(wait: WaitCause) -> Why {
     }
 }
 
-/// Whether `ending` is an open that ended before its view ran, of which the program was told
-/// (`closed`): refused, its files late or wrong, a failure. An offer the program let pass
-/// ([`bt_core::pencere::Ended::NotOpenedAgain`]) is not one: the program was told nothing, and
-/// may still believe in the view it had.
-fn open_ended(ending: &bt_core::pencere::Ending) -> bool {
-    !ending.ran && matches!(ending.why, bt_core::pencere::Ended::Failed { .. })
+/// Whether `ending` leaves the program with no view, none having run: an open that ended before
+/// its view ran, of which the program was told (`closed`: refused, its files late or wrong, a
+/// failure), or a restart's offer it let pass ([`bt_core::pencere::Ended::NotOpenedAgain`]): its
+/// token is forgotten, and a program that would open again says `hello` first.
+fn no_view_came(ending: &bt_core::pencere::Ending) -> bool {
+    !ending.ran
+        && matches!(
+            ending.why,
+            bt_core::pencere::Ended::Failed { .. } | bt_core::pencere::Ended::NotOpenedAgain
+        )
 }
 
 fn owed_offer(owed: &Resume, shown: &Shown, view: Option<State>) -> Owed {
@@ -11311,7 +11369,37 @@ mod tests {
             .expect("the terminal shown again");
         let body = &pane[at..at + pane[at..].find("nudge_program(&session);").expect("nudge")];
         assert!(body.contains("self.host().view_mark(self.uuid())"));
-        assert!(body.contains("self.restart_view_offered(&session, Session::restart_view)"));
+        // A terminal of this Mac is offered once its past is read and its process known, by the
+        // poll that waits for that moment, and is forgotten when a shell is in front: not at the
+        // launch, which cannot tell a shell at its prompt.
+        assert!(body.contains("self.ivars().restart_here.set(true)"));
+        assert!(!body.contains("restart_view_offered("), "{body}");
+        let at = pane.find("    fn front_polled(").expect("the poll");
+        let polled = &pane[at..at + pane[at..].find("\n    }\n").expect("its end")];
+        let offer = polled
+            .find("self.ivars().restart_here.replace(false)")
+            .expect("the owed restart");
+        let known = polled.rfind("session.front_known()").expect("the moment");
+        assert!(known < offer, "{polled}");
+        assert!(
+            polled.contains("&& session.child_pid().is_some()"),
+            "{polled}"
+        );
+        assert!(polled.contains("self.offer_restart_here(&session);"));
+        // A poll that ran out of tries before the pid came is asked again when it comes.
+        assert!(polled.contains("self.ivars().front_gave_up.set(!session.front_known())"));
+        let at = pane.find("    fn terminal_settled(").expect("settled");
+        let settled = &pane[at..at + pane[at..].find("\n    }\n").expect("its end")];
+        assert!(
+            settled.contains("if self.ivars().front_gave_up.replace(false) {"),
+            "{settled}"
+        );
+        assert!(settled.contains("Self::front_polled"), "{settled}");
+        let at = pane.find("    fn offer_restart_here(").expect("the offer");
+        let here = &pane[at..at + pane[at..].find("\n    }\n").expect("its end")];
+        assert!(here.contains("self.restart_view_offered(session, Session::restart_view)"));
+        assert!(here.contains("session.view_state() != Some(State::Offered)"));
+        assert!(here.contains("self.host().view_changed(self.uuid(), false, None)"));
         // And owed to the terminal a server keeps that the pane showed, by its name: that one has
         // no bridge behind it yet to carry an offer.
         assert!(body.contains(".view_owed"));
@@ -11459,7 +11547,7 @@ mod tests {
         assert!(!body.contains("session.replaying()"), "{body}");
         // And nothing else starts them for a terminal shown again: one moment, not two.
         assert_eq!(pane.matches("note_program_in_front(").count(), 1);
-        assert_eq!(pane.matches("Self::front_polled").count(), 2);
+        assert_eq!(pane.matches("Self::front_polled").count(), 3);
     }
 
     /// A probe that finds no pid looks again with the next output while one is still to come (a
@@ -11675,8 +11763,9 @@ mod tests {
     /// What the ledger says of a view and how the launch was reached decide whether it waits, and
     /// which of its two cards it has: the one for a view whose page stopped is not the one for a
     /// quit that was not expected, whichever way the bateri after it was left.
-    /// An open that ended before its view ran, with the program told, is forgotten by the ledger;
-    /// an offer the program let pass and the end of a view that ran are not this.
+    /// An open that ended before its view ran, with the program told, and an offer the program
+    /// let pass are forgotten by the ledger; the end of a view that ran is not this, nor an offer
+    /// that runs out while the terminal is away.
     #[test]
     fn the_ledger_forgets_a_view_whose_open_ended_before_it_ran() {
         use bt_core::pencere::{Ended, Ending};
@@ -11685,10 +11774,10 @@ mod tests {
             code: "screen",
             words: None,
         };
-        assert!(super::open_ended(&ending(refused.clone(), false)));
-        assert!(!super::open_ended(&ending(refused, true)));
-        assert!(!super::open_ended(&ending(Ended::NotOpenedAgain, false)));
-        assert!(!super::open_ended(&ending(Ended::ProgramEnded, false)));
+        assert!(super::no_view_came(&ending(refused.clone(), false)));
+        assert!(!super::no_view_came(&ending(refused, true)));
+        assert!(super::no_view_came(&ending(Ended::NotOpenedAgain, false)));
+        assert!(!super::no_view_came(&ending(Ended::ProgramEnded, false)));
         let pane = include_str!("pane.rs");
         let pane = &pane[..pane.find("#[cfg(test)]").unwrap_or(pane.len())];
         let body_of = |name: &str| {
@@ -11698,10 +11787,12 @@ mod tests {
         let forget = body_of("    fn forget_view_that_did_not_open(");
         assert!(forget.contains("self.host().view_changed(self.uuid(), false, None)"));
         for guard in [
-            "!open_ended(ending)",
+            "!no_view_came(ending)",
             "self.program_page_up()",
             "self.view_host().is_some()",
             "view_hold.borrow().is_some()",
+            "view_owed.borrow().is_some()",
+            "self.connection().is_passive()",
         ] {
             assert!(forget.contains(guard), "{guard}");
         }

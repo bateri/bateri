@@ -15826,6 +15826,124 @@ mod tests {
         });
     }
 
+    /// A terminal shown again whose shell is at its prompt, its pid still to come. A restart offered
+    /// before the past is read cannot tell — no mark says a prompt, there is no process to ask
+    /// about — and is written, into the shell's line editor; one offered once the past is read is
+    /// not, for the conversation does not answer a shell that edits its prompt. Why a pane offers a
+    /// restart once what runs in its terminal is known.
+    #[test]
+    fn a_restart_offered_before_the_past_is_read_cannot_tell_a_shell_at_its_prompt() {
+        use crate::pencere::State;
+        use std::io::Write as _;
+        let at_prompt: &[u8] = b"\x1b]133;A\x07$ \x1b]133;B\x07";
+        let shown_again = |past: &Arc<Silence>| {
+            let mut options = test_options(sh("unused"), 40);
+            options.views = Some(ViewOptions::new("bateri-test", "0.0.0"));
+            streamed_as(options, Some(Arc::clone(past)), ChildPid::unknown())
+        };
+
+        let past = Silence::new();
+        let mut terminal = shown_again(&past);
+        terminal.session.restart_view();
+        assert_eq!(terminal.session.view_state(), Some(State::Offered));
+        assert!(
+            !typed_into(&mut terminal.terminal, 1024).is_empty(),
+            "written before anything is known"
+        );
+        terminal.session.shutdown();
+
+        let past = Silence::new();
+        let mut terminal = shown_again(&past);
+        past.extend(at_prompt.len() as u64);
+        past.close();
+        terminal.terminal.write_all(at_prompt).expect("written");
+        wait_until("the past read", Duration::from_secs(8), || {
+            !terminal.session.replaying()
+        });
+        terminal.session.restart_view();
+        assert_eq!(terminal.session.view_state(), Some(State::Idle));
+        assert!(
+            typed_into(&mut terminal.terminal, 1).is_empty(),
+            "nothing for a shell at its prompt"
+        );
+        terminal.session.shutdown();
+    }
+
+    /// A restart offered once the past of a terminal shown again is read still reaches the program
+    /// that had the view, whose past is that view's: the program's own `hello` and `open` in it are
+    /// heard and not answered, and leave the conversation with nothing outstanding, so the offer
+    /// is made and the program's `open` with its token is taken. And a past that ends at a prompt
+    /// with a program in front all the same (one in the shell's place, or one whose marks went
+    /// with the start of the past) is offered once the owner says the program is there.
+    #[test]
+    fn a_restart_offered_after_the_past_reaches_the_program_whose_view_the_past_holds() {
+        use crate::pencere::State;
+        use crate::pencere::tests::{bundle_open, decoded, hello, token_of};
+        use std::io::Write as _;
+        let shown_again = |past: &Arc<Silence>| {
+            let mut options = test_options(sh("unused"), 40);
+            options.views = Some(ViewOptions::new("bateri-test", "0.0.0"));
+            streamed_as(options, Some(Arc::clone(past)), ChildPid::known(4242))
+        };
+        let read = |terminal: &mut Streamed, past: &Arc<Silence>, bytes: &[u8]| {
+            past.extend(bytes.len() as u64);
+            past.close();
+            terminal.terminal.write_all(bytes).expect("written");
+            wait_until("the past read", Duration::from_secs(8), || {
+                !terminal.session.replaying()
+            });
+        };
+        let offered_and_taken = |terminal: &mut Streamed| {
+            terminal.session.restart_view();
+            assert_eq!(terminal.session.view_state(), Some(State::Offered));
+            let offered = decoded(&typed_into(&mut terminal.terminal, 1024));
+            let [welcome] = offered.as_slice() else {
+                panic!("one welcome, got {offered:?}");
+            };
+            terminal
+                .terminal
+                .write_all(&bundle_open(&token_of(welcome)))
+                .expect("written");
+            wait_until("the open taken", Duration::from_secs(8), || {
+                terminal.session.view_state() == Some(State::Opening)
+            });
+        };
+
+        // The past of a program's view: its command, the alternate screen, its hello and open.
+        let past = Silence::new();
+        let mut terminal = shown_again(&past);
+        let mut view: Vec<u8> = b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]133;C\x07\x1b[?1049h".to_vec();
+        view.extend_from_slice(&hello());
+        view.extend_from_slice(&bundle_open("an-earlier-runs-token-000"));
+        view.extend_from_slice(b"VIEWS_OWN_SCREEN");
+        read(&mut terminal, &past, &view);
+        wait_text(&terminal.session, "VIEWS_OWN_SCREEN");
+        assert_eq!(
+            terminal.session.view_state(),
+            Some(State::Idle),
+            "what the past said of the view is nothing outstanding"
+        );
+        assert!(
+            typed_into(&mut terminal.terminal, 1).is_empty(),
+            "nothing answered"
+        );
+        offered_and_taken(&mut terminal);
+        terminal.session.shutdown();
+
+        // A past that ends at a prompt, and a program in front as the owner tells.
+        let past = Silence::new();
+        let mut terminal = shown_again(&past);
+        read(
+            &mut terminal,
+            &past,
+            b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b[?1049hPROGRAM",
+        );
+        wait_text(&terminal.session, "PROGRAM");
+        assert!(terminal.session.note_program_in_front(None));
+        offered_and_taken(&mut terminal);
+        terminal.session.shutdown();
+    }
+
     /// A terminal shown again offers its program a restart before the past is read, and that
     /// past holds the end of a command run before the program (the one stopped with ⌃C before
     /// it was started): the offer stands through the past and the program's `open` is taken.
