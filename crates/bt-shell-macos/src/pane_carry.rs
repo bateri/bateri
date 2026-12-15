@@ -458,7 +458,7 @@ impl TerminalPane {
         let lookup = self.lookup();
         for (source, drag) in idle {
             if let Some(carrier) = lookup(self.mtm(), source) {
-                carrier.finder_drops().borrow_mut().drags_mut().unpin(drag);
+                let_go(&carrier, drag);
             }
         }
     }
@@ -627,7 +627,7 @@ impl TerminalPane {
         if let Some((source, drag)) = held
             && let Some(carrier) = (self.lookup())(self.mtm(), source)
         {
-            carrier.finder_drops().borrow_mut().drags_mut().unpin(drag);
+            let_go(&carrier, drag);
         }
         match (given, self.view_files()) {
             (Some(given), Some(files)) => {
@@ -642,6 +642,15 @@ impl TerminalPane {
                 }
             }
         }
+    }
+}
+
+/// The pane `carrier` lets go of one hold of its drag `drag`: with the last, what it kept of the drag is forgotten,
+/// the promises it made to other applications for it too.
+fn let_go(carrier: &TerminalPane, drag: u64) {
+    let last = carrier.finder_drops().borrow_mut().drags_mut().unpin(drag);
+    if last {
+        carrier.forget_drag(drag);
     }
 }
 
@@ -695,6 +704,18 @@ impl TerminalPane {
         )
     }
 
+    /// Whether this terminal pane can be given the files of a drag out of `origin`: the path is
+    /// typed where they are on its machine, and they are copied where its machine is one bateri
+    /// keeps a folder on (this Mac, or a server's account). A plain `ssh` pane has neither: its
+    /// shell's folder is on a machine bateri can prove nothing of, and a copy would land on this
+    /// Mac's, so it takes none.
+    pub(crate) fn terminal_takes_files_of(&self, origin: &Origin) -> bool {
+        match self.terminal_files_way(origin) {
+            TerminalWay::Path => true,
+            TerminalWay::Copy => self.stage_dir().is_some() && origin.drag.is_some(),
+        }
+    }
+
     /// The files of `carry` that came from another pane are copied into the folder the shell is in:
     /// each is asked of the pane that carried it, into a folder of the terminal's own, and put where
     /// the shell is when it has come (under another name where one is there: `name 2`), or sent
@@ -704,6 +725,9 @@ impl TerminalPane {
         let Some(drag) = origin.drag else {
             return false;
         };
+        if self.stage_dir().is_none() {
+            return false;
+        }
         let names = dropped_names(&carry.files);
         let wanted: Vec<(usize, String)> = names
             .into_iter()
@@ -793,11 +817,7 @@ impl TerminalPane {
         };
         if let Some(source) = (self.lookup())(self.mtm(), gather.source) {
             // The copy's one hold of the drag, taken when the files were asked.
-            source
-                .finder_drops()
-                .borrow_mut()
-                .drags_mut()
-                .unpin(gather.drag);
+            let_go(&source, gather.drag);
         }
         let Gather {
             target,

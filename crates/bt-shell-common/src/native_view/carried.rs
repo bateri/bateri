@@ -394,8 +394,9 @@ impl<V: Copy> Drags<V> {
 mod tests {
     use super::*;
 
-    /// The pane that carried the files closed its view (its record of the drags is gone): a file of
-    /// the drag is asked of it no more, which the pane that reads it answers as a file that is gone.
+    /// A drag whose record was forgotten (the pane that carried the files closed, or the drag was let go of) is asked of
+    /// no more, which the pane that reads its file answers as a file that is gone. A view's own end does not forget the
+    /// record: the place made for the ask fails at once there (`place_dropped`, tested with the session).
     #[test]
     fn a_file_of_a_drag_whose_view_ended_is_not_asked_for_any_more() {
         let mut drags: Drags<u32> = Drags::default();

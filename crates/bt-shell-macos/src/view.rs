@@ -2739,8 +2739,17 @@ impl BateriView {
             }
             return Some(answer);
         }
-        let takes =
-            pane.is_some_and(|pane| pane.takes_carry()) && crate::carry::bytes_of(&carry).is_some();
+        let mut takes = pane.as_ref().is_some_and(|pane| pane.takes_carry())
+            && crate::carry::bytes_of(&carry).is_some();
+        // Files of another pane's view that this terminal can be given neither as a path nor as a copy (a plain
+        // `ssh` is a machine bateri keeps no folder on): the drop is turned away, as the cursor says.
+        if takes
+            && !carry.files.is_empty()
+            && let (Some(pane), Some(origin)) = (&pane, crate::carry::origin(sender))
+            && origin.pane.id() != pane.id()
+        {
+            takes = pane.terminal_takes_files_of(&origin);
+        }
         Some(if takes {
             NSDragOperation::Copy
         } else {
@@ -2748,10 +2757,9 @@ impl BateriView {
         })
     }
 
-    /// The release of bateri's own carry: its words enter the input line through the pane's
-    /// `hold_input` gate and `Session::paste`, as a paste does (a path escaped as a dropped file's
-    /// is; words as they are). Nothing is entered where the pane is not a terminal that takes
-    /// one, where the words break the rule of a carry again here, or where the pane holds its input.
+    /// The release of bateri's own carry on a pane that takes files (not a terminal): the pane is
+    /// given what another pane's view carried ([`crate::pane_carry`]). `None` where the pane is a
+    /// terminal, whose [`Self::take_carry`] takes it.
     fn take_pane_files(
         &self,
         sender: &ProtocolObject<dyn NSDraggingInfo>,
@@ -2769,7 +2777,10 @@ impl BateriView {
         Some(pane.take_pane_carry(&origin, carry, at, mask))
     }
 
-    /// The drop of a carry on a terminal pane (`take_carry`'s caller says which pane takes it).
+    /// The release of bateri's own carry: its words enter the input line through the pane's
+    /// `hold_input` gate and `Session::paste`, as a paste does (a path escaped as a dropped file's
+    /// is; words as they are). Nothing is entered where the pane is not a terminal that takes
+    /// one, where the words break the rule of a carry again here, or where the pane holds its input.
     fn take_carry(&self, carry: &Carry, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
         self.ivars().drag_count.set(0);
         self.ivars().drag_told.set(None);
