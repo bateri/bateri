@@ -108,6 +108,14 @@ pub(crate) fn bytes_of(carry: &Carry) -> Option<Vec<u8>> {
         return None;
     }
     Some(match &carry.payload {
+        // The words of files another pane's view carried (their paths, as that view wrote them for a
+        // terminal) are paths let go, and are followed by one space as a path is: two drops in a row are
+        // two words. Any other words are entered as they are.
+        Payload::Text(words) if !carry.files.is_empty() => {
+            let mut line = words.clone().into_bytes();
+            line.push(b' ');
+            line
+        }
         Payload::Text(words) => words.clone().into_bytes(),
         // One space after the path, as after each path let go from Finder: two drops in a row are
         // two words.
@@ -617,6 +625,20 @@ mod tests {
         assert_eq!(
             bytes_of(&Carry::text("/tmp/a\\ b")),
             Some(b"/tmp/a\\ b".to_vec())
+        );
+        // The line of the files another pane's view carries is paths, and one space follows it as
+        // it follows any path let go, so that the next drop is another word.
+        let files =
+            Carry::text("/tmp/a\\ b /tmp/c").files(vec![bt_shell_common::native_view::CarryFile {
+                name: "a b".to_owned(),
+                size: 1,
+                media_type: None,
+                folder: false,
+            }]);
+        assert_eq!(
+            bytes_of(&files),
+            Some(b"/tmp/a\\ b /tmp/c ".to_vec()),
+            "the line of files is followed by a space"
         );
         for broken in [
             "",

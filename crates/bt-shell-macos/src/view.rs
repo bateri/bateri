@@ -2803,9 +2803,16 @@ impl BateriView {
             && origin.pane.id() != pane.id()
             && pane.terminal_files_way(&origin) == TerminalWay::Copy
         {
-            return pane.copy_carried_to_shell(&origin, carry);
+            let taken = pane.copy_carried_to_shell(&origin, carry);
+            // The pane the files were let go on takes the keyboard, as the pane of a page does: what
+            // the person types next is for it, not for the pane the drag began in.
+            if taken {
+                pane.focus();
+            }
+            return taken;
         }
         session.paste(bytes);
+        pane.focus();
         true
     }
 
@@ -5053,6 +5060,13 @@ mod tests {
         assert!(take.contains("crate::carry::bytes_of(carry)"), "{take}");
         assert!(
             take.find("pane.hold_input(false)") < take.find("session.paste(bytes)"),
+            "{take}"
+        );
+        // The pane that took the drop has the keyboard after it, whether it typed the paths or
+        // copied the files: the drag kept it in the pane it began in.
+        assert!(
+            take.find("session.paste(bytes)") < take.rfind("pane.focus()")
+                && take.matches("pane.focus()").count() == 2,
             "{take}"
         );
         assert!(

@@ -724,7 +724,9 @@ impl TerminalPane {
         landing: PathBuf,
         settle: Settle,
     ) -> Option<String> {
-        let asked = self.finder_drops().borrow_mut().drags.ask(drag, index);
+        // A pane of this terminal asks as often as it likes: a copy is pasted any number of times, as it is in
+        // Finder, and each paste is a fetch of its own. What an application asks for is asked for once.
+        let asked = self.finder_drops().borrow().drags().peek(drag, index);
         let wanted = match asked {
             Ok(wanted) => wanted,
             Err(refusal) => {
@@ -1237,6 +1239,30 @@ mod tests {
         assert!(
             cancel.contains("give_up_place(session, &files, &handle, Ending::Cancelled)"),
             "{cancel}"
+        );
+    }
+
+    /// What a pane of the terminal asks of the pane that carried the files is asked as often as it
+    /// likes: a copy that was pasted once can be pasted again, and each paste fetches the file anew
+    /// (what an application asks for is asked for once, which is the promise's). A source scan,
+    /// because a drag needs a window server.
+    #[test]
+    fn a_pane_may_fetch_the_files_of_a_copy_again_and_an_application_may_not() {
+        let source = include_str!("promise.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let body = |name: &str| {
+            let at = source.find(name).unwrap_or_else(|| panic!("{name}"));
+            &source[at..at + source[at..].find("\n    }\n").expect("its end")]
+        };
+        let pane = body("    pub(crate) fn deliver_to_pane(");
+        assert!(
+            pane.contains(".peek(drag, index)") && !pane.contains(".ask(drag, index)"),
+            "{pane}"
+        );
+        let application = body("    pub(crate) fn deliver_dropped(");
+        assert!(
+            application.contains(".ask(drag, index)") && !application.contains(".peek("),
+            "{application}"
         );
     }
 
