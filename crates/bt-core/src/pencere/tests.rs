@@ -729,6 +729,19 @@ fn the_alternate_screen_is_the_one_where_the_open_ended() {
         "{}",
         written[0].payload
     );
+    // The shell is told the open ended before a view ran, with the code the program was told: it
+    // is what lets a pane stop believing the program has the view it had before a restart.
+    let desk = pane.rig.desk.as_ref().expect("a desk");
+    assert_eq!(
+        desk.take_views(),
+        [Action::Ended(Ending {
+            why: Ended::Failed {
+                code: "screen",
+                words: None
+            },
+            ran: false
+        })]
+    );
 }
 
 #[test]
