@@ -4195,6 +4195,7 @@ return {
         /// What a program that reads a folder as it is built asked of the pane: the reads in the
         /// stream, the pages, the files opened.
         read: u32,
+        staged: u32,
         listed: u32,
         opened: u32,
     }
@@ -4217,6 +4218,7 @@ return {
                 aborted: 0,
                 calls: 0,
                 read: 0,
+                staged: 0,
                 listed: 0,
                 opened: 0,
             };
@@ -4288,6 +4290,16 @@ return {
                     } => {
                         self.read += 1;
                         self.files.read(read, &handle, offset, length);
+                    }
+                    Action::StageFile {
+                        stage,
+                        handle,
+                        offset,
+                        pipe,
+                        ..
+                    } => {
+                        self.staged += 1;
+                        self.files.stage(stage, &handle, offset, &pipe);
                     }
                     Action::ListFolder {
                         list,
@@ -4586,17 +4598,37 @@ return {
     /// (a file larger than the window crossing alone, what the first could not send said to be left out), nothing
     /// is left in the folder of the tree or beside the place, and a folder given up in the middle leaves nothing on
     /// either side and ends both programs.
+    ///
+    /// The same where each pane offers its program a folder of the terminal's (the real panes do): not a byte of a
+    /// file is then in the stream, the bytes cross by the pipes of both, and the files after the one larger than the
+    /// window are still let go when the other pane has read it.
+
     #[test]
     #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
     fn a_folder_crosses_between_two_real_programs_as_it_is_built_and_a_given_up_one_leaves_nothing()
     {
+        two_programs_cross_a_folder(false);
+    }
+
+    /// See the test above: the pipes.
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_folder_crosses_between_two_real_programs_through_the_pipes_of_both_and_the_window_lets_the_next_file_go()
+     {
+        two_programs_cross_a_folder(true);
+    }
+
+    fn two_programs_cross_a_folder(offering: bool) {
         use crate::native_view::{
             Ending, Settle, Tree, ViewFiles, give_up_place, place_relayed_folder,
         };
 
-        let src_session = demopen_session("--files");
-        let tgt_session = demopen_session("--files");
-        let dir = std::env::temp_dir().join(format!("bateri-folders-relay-{}", std::process::id()));
+        use crate::stage::{Offered, prepare_here};
+
+        let dir = std::env::temp_dir().join(format!(
+            "bateri-folders-relay-{}-{offering}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         let (source, out, into) = (dir.join("source"), dir.join("out"), dir.join("into"));
         for folder in [&source, &out, &into] {
@@ -4612,13 +4644,36 @@ return {
             std::ffi::CString::new(source.join("pipe").to_str().expect("a path")).expect("a name");
         // SAFETY: a NUL-terminated path that lives through the call.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        let files_of = |session: &Arc<bt_core::Session>| {
-            Arc::new(ViewFiles::new(
+        // What a pane offers its program: a folder of the terminal's on this machine, one for each.
+        let offer = |name: &str, token: &str| {
+            let folder = prepare_here(&dir.join(name), token)
+                .or_else(|_| {
+                    std::fs::create_dir_all(dir.join(name))?;
+                    prepare_here(&dir.join(name), token)
+                })
+                .expect("a folder");
+            Offered::here(&folder).expect("an offer")
+        };
+        let (src_offer, tgt_offer) = (offer("home-src", "c148d55c"), offer("home-tgt", "c148d55d"));
+        let session_of = |offered: &Offered| {
+            let stage = offering.then(|| offered.dir.clone());
+            demopen_session_offering("--files", Arc::new(crate::child::SilentWake), stage)
+        };
+        let (src_session, tgt_session) = (session_of(&src_offer), session_of(&tgt_offer));
+        let files_of = |session: &Arc<bt_core::Session>, offered: &Offered| {
+            let mut files = ViewFiles::new(
                 Arc::new(Arc::downgrade(session)),
                 Arc::new(|_: &std::path::Path| {}),
-            ))
+            );
+            if offering {
+                files = files.with_way(offered.way.clone());
+            }
+            Arc::new(files)
         };
-        let (src_files, tgt_files) = (files_of(&src_session), files_of(&tgt_session));
+        let (src_files, tgt_files) = (
+            files_of(&src_session, &src_offer),
+            files_of(&tgt_session, &tgt_offer),
+        );
         let mut src = FolderPane::new(&src_session, &src_files);
         let mut tgt = FolderPane::new(&tgt_session, &tgt_files);
         let view = src_session.view_id().expect("a view runs");
@@ -4690,13 +4745,27 @@ return {
         std::fs::remove_file(source.join("pipe")).expect("the pipe");
         assert_eq!(tree_of(&into.join("photos")), tree_of(&source));
         assert!(
-            tgt.read > 0 && tgt.listed >= 1 && tgt.opened == 5,
-            "{} {} {}",
-            tgt.read,
+            tgt.listed >= 1 && tgt.opened == 5,
+            "{} {}",
             tgt.listed,
             tgt.opened
         );
-        assert_eq!(src.fetched + tgt.fetched, 0, "no pipe was offered");
+        if offering {
+            assert_eq!(
+                src.in_the_stream + tgt.read,
+                0,
+                "not a byte of a file in the stream"
+            );
+            assert!(
+                src.fetched >= 4 && tgt.staged >= 4,
+                "by the pipes: {} {}",
+                src.fetched,
+                tgt.staged
+            );
+        } else {
+            assert!(tgt.read > 0, "by the stream");
+            assert_eq!(src.fetched + tgt.staged, 0, "no pipe was offered");
+        }
         crate::child::wait_until("nothing is left beside the place", || {
             src.pump();
             tgt.pump();
