@@ -1427,8 +1427,6 @@ define_class!(
                 .is_some()
                 .then(|| self.quiet_since())
                 .flatten();
-            // What was fetched for Finder is deleted with the process: the programs end with it.
-            crate::pane_offer::end_offers(None);
             let teardown = self.shutdown();
             // A smoke run can also end before reaching the deadline: if the shell
             // exits by itself (`BT_RUN_SECONDS` longer than the script's sleep, or
@@ -8202,6 +8200,9 @@ impl AppDelegate {
         // The quit is clean from here, whatever `save_session` found to save (it saves nothing
         // for a launch that held no lock or gave the session up).
         self.mark_clean_quit();
+        // What was fetched for Finder is deleted and taken off the pasteboard with the process: the
+        // programs that wrote it end with it.
+        crate::pane_offer::end_offers(None);
         let windows = self.windows();
         // A quit that ends the terminals kablo keeps says so **now**, before a pane's program is
         // signalled (once the stream is let go of, the service no longer knows which pane it

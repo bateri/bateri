@@ -360,6 +360,11 @@ pub(crate) mod tests {
             write_pane_files_and_paths(&board, token, &paths).expect("written");
         assert!(with_files);
         assert_eq!(
+            read(&board),
+            None,
+            "no words are on the board with the files"
+        );
+        assert_eq!(
             read_pane_files(&board),
             Some((token.to_owned(), change)),
             "the token is read back with the change that wrote the files"

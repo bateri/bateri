@@ -702,8 +702,8 @@ mod tests {
         let written = copy.find("write_pane_files(").expect("the new record");
         assert!(written < ended, "{copy}");
         let app = include_str!("app.rs");
-        let at = app.find("fn will_terminate(").expect("the quit");
-        let quit = &app[at..at + app[at..].find("\n        }\n").expect("its end")];
+        let at = app.find("    fn shutdown(&self)").expect("the quit");
+        let quit = &app[at..at + app[at..].find("\n    }\n").expect("its end")];
         assert!(quit.contains("end_offers(None)"), "{quit}");
         let watched = include_str!("pane_offer.rs");
         let watched = &watched[watched.find("fn watch_board(").expect("the watch")..];
