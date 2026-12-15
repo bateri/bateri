@@ -79,6 +79,7 @@ mod pane_board;
 mod pane_carry;
 mod pane_drag;
 mod pane_files;
+mod pane_offer;
 mod password_sheet;
 mod pencere_view;
 mod pointer;

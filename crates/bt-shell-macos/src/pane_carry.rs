@@ -127,7 +127,7 @@ thread_local! {
 /// The folder of this run's files that cross from one pane to another: the terminal's own, of the
 /// person's alone (`0700`), named by the process so that a later run can tell which are dead
 /// ([`sweep`]). `None` where it cannot be made.
-fn relay_root() -> Option<PathBuf> {
+pub(crate) fn relay_root() -> Option<PathBuf> {
     use std::os::unix::fs::DirBuilderExt as _;
     sweep();
     let root = std::env::temp_dir().join(format!("bateri-relay-{}", std::process::id()));
@@ -184,7 +184,7 @@ impl TerminalPane {
     /// Whether the program of this pane and the program of `other` are on one machine: they prove it
     /// to each other, and a pane is on the machine of its own program (the files cut in it and
     /// pasted in another folder of it are moved).
-    fn on_machine_of(&self, other: &TerminalPane) -> bool {
+    pub(crate) fn on_machine_of(&self, other: &TerminalPane) -> bool {
         other.id() == self.id() || same_machine(&self.carry_machine(), &other.carry_machine())
     }
 
@@ -389,7 +389,7 @@ impl TerminalPane {
     /// The pane that carried files is asked for the path of the file `index` of the drag `drag`: the
     /// handle its page passes to its program, or `None` where the program cannot be asked (no
     /// session that has files, the view that carried it is another, too many are waiting).
-    fn ask_lend(&self, drag: u64, index: usize) -> Option<String> {
+    pub(crate) fn ask_lend(&self, drag: u64, index: usize) -> Option<String> {
         let wanted = self
             .finder_drops()
             .borrow()
@@ -414,6 +414,10 @@ impl TerminalPane {
     /// The program of this pane (the one that carried files) said where the file `handle` stands for
     /// is (`Action::Lent`): the drop that waits for it is given the files when it has them all.
     pub(crate) fn lend_arrived(&self, handle: &str, path: String, mark: String) {
+        // A copy offered to Finder asks for the paths of its files as a drop does.
+        if self.offer_lend_arrived(handle, &path, &mark) {
+            return;
+        }
         let ready = DROPS.with_borrow_mut(|drops| {
             let at = drops.iter().position(|pending| {
                 pending.source == self.id() && pending.lends.waiting().iter().any(|h| h == handle)
@@ -979,7 +983,7 @@ pub(crate) fn let_go(carrier: &TerminalPane, drag: u64) {
     }
 }
 
-fn fresh_number() -> u64 {
+pub(crate) fn fresh_number() -> u64 {
     NUMBER.with(|number| {
         number.set(number.get() + 1);
         number.get()

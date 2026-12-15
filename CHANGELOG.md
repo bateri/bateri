@@ -17,6 +17,7 @@ of every installed copy. A version without a section is not released.
 - **Drag files from one program pane to another.** A pane whose program takes files takes what you drag out of another: on one machine it moves them (⌥ copies), and across machines it copies, a large file arriving while it is still being sent. Dropping on the pane you dragged from does nothing, and the pane you dropped on takes the keyboard.
 - **Drag a folder from one program pane to another, across machines too.** It arrives as a folder from Finder does: the first files are there while the rest is still being sent, files the source could not read are named at the end, and stopping it leaves nothing behind.
 - **A folder you drop on a program is read by the program, whether or not it runs on this Mac.** The program lists the folder and reads the files in it one at a time, so a folder dropped on a program over SSH arrives too, with the files it could not read named at the end. A link inside is taken as a link and never followed.
+- **Files copied in a program pane can be pasted in Finder.** Files on this Mac are there to paste as soon as you copy; files from another machine are fetched in the background first (the program's strip says "Getting x for Finder", and Stop gives it up), and Finder can paste them once they are here. Finder always pastes a copy, also after a cut. The fetched copy is deleted when you copy something else, and when bateri quits.
 
 ### Changed
 

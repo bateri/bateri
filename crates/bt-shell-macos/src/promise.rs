@@ -725,7 +725,20 @@ impl TerminalPane {
         landing: PathBuf,
         settle: Settle,
     ) -> Option<String> {
-        self.deliver_to_pane_as(drag, index, landing, settle, None)
+        self.deliver_to_pane_as(drag, index, landing, settle, None, true)
+    }
+
+    /// As [`Self::deliver_to_pane`] for a copy that is fetched for **Finder** to paste
+    /// ([`crate::pane_offer`]): nobody of this application reads it as it is written, and the page
+    /// shows the transfer as its own (its strip says it is got for Finder, and Stop gives it up).
+    pub(crate) fn deliver_for_finder(
+        &self,
+        drag: u64,
+        index: usize,
+        landing: PathBuf,
+        settle: Settle,
+    ) -> Option<String> {
+        self.deliver_to_pane_as(drag, index, landing, settle, None, false)
     }
 
     /// As [`Self::deliver_to_pane`] for a **folder** the pane that is given it lists and reads as it is
@@ -740,7 +753,7 @@ impl TerminalPane {
         tree: Arc<Tree>,
         settle: Settle,
     ) -> Option<String> {
-        self.deliver_to_pane_as(drag, index, landing, settle, Some(tree))
+        self.deliver_to_pane_as(drag, index, landing, settle, Some(tree), true)
     }
 
     fn deliver_to_pane_as(
@@ -750,6 +763,7 @@ impl TerminalPane {
         landing: PathBuf,
         settle: Settle,
         tree: Option<Arc<Tree>>,
+        for_pane: bool,
     ) -> Option<String> {
         // A pane of this terminal asks as often as it likes: a copy is pasted any number of times, as it is in
         // Finder, and each paste is a fetch of its own. What an application asks for is asked for once.
@@ -805,7 +819,7 @@ impl TerminalPane {
             let (element, page_drag, index) = (wanted.element, wanted.page_drag, wanted.index);
             self.page_touch(|page| {
                 page.page()
-                    .delivering_to(element, page_drag, index, saving, true);
+                    .delivering_to(element, page_drag, index, saving, for_pane);
                 heard.set(true);
             }) && heard.get()
         };

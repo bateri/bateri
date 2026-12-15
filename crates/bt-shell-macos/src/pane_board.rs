@@ -17,6 +17,11 @@
 //! **The newest copy wins**: a record that is not the pasteboard's present is dropped, and
 //! the files Finder put there are the ones pasted.
 //!
+//! **Finder is offered the files as well** ([`crate::pane_offer`]): beside the token the pasteboard
+//! is given file URLs, for the files that are on this Mac at once and for the others when they have
+//! been fetched, and the record is then held to the change that wrote them. A paste of the record
+//! never reads those URLs: they are Finder's.
+//!
 //! The record goes with the view that copied (its files are not there to be asked for), and with a
 //! copy that replaces it.
 
@@ -30,6 +35,7 @@ use crate::carry::Origin;
 use crate::clipboard;
 use crate::pane::TerminalPane;
 use crate::pane_carry::let_go;
+use crate::pane_offer::{end_offers, fetched_copy};
 use crate::view::dropped_paths;
 
 /// What a page copied, as long as the pasteboard is the one that was written for it.
@@ -48,6 +54,31 @@ struct Copied {
 
 thread_local! {
     static COPIED: RefCell<Option<Copied>> = const { RefCell::new(None) };
+}
+
+/// The token of the record the process holds, if it holds one.
+fn held_token() -> Option<String> {
+    COPIED.with_borrow(|held| held.as_ref().map(|copied| copied.token.clone()))
+}
+
+/// The change of the pasteboard the record `token` was written at, where that is the record held.
+pub(crate) fn copied_change(token: &str) -> Option<isize> {
+    COPIED.with_borrow(|held| {
+        held.as_ref()
+            .filter(|copied| copied.token == token)
+            .map(|copied| copied.change)
+    })
+}
+
+/// The files of the record `token` were put on the pasteboard beside it: the record is held to the
+/// change that wrote them. `false` where it is not the record held.
+pub(crate) fn restamp(token: &str, change: isize) -> bool {
+    COPIED.with_borrow_mut(|held| {
+        held.as_mut()
+            .filter(|copied| copied.token == token)
+            .map(|copied| copied.change = change)
+            .is_some()
+    })
 }
 
 /// A token of 128 random bits, as 32 hex digits.
@@ -83,9 +114,13 @@ impl TerminalPane {
         let Some(change) = clipboard::write_pane_files(&board, &token) else {
             return;
         };
+        // What the copy before it was offered to Finder as is thrown away with it: the files of
+        // the old copy would be put on a pasteboard that is the new one's.
+        end_offers(Some((self.lookup(), self.mtm())));
         self.finder_drops().borrow_mut().drags_mut().pin(drag);
+        let files = carry.files.clone();
         let copied = Copied {
-            token,
+            token: token.clone(),
             pane: self.id(),
             drag,
             carry,
@@ -96,6 +131,7 @@ impl TerminalPane {
         if let Some(before) = before {
             self.let_go_of_copy(&before);
         }
+        self.offer_to_finder(&token, drag, &files);
     }
 
     /// The page of this pane pastes (`Panel::Paste`): the newest thing on the pasteboard, which is
@@ -105,6 +141,21 @@ impl TerminalPane {
         let board = NSPasteboard::generalPasteboard();
         let corner = PagePoint::new(0.0, 0.0);
         if let Some((origin, carry, cut)) = self.copied_on(&board) {
+            // A copy of files of another machine that was fetched for Finder is on this Mac whole:
+            // a pane that is not on the machine they came from reads them there, and does not ask
+            // the program for them again.
+            let fetched = (self.files_mode() == Some(true) && !self.on_machine_of(&origin.pane))
+                .then(held_token)
+                .flatten()
+                .and_then(|token| fetched_copy(&token));
+            if let Some(paths) = fetched {
+                let paths: Vec<String> = paths
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect();
+                self.give_pasted(&paths);
+                return;
+            }
             // A cut moves where the two programs are on one machine and copies otherwise; a copy
             // always copies.
             let mask = if cut {
@@ -117,9 +168,15 @@ impl TerminalPane {
                     == Some(NSDragOperation::Move);
             let taken = self.take_carried(&origin, &carry, corner, mask, true);
             // Files that were moved are not where they were: a second paste would move what is not
-            // there, so the cut is spent with the move.
+            // there, so the cut is spent with the move, and the files that were offered to Finder
+            // for it are not on the pasteboard any more.
             if taken && moves {
+                let token = held_token();
                 self.drop_copied();
+                end_offers(Some((self.lookup(), self.mtm())));
+                if token.is_some() {
+                    clipboard::clear_pane_files(&board);
+                }
             }
             return;
         }
@@ -127,6 +184,19 @@ impl TerminalPane {
         if !paths.is_empty() {
             self.give_pasted(&paths);
         }
+    }
+
+    /// The pasteboard holds the record of files a page copied, and this pane pastes it ([`Self::paste_pane_files`]):
+    /// `false` where it holds none (the files on it are another application's). The record is
+    /// first wherever the pasteboard is read for files, because the files that were offered to
+    /// Finder are on it too, and they are not what a cut moves.
+    pub(crate) fn paste_copied_files(&self) -> bool {
+        let board = NSPasteboard::generalPasteboard();
+        if self.copied_on(&board).is_none() {
+            return false;
+        }
+        self.paste_pane_files();
+        true
     }
 
     /// The record the pasteboard holds, with the pane its files are of and whether they were cut:

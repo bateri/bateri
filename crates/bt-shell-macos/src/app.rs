@@ -1427,6 +1427,8 @@ define_class!(
                 .is_some()
                 .then(|| self.quiet_since())
                 .flatten();
+            // What was fetched for Finder is deleted with the process: the programs end with it.
+            crate::pane_offer::end_offers(None);
             let teardown = self.shutdown();
             // A smoke run can also end before reaching the deadline: if the shell
             // exits by itself (`BT_RUN_SECONDS` longer than the script's sleep, or

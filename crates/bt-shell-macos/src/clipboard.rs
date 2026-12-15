@@ -20,14 +20,18 @@
 //! and reaches the main queue through the [`PendingCopy`] slot; it is still `copy`
 //! that writes to the pasteboard.
 
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{
-    NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardTypePNG,
-    NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardItem,
+    NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSPasteboardWriting,
 };
-use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, ns_string};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, NSURL, ns_string};
 
 /// How many times bateri itself wrote the pasteboard ([`copy`] is its only way to): a count that
 /// says whether a change of the pasteboard was the person's own copy in bateri (a key, a menu
@@ -100,6 +104,51 @@ pub(crate) fn write_pane_files(board: &NSPasteboard, token: &str) -> Option<isiz
     let string = NSString::from_str(token);
     let written = board.setString_forType(&string, pane_files_type());
     written.then(|| board.changeCount())
+}
+
+/// As [`write_pane_files`], with the files themselves beside the token, for an application to paste
+/// (Finder's Paste does not take a promise): one pasteboard item for each path, a file URL in each,
+/// and the token in the first. The token is read back as it was, and the number of the change that
+/// wrote all of it is the one to hold the record to. `None` where `paths` is empty; where the
+/// system would not take the items, the token alone is written again, so that the record is never
+/// lost to this.
+pub(crate) fn write_pane_files_and_paths(
+    board: &NSPasteboard,
+    token: &str,
+    paths: &[PathBuf],
+) -> Option<isize> {
+    if paths.is_empty() {
+        return None;
+    }
+    OWN_WRITES.fetch_add(1, Ordering::Relaxed);
+    board.clearContents();
+    let items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = paths
+        .iter()
+        .enumerate()
+        .map(|(at, path)| {
+            let item = NSPasteboardItem::new();
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+            if let Some(address) = url.absoluteString() {
+                // SAFETY: AppKit's pasteboard type constant (an extern static).
+                unsafe { item.setString_forType(&address, NSPasteboardTypeFileURL) };
+            }
+            if at == 0 {
+                item.setString_forType(&NSString::from_str(token), pane_files_type());
+            }
+            ProtocolObject::from_retained(item)
+        })
+        .collect();
+    if board.writeObjects(&NSArray::from_retained_slice(&items)) {
+        return Some(board.changeCount());
+    }
+    let written = board.setString_forType(&NSString::from_str(token), pane_files_type());
+    written.then(|| board.changeCount())
+}
+
+/// The pasteboard is emptied by bateri itself: files it put there are not there any more.
+pub(crate) fn clear_pane_files(board: &NSPasteboard) {
+    OWN_WRITES.fetch_add(1, Ordering::Relaxed);
+    board.clearContents();
 }
 
 /// The token of the copied files on the pasteboard, if it holds that type, and the number of the
@@ -290,6 +339,43 @@ pub(crate) mod tests {
         assert_eq!(read_pane_files(&board), None);
         let again = write_pane_files(&board, "ffffffffffffffffffffffffffffffff").expect("written");
         assert_ne!(again, change);
+    }
+
+    /// What Finder's Paste is given of a copy: the files as file URLs, in their order, beside the
+    /// token, and the change that wrote all of it is the one the record is held to.
+    #[test]
+    fn the_files_of_a_copy_are_on_the_board_beside_its_token_in_their_order() {
+        let _pasteboard = pasteboard_lock();
+        let Some(board) = board() else {
+            eprintln!("{HEADLESS}");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("bateri-offer-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder")).expect("a folder");
+        std::fs::write(dir.join("b.txt"), "b").expect("a file");
+        std::fs::write(dir.join("a.txt"), "a").expect("a file");
+        let paths = vec![dir.join("b.txt"), dir.join("folder"), dir.join("a.txt")];
+        let token = "0123456789abcdef0123456789abcdef";
+        let change = write_pane_files_and_paths(&board, token, &paths).expect("written");
+        assert_eq!(
+            read_pane_files(&board),
+            Some((token.to_owned(), change)),
+            "the token is read back with the change that wrote the files"
+        );
+        let given: Vec<_> = crate::view::dropped_paths(&board)
+            .iter()
+            .map(|path| std::fs::canonicalize(path).expect("it is there"))
+            .collect();
+        let wanted: Vec<_> = paths
+            .iter()
+            .map(|path| std::fs::canonicalize(path).expect("it is there"))
+            .collect();
+        assert_eq!(given, wanted);
+        assert_eq!(write_pane_files_and_paths(&board, token, &[]), None);
+        clear_pane_files(&board);
+        assert_eq!(read_pane_files(&board), None);
+        assert!(crate::view::dropped_paths(&board).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

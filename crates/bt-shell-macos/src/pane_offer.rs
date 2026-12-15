@@ -1,0 +1,586 @@
+//! What a copy of files in a page (⌘C, ⌘X) is offered to **Finder** as (specification §9.8; lspen
+//! set 005, decision 9).
+//!
+//! Finder's Paste takes files and not the promise a drag takes, and a file URL that is made when it
+//! is asked for is asked for at ⌘C, on the main thread, so no lazy provider is put on the
+//! pasteboard (measured, 2026-12-15). What is put there is bateri's own record
+//! ([`crate::pane_board`]), at once, and the files themselves beside it when they are on this Mac:
+//!
+//! - **files that are on this Mac** (the program of the pane proved it sees the folder bateri keeps
+//!   for it, and the pane is not on a server) are lent by their program as a drop's are, and their
+//!   paths are written when it has said them;
+//! - **the others** (a server's, a container's, another machine's) are fetched from the program
+//!   into a folder of this run's relay ([`relay_root`]), in the background, as a promise is written:
+//!   the page shows the transfer in its own strip, with Stop. When all have come, **and the
+//!   pasteboard is still the one the record was written to** (the token and the change), their
+//!   paths are written beside the record. Until then Finder has nothing to paste.
+//!
+//! The paste of Finder is always a copy: a cut leaves its source, and Finder says nothing of what
+//! it pasted. A pane of bateri that pastes the record asks the program as before, unless the files
+//! are whole on this Mac and its machine is not theirs, and then reads them from here
+//! ([`fetched_copy`]).
+//!
+//! The copy that was fetched is deleted when the pasteboard goes to another owner (looked at every
+//! [`BOARD_LOOK`]), when another copy is made, and when bateri quits ([`end_offers`]) — and not
+//! with the record: files that were written beside it are still the pasteboard's while it is ours.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use bt_shell_common::native_view::pane_carry::{LEND_WAIT, Lends, Lent};
+use bt_shell_common::native_view::{CarryFile, Ending, Settle, dropped_names};
+use dispatch2::{DispatchQueue, DispatchTime};
+use objc2::MainThreadMarker;
+use objc2_app_kit::NSPasteboard;
+
+use crate::clipboard;
+use crate::pane::{PaneLookup, TerminalPane};
+use crate::pane_board::{copied_change, restamp};
+use crate::pane_carry::{fresh_number, let_go, relay_root};
+
+/// How often the pasteboard is looked at while a copy is on it that bateri keeps files for.
+const BOARD_LOOK: Duration = Duration::from_secs(2);
+
+/// Where one file of the copy stands.
+#[derive(Debug, PartialEq, Eq)]
+enum Slot {
+    /// Nothing is offered of it: its name leaves nothing to call it by.
+    Skipped,
+    /// Its program was asked where it is, and has not said.
+    Asked,
+    /// On this Mac, where its program said it is.
+    Lent(PathBuf),
+    /// Being written into the offer's folder by its program, to the place `.0` names.
+    Fetching(Option<String>),
+    /// In the offer's folder.
+    Fetched(PathBuf),
+    /// It did not come.
+    Failed,
+}
+
+/// A copy on its way to being pasteable by Finder.
+struct Offer {
+    number: u64,
+    /// The token of the record it is the files of.
+    token: String,
+    /// The pane whose program the files are, and the drag it keeps them under (the offer holds it
+    /// until it is settled or ended).
+    source: u64,
+    drag: u64,
+    /// The name each file is called by in the folder it is fetched into, in the order of the files.
+    names: Vec<Option<String>>,
+    slots: Vec<Slot>,
+    /// What the program was asked for, while it is waited for.
+    lends: Option<Lends>,
+    /// The folder the files that are fetched are written into.
+    dir: Option<PathBuf>,
+}
+
+impl Offer {
+    /// Nothing is waited for any more: every answer is in and every file has come or has not.
+    fn settled(&self) -> bool {
+        self.lends.is_none()
+            && !self
+                .slots
+                .iter()
+                .any(|slot| matches!(slot, Slot::Asked | Slot::Fetching(_)))
+    }
+
+    /// Where the files are, in their order: `None` where one did not come (Finder is not given
+    /// some of what was copied) or nothing is offered.
+    fn paths(&self) -> Option<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        for slot in &self.slots {
+            match slot {
+                Slot::Skipped => {}
+                Slot::Lent(path) | Slot::Fetched(path) => paths.push(path.clone()),
+                Slot::Asked | Slot::Fetching(_) | Slot::Failed => return None,
+            }
+        }
+        (!paths.is_empty()).then_some(paths)
+    }
+
+    /// Every file that is offered was fetched: the copy is whole in the offer's folder.
+    fn fetched_all(&self) -> bool {
+        self.dir.is_some()
+            && self
+                .slots
+                .iter()
+                .all(|slot| matches!(slot, Slot::Skipped | Slot::Fetched(_)))
+    }
+}
+
+/// What the pasteboard was given of a copy, and where it is, for as long as the pasteboard is ours.
+struct Cache {
+    token: String,
+    /// The change of the pasteboard that wrote the files: it is ours while it is this.
+    change: isize,
+    /// The folder the files were fetched into, deleted with the cache.
+    dir: Option<PathBuf>,
+    /// Every file is in `dir`.
+    fetched: bool,
+    paths: Vec<PathBuf>,
+}
+
+thread_local! {
+    static OFFERS: RefCell<Vec<Offer>> = const { RefCell::new(Vec::new()) };
+    static CACHE: RefCell<Option<Cache>> = const { RefCell::new(None) };
+}
+
+impl TerminalPane {
+    /// Whether the files of this pane's program are on this Mac: it proved that it sees the folder
+    /// bateri keeps for it (§8.11), and the pane is not on a server's account.
+    fn files_are_on_this_mac(&self) -> bool {
+        self.server_target().is_none()
+            && self
+                .session()
+                .and_then(|session| session.here_said())
+                .is_some_and(|said| said.stage)
+    }
+
+    /// The page of this pane copied `files`, which the record `token` names and the drag `drag`
+    /// keeps: they are offered to Finder as the module says.
+    pub(crate) fn offer_to_finder(&self, token: &str, drag: u64, files: &[CarryFile]) {
+        let names = dropped_names(files);
+        if names.iter().all(Option::is_none) {
+            return;
+        }
+        let here = self.files_are_on_this_mac();
+        let handles: Vec<Option<String>> = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                (here && name.is_some())
+                    .then(|| self.ask_lend(drag, index))
+                    .flatten()
+            })
+            .collect();
+        let slots = names
+            .iter()
+            .map(|name| {
+                if name.is_some() {
+                    Slot::Asked
+                } else {
+                    Slot::Skipped
+                }
+            })
+            .collect();
+        let lends = Lends::new(handles, Instant::now() + LEND_WAIT);
+        let complete = lends.complete();
+        let number = fresh_number();
+        // The offer's own hold of the drag, let go of where it ends.
+        self.finder_drops().borrow_mut().drags_mut().pin(drag);
+        OFFERS.with_borrow_mut(|offers| {
+            offers.push(Offer {
+                number,
+                token: token.to_owned(),
+                source: self.id(),
+                drag,
+                names,
+                slots,
+                lends: Some(lends),
+                dir: None,
+            });
+        });
+        watch_board(self.lookup(), token.to_owned());
+        if complete {
+            self.offer_lent(number);
+            return;
+        }
+        let (id, lookup) = (self.id(), self.lookup());
+        if let Ok(when) = DispatchTime::try_from(LEND_WAIT + Duration::from_millis(50)) {
+            // The error arm is not represented: the offer is then settled with the pane's end.
+            let _ = DispatchQueue::main().after(when, move || {
+                // audit: a block running on the main queue is by definition on the main thread.
+                let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
+                if let Some(pane) = lookup(mtm, id) {
+                    pane.offer_lent(number);
+                }
+            });
+        }
+    }
+
+    /// The program of this pane said where the file `handle` stands for is, which a copy that is
+    /// offered to Finder asked: `false` where no offer waits for it (a drop's is).
+    pub(crate) fn offer_lend_arrived(&self, handle: &str, path: &str, mark: &str) -> bool {
+        let found = OFFERS.with_borrow_mut(|offers| {
+            let offer = offers.iter_mut().find(|offer| {
+                offer.source == self.id()
+                    && offer
+                        .lends
+                        .as_ref()
+                        .is_some_and(|lends| lends.waiting().iter().any(|asked| asked == handle))
+            })?;
+            let lends = offer.lends.as_mut()?;
+            lends.lent(
+                handle,
+                Lent {
+                    path: path.to_owned(),
+                    mark: mark.to_owned(),
+                },
+            );
+            Some(lends.complete().then_some(offer.number))
+        });
+        let Some(complete) = found else {
+            return false;
+        };
+        if let Some(number) = complete {
+            self.offer_lent(number);
+        }
+        true
+    }
+
+    /// What the program said of where the files are is in, or the time for it is over: what is
+    /// lent is offered by its path, and the rest is fetched.
+    fn offer_lent(&self, number: u64) {
+        let step = OFFERS.with_borrow_mut(|offers| {
+            let offer = offers.iter_mut().find(|offer| offer.number == number)?;
+            let lends = offer.lends.take()?;
+            let waiting = lends.waiting();
+            for (slot, lent) in offer.slots.iter_mut().zip(lends.into_lent()) {
+                if matches!(slot, Slot::Asked)
+                    && let Some(lent) = lent
+                {
+                    *slot = Slot::Lent(PathBuf::from(lent.path));
+                }
+            }
+            let wanted: Vec<(usize, String)> = offer
+                .slots
+                .iter()
+                .zip(&offer.names)
+                .enumerate()
+                .filter_map(|(index, (slot, name))| {
+                    (*slot == Slot::Asked)
+                        .then(|| name.clone().map(|name| (index, name)))
+                        .flatten()
+                })
+                .collect();
+            Some((waiting, offer.drag, wanted))
+        });
+        let Some((waiting, drag, wanted)) = step else {
+            return;
+        };
+        if let Some(session) = self.session() {
+            for handle in waiting {
+                session.forget_lend(&handle);
+            }
+        }
+        if wanted.is_empty() {
+            self.offer_settled(number);
+            return;
+        }
+        let dir = relay_root()
+            .map(|root| root.join(format!("offer-{number}")))
+            .filter(|dir| std::fs::create_dir_all(dir).is_ok());
+        let Some(dir) = dir else {
+            for (index, _) in wanted {
+                self.offer_fetched(number, index, None);
+            }
+            return;
+        };
+        OFFERS.with_borrow_mut(|offers| {
+            if let Some(offer) = offers.iter_mut().find(|offer| offer.number == number) {
+                offer.dir = Some(dir.clone());
+                for (index, _) in &wanted {
+                    offer.slots[*index] = Slot::Fetching(None);
+                }
+            }
+        });
+        let (id, lookup) = (self.id(), self.lookup());
+        for (index, name) in wanted {
+            let landing = dir.join(&name);
+            let at = landing.clone();
+            let settle = Settle::new(move |ending| {
+                DispatchQueue::main().exec_async(move || {
+                    // audit: a block running on the main queue is by definition on the main thread.
+                    let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
+                    if let Some(pane) = lookup(mtm, id) {
+                        let arrived = matches!(ending, Ending::Done).then_some(at);
+                        pane.offer_fetched(number, index, arrived);
+                    }
+                });
+            });
+            let place = self.deliver_for_finder(drag, index, landing, settle);
+            OFFERS.with_borrow_mut(|offers| {
+                let slot = offers
+                    .iter_mut()
+                    .find(|offer| offer.number == number)
+                    .and_then(|offer| offer.slots.get_mut(index));
+                if let Some(Slot::Fetching(handle)) = slot {
+                    *handle = place;
+                }
+            });
+        }
+    }
+
+    /// The file `index` of the offer `number` has come (`Some`, where) or has not.
+    fn offer_fetched(&self, number: u64, index: usize, arrived: Option<PathBuf>) {
+        let settled = OFFERS.with_borrow_mut(|offers| {
+            let offer = offers.iter_mut().find(|offer| offer.number == number)?;
+            *offer.slots.get_mut(index)? = match arrived {
+                Some(path) => Slot::Fetched(path),
+                None => Slot::Failed,
+            };
+            Some(offer.settled())
+        });
+        if settled == Some(true) {
+            self.offer_settled(number);
+        }
+    }
+
+    /// Every file of the offer `number` has come or has not: where all have, and the pasteboard is
+    /// still the one the record was written to **and still holds its token** (a copy since, here or
+    /// in another application, makes these files nobody's), the files are put on it beside the
+    /// record, which is held to the change that wrote them. Otherwise what was fetched is deleted.
+    fn offer_settled(&self, number: u64) {
+        let offer = OFFERS.with_borrow_mut(|offers| {
+            let at = offers.iter().position(|offer| offer.number == number)?;
+            Some(offers.remove(at))
+        });
+        let Some(offer) = offer else {
+            return;
+        };
+        let_go(self, offer.drag);
+        let board = NSPasteboard::generalPasteboard();
+        let paths = offer.paths();
+        let written = paths.as_deref().and_then(|paths| {
+            let change = copied_change(&offer.token)?;
+            let ours = clipboard::read_pane_files(&board)
+                .is_some_and(|(said, now)| said == offer.token && now == change);
+            if !ours {
+                return None;
+            }
+            let now = clipboard::write_pane_files_and_paths(&board, &offer.token, paths)?;
+            restamp(&offer.token, now).then_some(now)
+        });
+        let (Some(change), Some(paths)) = (written, paths) else {
+            if let Some(dir) = &offer.dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            return;
+        };
+        let cache = Cache {
+            token: offer.token.clone(),
+            change,
+            dir: offer.dir.clone(),
+            fetched: offer.fetched_all(),
+            paths,
+        };
+        if let Some(before) = CACHE.with_borrow_mut(|held| held.replace(cache))
+            && let Some(dir) = before.dir
+        {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// The files of the copy `token` when they were all fetched into this Mac and are still on the
+/// pasteboard: where a pane that is not on their machine reads them, in their order.
+pub(crate) fn fetched_copy(token: &str) -> Option<Vec<PathBuf>> {
+    CACHE.with_borrow(|held| {
+        held.as_ref()
+            .filter(|cache| cache.token == token && cache.fetched)
+            .map(|cache| cache.paths.clone())
+    })
+}
+
+/// What was offered to Finder is let go of: the offers that are on their way are given up (the
+/// programs that write for them are told, and what they wrote is deleted) and the copy that was
+/// fetched is deleted. `by` finds the panes to tell; where bateri quits it is `None`, since the
+/// programs end with it.
+pub(crate) fn end_offers(by: Option<(PaneLookup, MainThreadMarker)>) {
+    let offers = OFFERS.with_borrow_mut(std::mem::take);
+    let cache = CACHE.with_borrow_mut(Option::take);
+    for offer in offers {
+        let source = by.and_then(|(lookup, mtm)| lookup(mtm, offer.source));
+        if let Some(source) = &source {
+            for slot in &offer.slots {
+                if let Slot::Fetching(Some(place)) = slot {
+                    source.give_up_delivery(place);
+                }
+            }
+            if let (Some(lends), Some(session)) = (&offer.lends, source.session()) {
+                for handle in lends.waiting() {
+                    session.forget_lend(&handle);
+                }
+            }
+            let_go(source, offer.drag);
+        }
+        if let Some(dir) = &offer.dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    if let Some(dir) = cache.and_then(|cache| cache.dir) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Looks at the pasteboard after [`BOARD_LOOK`] while the copy `token` has files offered or on it:
+/// where it has gone to another owner, they are let go of.
+fn watch_board(lookup: PaneLookup, token: String) {
+    let Ok(when) = DispatchTime::try_from(BOARD_LOOK) else {
+        return;
+    };
+    // The error arm is not represented: the files are then let go of by the next copy or at quit.
+    let _ = DispatchQueue::main().after(when, move || {
+        // audit: a block running on the main queue is by definition on the main thread.
+        let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
+        let live = OFFERS.with_borrow(|offers| offers.iter().any(|offer| offer.token == token))
+            || CACHE.with_borrow(|held| held.as_ref().is_some_and(|cache| cache.token == token));
+        if !live {
+            return;
+        }
+        let change = copied_change(&token).or_else(|| {
+            CACHE.with_borrow(|held| {
+                held.as_ref()
+                    .filter(|cache| cache.token == token)
+                    .map(|cache| cache.change)
+            })
+        });
+        if change.is_some_and(|change| NSPasteboard::generalPasteboard().changeCount() == change) {
+            watch_board(lookup, token);
+        } else {
+            end_offers(Some((lookup, mtm)));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offer(slots: Vec<Slot>, dir: bool) -> Offer {
+        Offer {
+            number: 1,
+            token: "t".to_owned(),
+            source: 1,
+            drag: 1,
+            names: vec![None; slots.len()],
+            slots,
+            lends: None,
+            dir: dir.then(|| PathBuf::from("/d")),
+        }
+    }
+
+    /// Finder is given every file that was copied or none of them: a paste of some of what was
+    /// copied, with nothing said of the rest, is worse than no paste.
+    #[test]
+    fn finder_is_given_all_the_files_of_a_copy_in_their_order_or_none() {
+        let whole = offer(
+            vec![
+                Slot::Fetched("/d/b".into()),
+                Slot::Skipped,
+                Slot::Lent("/x/a".into()),
+            ],
+            true,
+        );
+        assert!(whole.settled());
+        assert_eq!(
+            whole.paths(),
+            Some(vec![PathBuf::from("/d/b"), PathBuf::from("/x/a")])
+        );
+        assert!(!whole.fetched_all(), "a lent file is not in the folder");
+        let broken = offer(vec![Slot::Fetched("/d/b".into()), Slot::Failed], true);
+        assert!(broken.settled());
+        assert_eq!(broken.paths(), None);
+        assert_eq!(offer(vec![Slot::Skipped], true).paths(), None);
+    }
+
+    /// A copy that is not settled is waited for: a program that has not said where its file is, and
+    /// a file that is being written.
+    #[test]
+    fn an_offer_waits_for_every_answer_and_every_file() {
+        assert!(!offer(vec![Slot::Asked], false).settled());
+        assert!(!offer(vec![Slot::Fetching(None)], true).settled());
+        let mut waiting = offer(vec![Slot::Skipped], false);
+        waiting.lends = Some(Lends::new(vec![None], Instant::now()));
+        assert!(!waiting.settled());
+        assert!(offer(vec![Slot::Fetched("/d/a".into())], true).fetched_all());
+        assert!(!offer(vec![Slot::Fetched("/d/a".into())], false).fetched_all());
+    }
+
+    /// Source scans, because a pane needs a window server. The files are put on the pasteboard only
+    /// where it still holds this record's token **and** the change it was written at (a copy since
+    /// is another's: an old fetch must never write its files over a newer copy), and the record is
+    /// held to the change that wrote them.
+    #[test]
+    fn files_are_put_beside_the_record_only_where_the_pasteboard_is_still_its() {
+        let source = include_str!("pane_offer.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let at = source.find("fn offer_settled(").expect("the settling");
+        let body = &source[at..at + source[at..].find("\n    }\n").expect("its end")];
+        let checked = body
+            .find("said == offer.token && now == change")
+            .expect("held");
+        let written = body.find("write_pane_files_and_paths(").expect("written");
+        assert!(checked < written, "{body}");
+        assert!(body.contains("copied_change(&offer.token)"), "{body}");
+        assert!(body.contains("restamp(&offer.token, now)"), "{body}");
+        // What is fetched is deleted where it is not put on the pasteboard.
+        assert!(body.contains("remove_dir_all(dir)"), "{body}");
+    }
+
+    /// What was fetched lives with the pasteboard and not with the record: the record is let go of
+    /// where its view ends or a cut is spent, the files beside it are still Finder's to paste. It
+    /// is let go of by a new copy, at quit and where the pasteboard has gone to another.
+    #[test]
+    fn the_fetched_copy_lives_with_the_pasteboard_and_not_with_the_record() {
+        let board = include_str!("pane_board.rs");
+        let board = &board[..board.find("#[cfg(test)]").unwrap_or(board.len())];
+        let end = |name: &str| {
+            let at = board.find(name).unwrap_or_else(|| panic!("{name}"));
+            &board[at..at + board[at..].find("\n    }\n").expect("its end")]
+        };
+        assert!(!end("    fn drop_copied(").contains("end_offers"));
+        assert!(!end("    fn let_go_of_copy(").contains("end_offers"));
+        let copy = end("    pub(crate) fn copy_pane_files(");
+        let ended = copy
+            .find("end_offers(")
+            .expect("a new copy ends the old offers");
+        let written = copy.find("write_pane_files(").expect("the new record");
+        assert!(written < ended, "{copy}");
+        let app = include_str!("app.rs");
+        let at = app.find("fn will_terminate(").expect("the quit");
+        let quit = &app[at..at + app[at..].find("\n        }\n").expect("its end")];
+        assert!(quit.contains("end_offers(None)"), "{quit}");
+        let watched = include_str!("pane_offer.rs");
+        let watched = &watched[watched.find("fn watch_board(").expect("the watch")..];
+        assert!(watched.contains("changeCount() == change"));
+    }
+
+    /// The paste of the record is first wherever the pasteboard is read for files: the files that
+    /// were put beside it are on the pasteboard as Finder's are, and a paste that took them for
+    /// Finder's would copy what a cut moves.
+    #[test]
+    fn a_paste_reads_the_record_before_the_files_that_are_beside_it() {
+        let view = include_str!("view.rs");
+        let at = view.find("fn paste_files(").expect("the page's paste");
+        let body = &view[at..at + view[at..].find("\n    }\n").expect("its end")];
+        let record = body.find("paste_copied_files()").expect("the record first");
+        let files = body.find("dropped_paths(board)").expect("the files after");
+        assert!(record < files, "{body}");
+        let board = include_str!("pane_board.rs");
+        let paste = &board[board.find("fn paste_pane_files(").expect("the paste")..];
+        let paste = &paste[..paste.find("\n    }\n").expect("its end")];
+        // A copy fetched for Finder is read where it is only by a pane that is not on the
+        // machine the files came from: on theirs the program takes them where they are.
+        let fetched = paste.find("fetched_copy(").expect("the fetched copy");
+        assert!(
+            paste[..fetched].contains("!self.on_machine_of(&origin.pane)"),
+            "{paste}"
+        );
+    }
+
+    /// The files of this Mac are lent by their program and nothing else is read as a path: the
+    /// proof is the one a drop to a terminal is given by, and a pane on a server is never this Mac.
+    #[test]
+    fn only_a_program_that_proved_it_is_on_this_mac_is_asked_for_paths() {
+        let source = include_str!("pane_offer.rs");
+        let at = source.find("fn files_are_on_this_mac(").expect("the proof");
+        let body = &source[at..at + source[at..].find("\n    }\n").expect("its end")];
+        assert!(body.contains("server_target().is_none()"), "{body}");
+        assert!(body.contains("said.stage"), "{body}");
+        assert!(!body.contains("on_machine_of"), "{body}");
+    }
+}

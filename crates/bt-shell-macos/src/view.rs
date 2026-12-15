@@ -2970,6 +2970,12 @@ impl BateriView {
         let Some(pane) = self.pane().filter(|pane| pane.files_mode() == Some(true)) else {
             return false;
         };
+        // The files a page copied come first: they are on the pasteboard as files too, for
+        // Finder, and a paste of them is the page's own (a cut moves them; the files of Finder's
+        // paste are a copy).
+        if pane.paste_copied_files() {
+            return true;
+        }
         let paths = dropped_paths(board);
         if !paths.is_empty() {
             return pane.give_pasted(&paths);
