@@ -3107,6 +3107,154 @@ fn a_pane_over_a_real_kablo_comes_back_to_its_terminal_with_its_screen_and_the_p
     service.stop();
 }
 
+/// A process that was stopped, let go on when this goes: a relay left stopped would keep its
+/// terminal from ending with the test.
+struct Stopped(libc::pid_t);
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        // SAFETY: a process this test stopped, by the pid it stopped it with.
+        unsafe { libc::kill(self.0, libc::SIGCONT) };
+    }
+}
+
+/// A terminal found again is shown from its own connection, and what runs in it is said by
+/// kablo's list of the machine's terminals, which waits for every one of them to answer. Beside a
+/// terminal whose relay does not answer (it is busy, or stuck) the past is read well before the
+/// pid is known: nothing that reads the running program may start at the end of the past alone,
+/// or it finds no process to ask about and the pane shows a shell at its prompt, dock and all,
+/// over a program that runs.
+#[test]
+#[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+fn a_terminal_found_again_beside_a_relay_that_does_not_answer_is_not_asked_about_before_its_pid() {
+    use crate::kablo::service::LocalAsk;
+    let Some(bundle) = release() else {
+        eprintln!("SKIPPED: there is no kablo release to run (../kablo/dist or KABLO_DIST)");
+        return;
+    };
+    let mut ground = Ground::new("unanswered");
+    let service_dir = ground.root.join("svc");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&service_dir)
+        .expect("the service's directory");
+    let kablo =
+        kablo_proto::install::install_path_in(&ground.home.to_string_lossy(), bundle.version())
+            .expect("a path");
+    let backend = Arc::new(RealMac {
+        bundle,
+        home: ground.home.clone(),
+        sockets: ground.sockets.clone(),
+        streams: Default::default(),
+        stand_in: Default::default(),
+    });
+    let ledger = Arc::new(Ledger::memory());
+    let script = "printf 'READY\\n'; exec cat";
+
+    // Two terminals, shown by two panes of the first bateri.
+    let service = Service::start(&service_dir, backend.clone(), ledger.clone()).expect("a service");
+    let mut panes = Vec::new();
+    let mut sessions = Vec::new();
+    for uuid in [
+        "00000000-0000-4000-8000-00000000000A",
+        "00000000-0000-4000-8000-00000000000B",
+    ] {
+        let mut options = plain_options(script, &ground.home);
+        options.pane_uuid = Some(bt_core::PaneUuid::parse(uuid).expect("a pane"));
+        let (spec, size) = new_session(&options.child_launch(), 1000);
+        let pane = options.pane_uuid.clone().expect("a pane");
+        let stream = service
+            .open_local_wait(&pane, spec, size, Duration::from_secs(30))
+            .expect("a terminal of this Mac");
+        let session = bt_core::Session::streamed(
+            options,
+            Arc::new(Ends::default()) as Arc<dyn bt_core::Wake>,
+            stream,
+        )
+        .expect("a session over the stream");
+        panes.push(pane);
+        sessions.push(session);
+    }
+    for session in &sessions {
+        waits_for("the program to be ready", || shows(session, "READY"));
+    }
+    ground.kept = Some(PathBuf::from(kablo));
+    ground.made.extend(ledger.terminals_of(ACCOUNT));
+    let other = ledger
+        .local_terminal_of(&panes[1])
+        .expect("the other pane's terminal");
+    drop(sessions);
+    service.stop();
+
+    // The other terminal's relay stops answering. It is found by its warden, whose command line
+    // names this ground's directory of sockets: no terminal of the person's has that.
+    let one_pid = |args: &[&str]| {
+        let found = Command::new("pgrep").args(args).output().expect("pgrep");
+        let found = String::from_utf8_lossy(&found.stdout);
+        let pids: Vec<libc::pid_t> = found
+            .lines()
+            .filter_map(|pid| pid.trim().parse().ok())
+            .collect();
+        assert_eq!(pids.len(), 1, "one process for {args:?}: {pids:?}");
+        pids[0]
+    };
+    let warden = one_pid(&[
+        "-f",
+        &format!(
+            "kablo warden --id {} --dir {}",
+            other.as_str(),
+            ground.sockets.display()
+        ),
+    ]);
+    let relay = one_pid(&["-P", &warden.to_string(), "-f", "kablo relay"]);
+    // SAFETY: the relay of a terminal this test made, found under that terminal's warden.
+    assert_eq!(unsafe { libc::kill(relay, libc::SIGSTOP) }, 0);
+    let stopped = Stopped(relay);
+
+    // The next bateri: the first pane finds its terminal and reads its past, and the list that
+    // says its pid is still waiting for the relay that does not answer.
+    let service = Service::start(&service_dir, backend, ledger.clone()).expect("a second service");
+    let mut options = plain_options(script, &ground.home);
+    options.pane_uuid = Some(panes[0].clone());
+    let launch = options.child_launch();
+    let (spec, size) = new_session(&launch, 1000);
+    let (stream, ask) = LocalAsk::new(
+        &panes[0],
+        spec,
+        size,
+        launch,
+        service.found_again(&panes[0]),
+    )
+    .unwrap_or_else(|_| panic!("a stream for the pane"));
+    service.submit_local(ask);
+    let session = bt_core::Session::streamed(
+        options,
+        Arc::new(Ends::default()) as Arc<dyn bt_core::Wake>,
+        stream,
+    )
+    .expect("a session over the stream");
+    assert!(session.is_shown_again());
+    waits_for("the past read", || !session.replaying());
+    assert!(shows(&session, "READY"));
+    assert_eq!(
+        session.child_pid(),
+        None,
+        "the past was read before the list said the pid: the list waits for the other relay"
+    );
+    assert!(
+        !session.front_known(),
+        "nothing asks what runs in the terminal while there is no process to ask about"
+    );
+    waits_for("the pid", || session.front_known());
+    assert!(session.child_pid().is_some_and(|pid| pid > 1));
+
+    drop(stopped);
+    service.end_all(&panes, Duration::from_secs(10));
+    waits_for("the session to see the end", || !session.reader_alive());
+    drop(session);
+    service.stop();
+}
+
 /// A program that asks its terminal the moment it starts — the size of a cell in pixels, which
 /// only bateri answers, and who the terminal is — in a pane that attaches half a second after
 /// kablo made the terminal (a launch that brings back many tabs, a Mac under load): both are

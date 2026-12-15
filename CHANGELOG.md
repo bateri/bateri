@@ -24,6 +24,7 @@ of every installed copy. A version without a section is not released.
 
 - **Dragging out of a program works when bateri is behind another window.** The window you drag to stays in front.
 - **A view that could not open again is not offered again.** A program whose view was refused or failed to come back after a restart was offered it once more at every launch, and whatever ran in the pane by then got the offer. The log says why the view did not come back.
+- **A program is recognized after bateri restarts.** A terminal that came back could show a shell's icon, or the prompt bar under a running program such as Claude Code, for as long as the program ran. bateri looked before it knew the terminal's process, and did not look again.
 - **No empty rows above a program after bateri restarts.** A terminal with a long history came back with a blank strip above Claude Code and other programs that read the keyboard themselves. Its earlier lines are there again.
 
 ## [0.36.0] - 2026-12-14

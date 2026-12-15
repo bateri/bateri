@@ -13767,6 +13767,19 @@ impl Session {
         self.child_pid.is_settled()
     }
 
+    /// Whether what runs in the session's terminal can be asked of the process table: the past of
+    /// a terminal it shows again has been read ([`Session::replaying`]) **and** the wait for its
+    /// child is over ([`Session::child_settled`]). The two end apart. The bytes of a terminal
+    /// found again come on its own connection, and its pid with the server's list of its
+    /// terminals, which waits for every terminal of the machine to answer: one relay that does
+    /// not answer in time holds the pid of all of them back, and a past is read a second and more
+    /// before it is known. What starts from the running program (which one it is, whether it
+    /// reads the keyboard, whether it took the shell's place) asks this, not the past alone: asked
+    /// too soon it finds no process to look at, and nothing asks again.
+    pub fn front_known(&self) -> bool {
+        !self.replaying() && self.child_settled()
+    }
+
     /// Runs `read` on the PTY master's copy ([`Session::master`]); `None` if
     /// there is none (the copy failed, the session is shutting down). Its
     /// use is reading the terminal's modes and device — nothing is written to
@@ -15125,6 +15138,16 @@ mod tests {
 
     /// [`streamed_over`] with the options of the pane.
     fn streamed_with(options: SessionOptions, silence: Option<Arc<Silence>>) -> Streamed {
+        streamed_as(options, silence, ChildPid::known(4242))
+    }
+
+    /// The same, over a terminal whose child is `pid`: one that is not known yet for a terminal
+    /// that is still being made, or found again and not yet listed.
+    fn streamed_as(
+        options: SessionOptions,
+        silence: Option<Arc<Silence>>,
+        pid: ChildPid,
+    ) -> Streamed {
         use std::os::unix::net::UnixStream;
         let (terminal, master) = UnixStream::pair().expect("socketpair");
         master.set_nonblocking(true).expect("non-blocking");
@@ -15139,7 +15162,7 @@ mod tests {
                 master: OwnedFd::from(master),
                 exit: OwnedFd::from(exit_end),
                 status: Arc::clone(&status),
-                pid: ChildPid::known(4242),
+                pid,
                 ops: Arc::clone(&ops) as Arc<dyn PtyOps>,
                 silence,
             },
@@ -15564,6 +15587,62 @@ mod tests {
             .expect("written");
         wait_text(&terminal.session, "fresh_shell");
         assert!(typed_into(&mut terminal.terminal, 1).is_empty());
+    }
+
+    /// What runs in a terminal is asked of the process table once there is a process to ask
+    /// about: not when the past is read and the pid is still to come, nor when the pane shows the
+    /// terminal before its pid, and at once where no pid will come.
+    #[test]
+    fn the_front_of_a_terminal_is_known_once_its_past_is_read_and_its_pid_is_said() {
+        use std::io::Write as _;
+        let past = Silence::new();
+        let pid = ChildPid::unknown();
+        let mut terminal = streamed_as(
+            test_options(sh("unused"), 40),
+            Some(Arc::clone(&past)),
+            pid.clone(),
+        );
+        assert!(!terminal.session.front_known(), "the past is not read");
+        past.extend(6);
+        past.close();
+        terminal
+            .terminal
+            .write_all(b"past\r\nlive\r\n")
+            .expect("written");
+        wait_text(&terminal.session, "live");
+        assert!(!terminal.session.replaying());
+        assert!(
+            !terminal.session.front_known(),
+            "the past is read and the pid is still to come"
+        );
+        // The pane shows the terminal: that ends the wait it shows, not the wait for the pid.
+        pid.shown();
+        assert!(!terminal.session.front_known());
+        pid.set(4242);
+        assert!(terminal.session.front_known());
+
+        // The pid first, the past after it.
+        let past = Silence::new();
+        let terminal = streamed_as(
+            test_options(sh("unused"), 40),
+            Some(Arc::clone(&past)),
+            ChildPid::known(7),
+        );
+        assert!(!terminal.session.front_known(), "the past is not read");
+        past.close();
+        let until = Instant::now() + Duration::from_secs(10);
+        while terminal.session.replaying() {
+            assert!(Instant::now() < until, "the past is never read");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(terminal.session.front_known());
+
+        // A terminal that is refused has no pid of its own, and nothing waits for one.
+        let pid = ChildPid::unknown();
+        let terminal = streamed_as(test_options(sh("unused"), 40), None, pid.clone());
+        assert!(!terminal.session.front_known(), "still being made");
+        pid.settle();
+        assert!(terminal.session.front_known());
     }
 
     #[test]

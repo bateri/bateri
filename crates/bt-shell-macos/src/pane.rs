@@ -4888,14 +4888,22 @@ impl TerminalPane {
     }
 
     /// Whether what runs in the pane's terminal can be told: the past of a terminal this pane
-    /// shows again has been read, asked every [`REPLAY_POLL`] (`tries` is the number of times it
-    /// was asked) until it has — or for [`REPLAY_POLLS`] times, a bound for a connection that
-    /// never says the past is complete. A terminal just made has no past and is told at once.
+    /// shows again has been read and the terminal's process is known
+    /// ([`bt_core::Session::front_known`]), asked every [`REPLAY_POLL`] (`tries` is the number
+    /// of times it was asked) until it is — or for [`REPLAY_POLLS`] times, a bound for a
+    /// connection that never says the past is complete or what runs. A terminal just made has no
+    /// past and is told once it is there.
+    ///
+    /// The one moment everything below starts from: the pid of a terminal found again comes
+    /// with kablo's list of the machine's terminals, which can be a second and more behind the
+    /// terminal's own bytes, and what is asked of the process table without it is asked of
+    /// nothing — the pane read as a shell at its prompt over a program that ran, and the tab
+    /// showed a command of no kind, with nothing to ask again.
     fn front_polled(&self, tries: u64) {
         let Some(session) = self.session().cloned() else {
             return;
         };
-        if session.replaying() && tries < REPLAY_POLLS {
+        if !session.front_known() && tries < REPLAY_POLLS {
             self.after_on_main(tries + 1, REPLAY_POLL, Self::front_polled);
             return;
         }
@@ -11428,6 +11436,14 @@ mod tests {
         assert!(body.contains("job_in_foreground("), "{body}");
         assert!(body.contains("!parent.has_shell()"), "{body}");
         assert!(body.contains("!self.shows_kept_terminal()"), "{body}");
+        // Both wait for the terminal's process as for its past: the pid of a terminal found
+        // again comes after its bytes, and asked without it the process table says nothing.
+        let wait = body.find("!session.front_known()").expect("the wait");
+        assert!(wait < front, "{body}");
+        assert!(!body.contains("session.replaying()"), "{body}");
+        // And nothing else starts them for a terminal shown again: one moment, not two.
+        assert_eq!(pane.matches("note_program_in_front(").count(), 1);
+        assert_eq!(pane.matches("Self::front_polled").count(), 2);
     }
 
     #[test]
