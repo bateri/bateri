@@ -713,10 +713,11 @@ fn the_alternate_screen_is_the_one_where_the_open_ended() {
     );
 
     // Not on it: refused with `screen`.
-    let (rig, _, _) = Rig::new(true);
+    let (rig, _, wake) = Rig::new(true);
     let mut pane = Pane::new(rig);
     pane.feed(&hello());
     let token = token_of(&pane.rig.written()[0]);
+    let woken = wake_count(&wake);
     pane.feed(&open_of_bundle(&token, ""));
     let written = pane.rig.written();
     assert_eq!(written.len(), 1, "{written:?}");
@@ -730,7 +731,13 @@ fn the_alternate_screen_is_the_one_where_the_open_ended() {
         written[0].payload
     );
     // The shell is told the open ended before a view ran, with the code the program was told: it
-    // is what lets a pane stop believing the program has the view it had before a restart.
+    // is what lets a pane stop believing the program has the view it had before a restart. It is
+    // woken for it, as for anything it has to take: an end nobody comes for is not told.
+    assert_eq!(
+        wake_count(&wake),
+        woken + 1,
+        "the shell is woken for the end"
+    );
     let desk = pane.rig.desk.as_ref().expect("a desk");
     assert_eq!(
         desk.take_views(),
