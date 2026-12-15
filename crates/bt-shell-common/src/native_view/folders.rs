@@ -524,13 +524,13 @@ fn in_the_way(at: RawFd, name: &CStr, error: &io::Error) -> EntryError {
     }
 }
 
-fn c_name(name: &str) -> io::Result<CString> {
+pub(super) fn c_name(name: &str) -> io::Result<CString> {
     CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
 }
 
 /// What is at `name` in `at`, a link itself and not what it leads to: its type (`S_IFDIR` and the
 /// others).
-fn kind_at(at: RawFd, name: &CStr) -> io::Result<libc::mode_t> {
+pub(super) fn kind_at(at: RawFd, name: &CStr) -> io::Result<libc::mode_t> {
     // SAFETY: an all-zero `stat` is a valid value for the system to fill in.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: an open descriptor, a NUL-terminated name that lives through the call, and a `stat`
@@ -545,7 +545,7 @@ fn kind_at(at: RawFd, name: &CStr) -> io::Result<libc::mode_t> {
 }
 
 /// The folder `name` of `at`, opened and not a link: where a link is the call fails.
-fn open_dir_at(at: RawFd, name: &CStr) -> io::Result<OwnedFd> {
+pub(super) fn open_dir_at(at: RawFd, name: &CStr) -> io::Result<OwnedFd> {
     // SAFETY: an open descriptor and a NUL-terminated name that lives through the call.
     let fd = unsafe {
         libc::openat(
@@ -732,6 +732,13 @@ mod tests {
         fn pipe_ready(&self, _: u32) {}
         fn staged(&self, _: u32, _: Result<u64, StageError>) {}
         fn fetched(&self, _: u32, _: Result<u64, FetchError>) {}
+        fn folder_listed(
+            &self,
+            _: u32,
+            _: Result<bt_core::pencere::FolderPage, bt_core::pencere::ReadError>,
+        ) {
+        }
+        fn folder_opened(&self, _: u32, _: Result<Option<u64>, bt_core::pencere::ReadError>) {}
     }
 
     /// A folder is not let take the disk below the floor of free room: the write that would is refused as a full disk

@@ -52,6 +52,7 @@ pub mod pane_carry;
 #[cfg(test)]
 mod pane_tests;
 mod places;
+mod reading;
 mod relay;
 mod surfaces;
 mod transfers;

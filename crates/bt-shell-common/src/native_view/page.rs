@@ -3078,7 +3078,7 @@ return {
         assert_eq!(parts(&dir), 0);
 
         // What the pane tells the page of a drop: a handle for each file, with the path where the
-        // program reads what the person does, and a folder with no handle.
+        // program reads what the person does, and a folder with a handle of its own.
         let dropped = dir.join("dropped.txt");
         std::fs::write(&dropped, b"dropped").expect("a file");
         let folder = dir.join("folder");
@@ -3094,8 +3094,11 @@ return {
             entries[0].path.as_deref(),
             Some(dropped.to_str().expect("a path"))
         );
+        // A folder has a handle too, now that the program is offered `folder-read`: it lists the folder
+        // and reads the files in it (`a_folder_the_person_gave_comes_in_...`), where a program that
+        // asked for no such thing is told none (`a_session_with_no_view_that_has_files_is_given_no_handle`).
         assert!(
-            entries[1].folder && entries[1].handle.is_none(),
+            entries[1].folder && entries[1].handle.is_some(),
             "{entries:?}"
         );
         let dropped_handle = entries[0].handle.clone().expect("a handle");
@@ -3461,6 +3464,360 @@ return {
             );
         }
         session.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder the person gave a real pane's program (`demopen --files`, `receive_folder`) comes in
+    /// listed and read through the stream where the program cannot show it reads the person's disk,
+    /// through the pipes of the folder the pane offers where it is offered one and has no path,
+    /// and from the path (nothing crossing the terminal) where it can prove the path is its own: the
+    /// three trees are the folder, what cannot be given (a pipe of the system) is said to be left
+    /// out and a link is a link. A `forget` of the folder while a file of it is being read leaves no
+    /// part, no folder and no row behind.
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_folder_the_person_gave_comes_in_listed_and_read_or_by_the_pipes_or_by_its_path_and_a_forget_leaves_nothing()
+     {
+        use crate::child::{SilentWake, wait_until};
+        use crate::native_view::{ViewFiles, entries_given};
+        use crate::stage::{Offered, prepare_here};
+        use bt_core::Session;
+        use bt_core::pencere::Action;
+        use std::os::unix::fs::{FileTypeExt, symlink};
+
+        let dir = std::env::temp_dir().join(format!("bateri-views-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let folder = prepare_here(&dir.join("home"), "c148d55a")
+            .or_else(|_| {
+                std::fs::create_dir_all(dir.join("home"))?;
+                prepare_here(&dir.join("home"), "c148d55a")
+            })
+            .expect("a folder");
+        let offered = Offered::here(&folder).expect("an offer");
+
+        /// The pane's side: what the session asks of it, done as the pane does it.
+        struct Played {
+            session: Arc<Session>,
+            files: Arc<ViewFiles>,
+            started: bool,
+            said: Vec<String>,
+            in_the_stream: u32,
+            staged: u32,
+            listed: u32,
+            opened: u32,
+            /// The reads kept back, as a disk that is slow does.
+            hold: bool,
+            held: Vec<(u32, String, u64, u64)>,
+            let_go: Vec<String>,
+        }
+        impl Played {
+            fn pump(&mut self) {
+                for action in self.session.take_view_actions() {
+                    match action {
+                        Action::StartView(_) => self.started = true,
+                        Action::ToView(text) => self.said.push(text),
+                        Action::ReadFile {
+                            read,
+                            handle,
+                            offset,
+                            length,
+                            ..
+                        } => {
+                            self.in_the_stream += 1;
+                            if self.hold {
+                                self.held.push((read, handle, offset, length));
+                            } else {
+                                self.files.read(read, &handle, offset, length);
+                            }
+                        }
+                        Action::StageFile {
+                            stage,
+                            handle,
+                            offset,
+                            pipe,
+                            ..
+                        } => {
+                            self.staged += 1;
+                            self.files.stage(stage, &handle, offset, &pipe);
+                        }
+                        Action::Unstage { transfer } => self.files.unstage(transfer),
+                        Action::ListFolder {
+                            list,
+                            folder,
+                            budget,
+                        } => {
+                            self.listed += 1;
+                            self.files.list_folder(list, &folder, budget);
+                        }
+                        Action::OpenInFolder {
+                            open,
+                            folder,
+                            parts,
+                            file,
+                        } => {
+                            self.opened += 1;
+                            self.files.open_in_folder(open, &folder, parts, &file);
+                        }
+                        Action::LetGo { handles } => {
+                            self.files.let_go(&handles);
+                            self.let_go.extend(handles);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            fn call(&mut self, id: u32, method: &str, params: &str) {
+                let text =
+                    format!(r#"{{"call":{{"id":{id},"method":"{method}","params":{params}}}}}"#);
+                assert!(self.session.module_message(&text), "the view is open");
+            }
+
+            fn answer(&mut self, id: u32) -> String {
+                let wanted = format!(r#""response":{{"id":{id},"#);
+                let since = std::time::Instant::now();
+                loop {
+                    self.pump();
+                    if let Some(text) = self.said.iter().find(|text| text.contains(&wanted)) {
+                        return text.clone();
+                    }
+                    assert!(
+                        since.elapsed() < std::time::Duration::from_secs(60),
+                        "no answer to call {id}: said {:?}, stream {}, staged {}, listed {}, opened {}",
+                        self.said,
+                        self.in_the_stream,
+                        self.staged,
+                        self.listed,
+                        self.opened
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+        let start = |offering: bool| -> Played {
+            let stage = offering.then(|| offered.dir.clone());
+            let session = demopen_session_offering("--files", Arc::new(SilentWake), stage);
+            let mut files = ViewFiles::new(
+                Arc::new(Arc::downgrade(&session)),
+                Arc::new(|_: &std::path::Path| {}),
+            );
+            if offering {
+                files = files.with_way(offered.way.clone());
+            }
+            let mut played = Played {
+                session,
+                files: Arc::new(files),
+                started: false,
+                said: Vec::new(),
+                in_the_stream: 0,
+                staged: 0,
+                listed: 0,
+                opened: 0,
+                hold: false,
+                held: Vec::new(),
+                let_go: Vec::new(),
+            };
+            wait_until("the view to start", || {
+                played.pump();
+                played.started
+            });
+            played
+        };
+        // The folder: files, a folder that is empty, a link and a pipe of the system.
+        let content = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|at| u8::try_from((at * 7 + at / 251) % 256).unwrap_or(0))
+                .collect()
+        };
+        let source = dir.join("given");
+        std::fs::create_dir_all(source.join("sub/empty")).expect("folders");
+        std::fs::write(source.join("a.txt"), b"hello").expect("a file");
+        std::fs::write(source.join("sub/big.bin"), content((2 << 20) + 1234)).expect("a file");
+        symlink("big.bin", source.join("sub/alias")).expect("a link");
+        let fifo =
+            std::ffi::CString::new(source.join("pipe").to_str().expect("a path")).expect("a name");
+        // SAFETY: a NUL-terminated path that lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        /// What a tree is: its entries by path, a file with its length and a sum of its bytes, a
+        /// link with its target; what is neither is not in it.
+        fn snapshot(root: &std::path::Path) -> Vec<String> {
+            fn walk(at: &std::path::Path, root: &std::path::Path, into: &mut Vec<String>) {
+                let mut names: Vec<_> = std::fs::read_dir(at)
+                    .expect("a folder")
+                    .filter_map(Result::ok)
+                    .collect();
+                names.sort_by_key(std::fs::DirEntry::file_name);
+                for entry in names {
+                    let path = entry.path();
+                    let shown = path
+                        .strip_prefix(root)
+                        .expect("inside")
+                        .display()
+                        .to_string();
+                    let kind = entry.file_type().expect("a type");
+                    if kind.is_symlink() {
+                        let target = std::fs::read_link(&path).expect("a link");
+                        into.push(format!("link {shown} -> {}", target.display()));
+                    } else if kind.is_dir() {
+                        into.push(format!("folder {shown}"));
+                        walk(&path, root, into);
+                    } else if kind.is_file() {
+                        let bytes = std::fs::read(&path).expect("a file");
+                        let sum = bytes.iter().fold(0u64, |sum, byte| {
+                            sum.wrapping_mul(31).wrapping_add(u64::from(*byte))
+                        });
+                        into.push(format!("file {shown} {} {sum}", bytes.len()));
+                    } else {
+                        assert!(kind.is_fifo(), "only a pipe is neither");
+                    }
+                }
+            }
+            let mut into = Vec::new();
+            walk(root, root, &mut into);
+            into
+        }
+        let wanted = snapshot(&source);
+        assert_eq!(wanted.len(), 5, "{wanted:?}");
+        let parts_left = || -> usize {
+            std::fs::read_dir(&dir)
+                .expect("the directory")
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .ends_with(".pencere-part")
+                })
+                .count()
+        };
+        let give = |played: &Played, local: bool| -> String {
+            let entries = entries_given(
+                &played.session,
+                &played.files,
+                std::slice::from_ref(&source),
+                local,
+                &|_| String::new(),
+            );
+            let entry = entries.first().expect("an entry");
+            assert!(entry.folder, "a folder");
+            assert_eq!(
+                entry.path.is_some(),
+                local,
+                "the path is the program's only if local"
+            );
+            entry.handle.clone().expect("a handle for the folder")
+        };
+
+        // No folder to prove the path by: the folder is listed and its files read, in the stream.
+        {
+            let mut played = start(false);
+            let handle = give(&played, false);
+            let into = dir.join("stageless");
+            played.call(
+                1,
+                "receive_folder",
+                &format!(r#"{{"handle":"{handle}","to":"{}"}}"#, into.display()),
+            );
+            let answer = played.answer(1);
+            assert!(answer.contains(r#""files":2"#), "{answer}");
+            assert!(answer.contains(r#""links":1"#), "{answer}");
+            assert!(answer.contains(r#""path":"pipe""#), "{answer}");
+            assert!(answer.contains(r#""reason":"Special""#), "{answer}");
+            assert_eq!(snapshot(&into), wanted);
+            assert!(
+                played.listed >= 1 && played.opened == 2,
+                "listed and opened"
+            );
+            assert!(played.in_the_stream >= 1, "the bytes were read");
+            assert_eq!(played.staged, 0, "no pipe");
+            assert_eq!(parts_left(), 0);
+        }
+
+        // The pane offers the program a folder and the program is no path: the files come through
+        // the pipes, the same tree.
+        {
+            let mut played = start(true);
+            let handle = give(&played, false);
+            let into = dir.join("piped");
+            played.call(
+                1,
+                "receive_folder",
+                &format!(r#"{{"handle":"{handle}","to":"{}"}}"#, into.display()),
+            );
+            let answer = played.answer(1);
+            assert!(answer.contains(r#""files":2"#), "{answer}");
+            assert_eq!(snapshot(&into), wanted);
+            assert!(played.staged >= 1, "the bytes came by a pipe");
+            assert_eq!(played.in_the_stream, 0, "none in the stream");
+            assert_eq!(parts_left(), 0);
+        }
+
+        // The program can prove the path is its own: nothing of the folder crosses the terminal.
+        {
+            let mut played = start(true);
+            let handle = give(&played, true);
+            let into = dir.join("copied");
+            played.call(
+                1,
+                "receive_folder",
+                &format!(
+                    r#"{{"handle":"{handle}","to":"{}","path":"{}"}}"#,
+                    into.display(),
+                    source.display()
+                ),
+            );
+            let answer = played.answer(1);
+            assert!(answer.contains(r#""files":2"#), "{answer}");
+            assert_eq!(snapshot(&into), wanted);
+            assert_eq!(
+                (
+                    played.listed,
+                    played.opened,
+                    played.staged,
+                    played.in_the_stream
+                ),
+                (0, 0, 0, 0),
+                "nothing crossed"
+            );
+            assert_eq!(parts_left(), 0);
+        }
+
+        // A `forget` of the folder while a file of it is being read: the program's read is
+        // refused, the folder is not named, no part is left and the pane holds nothing of it.
+        {
+            let mut played = start(false);
+            let handle = give(&played, false);
+            assert_eq!(played.files.rows(), 1, "the folder");
+            let into = dir.join("forgotten");
+            played.hold = true;
+            played.call(
+                1,
+                "receive_folder",
+                &format!(r#"{{"handle":"{handle}","to":"{}"}}"#, into.display()),
+            );
+            wait_until("a read to be out", || {
+                played.pump();
+                !played.held.is_empty()
+            });
+            played.call(2, "forget", &format!(r#"{{"handle":"{handle}"}}"#));
+            let answer = played.answer(1);
+            assert!(answer.contains(r#""error""#), "{answer}");
+            let _ = played.answer(2);
+            wait_until("the pane to hold nothing of the folder", || {
+                played.pump();
+                played.files.rows() == 0
+            });
+            assert!(!into.exists(), "no folder");
+            assert_eq!(parts_left(), 0);
+            // The reads that were out are answered when the disk gets to them, to a session that
+            // ignores them.
+            for (read, handle, offset, length) in std::mem::take(&mut played.held) {
+                played.files.read(read, &handle, offset, length);
+            }
+            played.hold = false;
+            played.pump();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3888,7 +4245,7 @@ return {
                         self.made += 1;
                         self.files.make_entry(make, &folder, parts, entry);
                     }
-                    Action::FinishFolder { finish, folder } => {
+                    Action::FinishFolder { finish, folder, .. } => {
                         self.finished += 1;
                         self.files.finish_folder(finish, &folder);
                     }

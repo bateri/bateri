@@ -12733,6 +12733,32 @@ impl Session {
             .flatten()
     }
 
+    /// The person gave the view that runs a **folder** (a drop, a paste): the handle the session
+    /// made of it, which the program lists a page at a time and opens the files of, or `None` where
+    /// the view has no files or the terminal offers none (§8.14). The folder is the terminal's to
+    /// keep; the handle is all the view and its program know of it.
+    pub fn grant_folder(&self) -> Option<String> {
+        self.adapter
+            .view(|conversation| conversation.grant_folder())
+            .flatten()
+    }
+
+    /// What came of the [`pencere::Action::ListFolder`] whose `list` this is: the next page of the
+    /// entries, or why none. The program is answered in the lane the view's words take.
+    pub fn folder_listed(
+        &self,
+        list: u32,
+        result: Result<pencere::FolderPage, pencere::ReadError>,
+    ) {
+        self.view_words(|conversation| conversation.folder_listed(list, result));
+    }
+
+    /// What came of the [`pencere::Action::OpenInFolder`] whose `open` this is: the file is open
+    /// (with its length where it is known), or why not.
+    pub fn folder_opened(&self, open: u32, result: Result<Option<u64>, pencere::ReadError>) {
+        self.view_words(|conversation| conversation.folder_opened(open, result));
+    }
+
     /// The token the latest `welcome` gave the program for its `here` (§4.11): another program that
     /// found a pipe of this name runs on this program's machine. `None` before the program has
     /// started, once it has ended, and where no view runs.

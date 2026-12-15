@@ -8695,10 +8695,40 @@ impl TerminalPane {
                     Some(files) => files.make_entry(make, &folder, parts, entry),
                     None => session.entry_made(make, Err(bt_core::pencere::EntryError::Io)),
                 },
-                Action::FinishFolder { finish, folder } => match self.view_files() {
+                // The entries the source did not send (`left`) are the cross-machine relay's to
+                // tell the target (`pane_carry`); a folder built for an application has none.
+                Action::FinishFolder {
+                    finish,
+                    folder,
+                    left: _,
+                } => match self.view_files() {
                     Some(files) => files.finish_folder(finish, &folder),
                     None => session.folder_finished(finish, Err(bt_core::pencere::FileError::Io)),
                 },
+                // A folder the person gave the view (§8.14): a page of its entries and the files in
+                // it are the pane's files' to read, off the main queue, and answered once.
+                Action::ListFolder {
+                    list,
+                    folder,
+                    budget,
+                } => match self.view_files() {
+                    Some(files) => files.list_folder(list, &folder, budget),
+                    None => session.folder_listed(list, Err(bt_core::pencere::ReadError::Io)),
+                },
+                Action::OpenInFolder {
+                    open,
+                    folder,
+                    parts,
+                    file,
+                } => match self.view_files() {
+                    Some(files) => files.open_in_folder(open, &folder, parts, &file),
+                    None => session.folder_opened(open, Err(bt_core::pencere::ReadError::Io)),
+                },
+                Action::LetGo { handles } => {
+                    if let Some(files) = self.view_files() {
+                        files.let_go(&handles);
+                    }
+                }
                 Action::AbortFolder { folder } => {
                     if let Some(files) = self.view_files() {
                         files.abort_folder(&folder);

@@ -477,7 +477,7 @@ fn a_hello_is_answered_with_a_welcome_and_a_token() {
     // to the program's machine ends (the browsers of a page, §4.10).
     assert!(
         written[0].payload.contains(
-            r#""features":["dismiss","probe","folder-write","here","lend"],"here":{"token":""#
+            r#""features":["dismiss","probe","folder-write","folder-read","here","lend"],"here":{"token":""#
         ),
         "{}",
         written[0].payload
@@ -513,7 +513,7 @@ fn a_welcome_lists_stage_and_says_where_the_folder_is_once_the_pane_offers_one()
     assert!(
         written[0]
             .payload
-            .contains(r#""features":["dismiss","stage","probe","folder-write","here","lend"],"stage":{"dir":"/home/alice/.cache/pencere-stage/6d0f9f1c","token":"3f9c2a7be1d84056a9c4e7b1d2f80a65"},"here":{"token":""#),
+            .contains(r#""features":["dismiss","stage","probe","folder-write","folder-read","here","lend"],"stage":{"dir":"/home/alice/.cache/pencere-stage/6d0f9f1c","token":"3f9c2a7be1d84056a9c4e7b1d2f80a65"},"here":{"token":""#),
         "{}",
         written[0].payload
     );
@@ -538,7 +538,7 @@ fn a_welcome_of_a_pane_that_offers_no_folder_is_the_one_there_always_was() {
     let written = pane.rig.written();
     assert!(
         written[0].payload.contains(
-            r#""features":["dismiss","probe","folder-write","here","lend"],"here":{"token":""#
+            r#""features":["dismiss","probe","folder-write","folder-read","here","lend"],"here":{"token":""#
         ) && !written[0].payload.contains("stage"),
         "{}",
         written[0].payload
@@ -2218,7 +2218,7 @@ fn open_a_script_view() -> (Pane, String, Arc<CountingWake>) {
     assert_eq!(welcome.len(), 1, "{welcome:?}");
     assert!(
         welcome[0].payload.contains(
-            r#""features":["dismiss","probe","folder-write","here","lend"],"here":{"token":""#
+            r#""features":["dismiss","probe","folder-write","folder-read","here","lend"],"here":{"token":""#
         ) && welcome[0].payload.contains(
             r#""views":[{"kind":"lua","versions":["0.1"]},{"kind":"web","versions":["0.1"]}]"#
         ),

@@ -34,12 +34,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::SystemTime;
 
 use bt_core::Session;
-use bt_core::pencere::{Entry, EntryError, FetchError, FileError, FileGrant, StageError, ViewId};
+use bt_core::pencere::{
+    Entry, EntryError, FetchError, FileError, FileGrant, FolderPage, ReadError, StageError, ViewId,
+};
 use pencere_sandbox::ImageLimits;
 use pencere_view::{FileEntry, Saving};
 
 use super::folders::{Folder, has_room};
 use super::places::{Ending, Landing, Naming, Place, Settle};
+use super::reading::GivenDir;
 use super::relay::Stream;
 use super::transfers::{Ground, Transfers, Waits};
 use crate::stage::Way;
@@ -73,6 +76,10 @@ pub trait Outcomes: Send + Sync + 'static {
     fn staged(&self, transfer: u32, result: Result<u64, StageError>);
     /// How the `fetch` whose id this is ended: how long the saved file is, or why not.
     fn fetched(&self, transfer: u32, result: Result<u64, FetchError>);
+    /// What came of the `list` whose id this is: the next page of a folder the person gave.
+    fn folder_listed(&self, list: u32, result: Result<FolderPage, ReadError>);
+    /// What came of the `open` whose id this is: the file is open, with its length, or why not.
+    fn folder_opened(&self, open: u32, result: Result<Option<u64>, ReadError>);
 }
 
 /// A session that is gone is told nothing: the view its files were for is gone with it.
@@ -116,6 +123,18 @@ impl Outcomes for Weak<Session> {
     fn fetched(&self, transfer: u32, result: Result<u64, FetchError>) {
         if let Some(session) = self.upgrade() {
             session.fetched(transfer, result);
+        }
+    }
+
+    fn folder_listed(&self, list: u32, result: Result<FolderPage, ReadError>) {
+        if let Some(session) = self.upgrade() {
+            session.folder_listed(list, result);
+        }
+    }
+
+    fn folder_opened(&self, open: u32, result: Result<Option<u64>, ReadError>) {
+        if let Some(session) = self.upgrade() {
+            session.folder_opened(open, result);
         }
     }
 }
@@ -178,9 +197,23 @@ pub(super) enum Row {
     /// A file another pane's program carries, which this view's program reads as it is written
     /// ([`Stream`]).
     Relayed(Arc<Stream>),
+    /// A folder the person gave, which the program lists a page at a time and opens the files of
+    /// (§8.14).
+    Dir(Arc<GivenDir>),
 }
 
 enum Job {
+    List {
+        list: u32,
+        handle: String,
+        budget: usize,
+    },
+    OpenIn {
+        open: u32,
+        folder: String,
+        parts: Vec<String>,
+        file: String,
+    },
     Read {
         read: u32,
         handle: String,
@@ -318,6 +351,12 @@ impl ViewFiles {
         lock(&self.table).insert(handle.to_owned(), Row::Given(source));
     }
 
+    /// `handle` names a folder the person gave, which the program lists a page at a time and opens
+    /// the files of (§8.14). To be called before the handle is told to the page.
+    pub(super) fn keep_dir(&self, handle: &str, dir: GivenDir) {
+        lock(&self.table).insert(handle.to_owned(), Row::Dir(Arc::new(dir)));
+    }
+
     /// `handle` names a file another pane's program is writing, which this view's program reads as
     /// it is written (see [`Stream`]). To be called before the handle is told to the page.
     pub fn keep_relayed(&self, handle: &str, stream: Arc<Stream>) {
@@ -354,7 +393,7 @@ impl ViewFiles {
         match lock(&self.table).get(handle)? {
             Row::Save(place) => place.landing.clone(),
             Row::Folder(folder) => Some(folder.landing()),
-            Row::Given(_) | Row::Relayed(_) => None,
+            Row::Given(_) | Row::Relayed(_) | Row::Dir(_) => None,
         }
     }
 
@@ -450,7 +489,7 @@ impl ViewFiles {
     pub fn given(&self, handle: &str) -> Option<GivenFile> {
         match lock(&self.table).get(handle)? {
             Row::Given(source) => Some(source.clone()),
-            Row::Save(_) | Row::Folder(_) | Row::Relayed(_) => None,
+            Row::Save(_) | Row::Folder(_) | Row::Relayed(_) | Row::Dir(_) => None,
         }
     }
 
@@ -476,6 +515,42 @@ impl ViewFiles {
             offset,
             length,
         });
+    }
+
+    /// Lists the next page of the folder `handle` names, at most `budget` bytes of what the session
+    /// writes of it; the result is told to the session ([`Outcomes::folder_listed`]).
+    pub fn list_folder(&self, list: u32, handle: &str, budget: usize) {
+        self.send(Job::List {
+            list,
+            handle: handle.to_owned(),
+            budget,
+        });
+    }
+
+    /// Opens the file at `parts` of the folder `folder` names, and makes `file` the handle it is
+    /// read by; the result is told to the session ([`Outcomes::folder_opened`]).
+    pub fn open_in_folder(&self, open: u32, folder: &str, parts: Vec<String>, file: &str) {
+        self.send(Job::OpenIn {
+            open,
+            folder: folder.to_owned(),
+            parts,
+            file: file.to_owned(),
+        });
+    }
+
+    /// The program let go of these handles (or the view ended): the folders and files the person
+    /// gave and the files opened in them are held no more. A read that is out for one is answered
+    /// as of a file that is gone, and the session ignores the answer.
+    pub fn let_go(&self, handles: &[String]) {
+        let mut table = lock(&self.table);
+        for handle in handles {
+            if matches!(
+                table.get(handle),
+                Some(Row::Given(_) | Row::Dir(_) | Row::Relayed(_))
+            ) {
+                table.remove(handle);
+            }
+        }
     }
 
     /// Writes `bytes` at `offset` of the save `handle` names; with `end` they are the last, and
@@ -619,6 +694,8 @@ impl ViewFiles {
             Job::Finish { finish, .. } => {
                 self.outcomes.folder_finished(finish, Err(FileError::Io));
             }
+            Job::List { list, .. } => self.outcomes.folder_listed(list, Err(ReadError::Io)),
+            Job::OpenIn { open, .. } => self.outcomes.folder_opened(open, Err(ReadError::Io)),
             Job::Abort { .. } | Job::AbortFolder { .. } => {}
         }
     }
@@ -693,8 +770,18 @@ pub fn entries_given(
             None
         };
         if meta.is_dir() {
+            // A folder is a handle too where the view's program reads folders (§8.14): it lists
+            // it and opens its files, with no path, so that it works where the program does not
+            // share the person's disk. Without, it is told with none.
+            let handle = GivenDir::of(path)
+                .ok()
+                .and_then(|dir| session.grant_folder().map(|handle| (handle, dir)))
+                .map(|(handle, dir)| {
+                    files.keep_dir(&handle, dir);
+                    handle
+                });
             entries.push(FileEntry {
-                handle: None,
+                handle,
                 name,
                 size: 0,
                 media_type: "inode/directory".to_owned(),
@@ -864,6 +951,35 @@ impl Worker {
                     }
                     self.outcomes.file_written(write, result);
                 }
+                Job::List {
+                    list,
+                    handle,
+                    budget,
+                } => {
+                    let row = lock(&self.table).get(&handle).cloned();
+                    let result = match row {
+                        Some(Row::Dir(dir)) => dir.list(budget),
+                        _ => Err(ReadError::Gone),
+                    };
+                    self.outcomes.folder_listed(list, result);
+                }
+                Job::OpenIn {
+                    open,
+                    folder,
+                    parts,
+                    file,
+                } => {
+                    let row = lock(&self.table).get(&folder).cloned();
+                    let result = match row {
+                        Some(Row::Dir(dir)) => dir.open(&parts).map(|given| {
+                            let size = given.size;
+                            lock(&self.table).insert(file, Row::Given(given));
+                            Some(size)
+                        }),
+                        _ => Err(ReadError::Gone),
+                    };
+                    self.outcomes.folder_opened(open, result);
+                }
                 Job::Abort { handle } => {
                     lock(&self.parts).remove(&handle);
                     // Whoever asked for the file has no file coming.
@@ -907,7 +1023,7 @@ impl Worker {
         match lock(&self.table).get(handle)? {
             Row::Save(place) => place.landing.clone(),
             Row::Folder(folder) => Some(folder.landing()),
-            Row::Given(_) | Row::Relayed(_) => None,
+            Row::Given(_) | Row::Relayed(_) | Row::Dir(_) => None,
         }
     }
 
@@ -1352,6 +1468,8 @@ mod tests {
     enum Told {
         Read(u32, Result<Vec<u8>, FileError>),
         Written(u32, Result<(), FileError>),
+        Listed(u32, Result<FolderPage, ReadError>),
+        Opened(u32, Result<Option<u64>, ReadError>),
     }
 
     struct Tell(Mutex<Sender<Told>>);
@@ -1368,6 +1486,12 @@ mod tests {
         fn pipe_ready(&self, _: u32) {}
         fn staged(&self, _: u32, _: Result<u64, StageError>) {}
         fn fetched(&self, _: u32, _: Result<u64, FetchError>) {}
+        fn folder_listed(&self, list: u32, result: Result<FolderPage, ReadError>) {
+            let _ = lock(&self.0).send(Told::Listed(list, result));
+        }
+        fn folder_opened(&self, open: u32, result: Result<Option<u64>, ReadError>) {
+            let _ = lock(&self.0).send(Told::Opened(open, result));
+        }
     }
 
     /// Files whose outcomes come back on the receiver, and whose quarantine counts the paths it
@@ -1420,6 +1544,52 @@ mod tests {
         let handle = format!("{:032x}", name.len());
         files.keep_given(&handle, GivenFile::of(&path).expect("a source"));
         handle
+    }
+
+    /// A folder the person gave is listed and its files opened and read through the handles, and
+    /// what the program lets go of is held no more: a read, a listing and an opening of it say
+    /// `gone` after.
+    #[test]
+    fn a_folder_the_person_gave_is_listed_opened_read_and_let_go_of() {
+        let (files, receiver, _) = files();
+        let dir = Dir::new("given-folder");
+        fs::create_dir_all(dir.join("sub")).expect("a folder");
+        fs::write(dir.join("sub/a.txt"), b"hello folder").expect("a file");
+        files.keep_dir("folder", GivenDir::of(&dir.0).expect("a folder"));
+        assert_eq!(files.rows(), 1);
+
+        files.list_folder(1, "folder", 1 << 19);
+        let Told::Listed(1, Ok(page)) = told(&receiver) else {
+            panic!("a page");
+        };
+        let listed: Vec<_> = page
+            .entries
+            .iter()
+            .map(|entry| (entry.kind.as_str(), entry.path.as_str()))
+            .collect();
+        assert_eq!(listed, [("folder", "sub"), ("file", "sub/a.txt")]);
+        assert!(page.end);
+
+        files.open_in_folder(
+            2,
+            "folder",
+            vec!["sub".to_owned(), "a.txt".to_owned()],
+            "file",
+        );
+        assert_eq!(told(&receiver), Told::Opened(2, Ok(Some(12))));
+        files.read(3, "file", 6, 100);
+        assert_eq!(told(&receiver), Told::Read(3, Ok(b"folder".to_vec())));
+
+        // The program lets the file go, then the folder.
+        files.let_go(&["file".to_owned()]);
+        files.read(4, "file", 0, 1);
+        assert_eq!(told(&receiver), Told::Read(4, Err(FileError::Gone)));
+        files.let_go(&["folder".to_owned(), "nothing".to_owned()]);
+        assert_eq!(files.rows(), 0);
+        files.list_folder(5, "folder", 1 << 19);
+        assert_eq!(told(&receiver), Told::Listed(5, Err(ReadError::Gone)));
+        files.open_in_folder(6, "folder", vec!["sub".to_owned()], "again");
+        assert_eq!(told(&receiver), Told::Opened(6, Err(ReadError::Gone)));
     }
 
     #[test]

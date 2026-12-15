@@ -781,6 +781,13 @@ mod tests {
         fn fetched(&self, transfer: u32, result: Result<u64, FetchError>) {
             let _ = lock(&self.0).send(Told::Fetched(transfer, result));
         }
+        fn folder_listed(
+            &self,
+            _: u32,
+            _: Result<bt_core::pencere::FolderPage, bt_core::pencere::ReadError>,
+        ) {
+        }
+        fn folder_opened(&self, _: u32, _: Result<Option<u64>, bt_core::pencere::ReadError>) {}
     }
 
     /// A home, the folder bateri keeps there, and the files of a view that was offered it.

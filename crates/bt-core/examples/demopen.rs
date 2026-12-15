@@ -158,7 +158,69 @@ fn beside_calls(options: Options, control: &ViewControl) -> Options {
     let receiving = control.clone();
     let sending = control.clone();
     let folders = control.clone();
+    let taking = control.clone();
+    let listing = control.clone();
+    let opening = control.clone();
+    let forgetting = control.clone();
     options
+        // A folder the person gave, received into `to`: from the path the view was handed
+        // (`path`) where the program can prove it reads the person's files, else listed and read
+        // through the terminal (§8.14).
+        .call("receive_folder", move |params, _call| {
+            let handle = params.get("handle").and_then(Value::as_str).unwrap_or("");
+            let to = params.get("to").and_then(Value::as_str).unwrap_or("");
+            let path = params.get("path").and_then(Value::as_str);
+            let got = taking
+                .receive_folder(
+                    handle,
+                    std::path::Path::new(to),
+                    path.map(std::path::Path::new),
+                    |_| true,
+                )
+                .map_err(refused)?;
+            Ok(json!({
+                "bytes": got.bytes,
+                "files": got.files,
+                "folders": got.folders,
+                "links": got.links,
+                "left_out": got
+                    .left_out
+                    .iter()
+                    .map(|each| json!({ "path": each.path, "reason": format!("{:?}", each.reason) }))
+                    .collect::<Vec<_>>(),
+            }))
+        })
+        // The next page of a folder the person gave, as it came.
+        .call("list_folder", move |params, _call| {
+            let handle = params.get("handle").and_then(Value::as_str).unwrap_or("");
+            let page = listing.list_folder(handle).map_err(refused)?;
+            Ok(json!({
+                "entries": page
+                    .entries
+                    .iter()
+                    .map(|each| json!({
+                        "path": each.path,
+                        "kind": format!("{:?}", each.kind),
+                        "size": each.size,
+                        "target": each.target,
+                    }))
+                    .collect::<Vec<_>>(),
+                "end": page.end,
+                "left_out": page.left_out.len(),
+            }))
+        })
+        .call("open_in_folder", move |params, _call| {
+            let handle = params.get("handle").and_then(Value::as_str).unwrap_or("");
+            let path = params.get("path").and_then(Value::as_str).unwrap_or("");
+            let opened = opening.open_in_folder(handle, path).map_err(refused)?;
+            Ok(json!({ "handle": opened.handle, "size": opened.size }))
+        })
+        .call("forget", move |params, _call| {
+            if let Some(handle) = params.get("handle").and_then(Value::as_str) {
+                forgetting.forget(handle);
+            }
+            Ok(json!({}))
+        })
         .call("send_folder", move |params, _call| {
             let handle = params.get("handle").and_then(Value::as_str).unwrap_or("");
             let from = params.get("from").and_then(Value::as_str).unwrap_or("");

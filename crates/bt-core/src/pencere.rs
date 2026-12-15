@@ -66,15 +66,15 @@ pub use ::pencere_host::apps;
 pub use ::pencere_host::bundle::{Digest, Store, Verified};
 pub use ::pencere_host::carry;
 pub use ::pencere_host::icon;
-pub use ::pencere_host::message::{Here, HostInfo, SUPPORTED_VERSIONS};
+pub use ::pencere_host::message::{Here, HostInfo, Left, Listed, SUPPORTED_VERSIONS};
 pub use ::pencere_host::sandbox::{
     Consent, Declared, Directive, Domain, Grant, Locality, Permission,
 };
 pub use ::pencere_host::session::{
     ATTACHED_SCHEME, Action, AttachedFiles, Dropped, Ended, Ending, Entry, EntryError, FetchError,
-    FileError, FileGrant, MAX_BACKLOG, MAX_FILE_PIECE, MAX_OPEN_PLACES, MAX_OPEN_TRANSFERS,
-    MAX_PENDING_MAKES, MAX_VIEW_MESSAGE, Offer, Size, StageDir, StageError, State, ViewId,
-    ViewKind, ViewStart, WEB_BRIDGE_VERSION, has_files,
+    FileError, FileGrant, FolderPage, MAX_BACKLOG, MAX_FILE_PIECE, MAX_OPEN_PLACES,
+    MAX_OPEN_TRANSFERS, MAX_PENDING_MAKES, MAX_VIEW_MESSAGE, Offer, ReadError, Size, StageDir,
+    StageError, State, ViewId, ViewKind, ViewStart, WEB_BRIDGE_VERSION, has_files,
 };
 pub use ::pencere_host::take::{Kind as TakeKind, Take};
 
@@ -923,6 +923,9 @@ impl Desk {
         // (§8.13): the terminal decides on both what it does with a drag between two panes.
         conversation.offer_here(true);
         conversation.offer_lend(true);
+        // A folder the person gives the view (a drop, a paste) is a handle the program lists a page
+        // at a time and opens the files of (§8.14): the pane walks it, never following a link.
+        conversation.offer_folder_read(true);
         Self {
             inner: Mutex::new(Inner {
                 conversation,
