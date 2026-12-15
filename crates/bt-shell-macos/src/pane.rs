@@ -8546,7 +8546,18 @@ impl TerminalPane {
                     }
                 }
                 Action::DestroyView => self.end_view(),
-                Action::Ended(ending) => self.note_view_end(&ending, program.as_deref()),
+                Action::Ended(ending) => {
+                    // An open that ended before a view ran has no view to name it: whose it
+                    // was is what the ledger kept of the view the program had.
+                    let whose = program.clone().or_else(|| {
+                        open_ended(&ending)
+                            .then(|| self.host().view_mark(self.uuid()))
+                            .flatten()
+                            .and_then(|mark| mark.program)
+                    });
+                    self.note_view_end(&ending, whose.as_deref());
+                    self.forget_view_that_did_not_open(&ending);
+                }
                 // The program's listener that shows where a way ends (the browsers' route).
                 Action::ProbeConnect { probe, port, token } => {
                     if let Some(browsers) = self.page_browsers() {
@@ -9174,6 +9185,26 @@ impl TerminalPane {
             self.want_view_card(hold);
         }
         self.host().program_changed(self.ivars().id);
+    }
+
+    /// An open ended before its view ran and the program was told so ([`open_ended`]: the
+    /// terminal refused it, its files were late, it failed): the program has no view, whatever
+    /// the ledger kept of one from before the terminal was shown again. The ledger forgets it,
+    /// so the program is not offered its view again at the next launch, where what is in front of
+    /// the terminal by then may be another program (the editor a program fell back to), which
+    /// would read the offer as keys.
+    ///
+    /// Not while something of a view is up or waits behind its card: that end is another open's,
+    /// and the view the ledger knows goes on.
+    fn forget_view_that_did_not_open(&self, ending: &bt_core::pencere::Ending) {
+        if !open_ended(ending)
+            || self.program_page_up()
+            || self.view_host().is_some()
+            || self.ivars().view_hold.borrow().is_some()
+        {
+            return;
+        }
+        self.host().view_changed(self.uuid(), false, None);
     }
 
     /// A view opens: nothing waits any more, and the card goes. The ledger is told by the opening
@@ -10378,6 +10409,14 @@ fn why_of(wait: WaitCause) -> Why {
     }
 }
 
+/// Whether `ending` is an open that ended before its view ran, of which the program was told
+/// (`closed`): refused, its files late or wrong, a failure. An offer the program let pass
+/// ([`bt_core::pencere::Ended::NotOpenedAgain`]) is not one: the program was told nothing, and
+/// may still believe in the view it had.
+fn open_ended(ending: &bt_core::pencere::Ending) -> bool {
+    !ending.ran && matches!(ending.why, bt_core::pencere::Ended::Failed { .. })
+}
+
 fn owed_offer(owed: &Resume, shown: &Shown, view: Option<State>) -> Owed {
     if shown.account != owed.account || shown.terminal.as_str() != owed.terminal {
         return Owed::Forget;
@@ -11572,6 +11611,41 @@ mod tests {
     /// What the ledger says of a view and how the launch was reached decide whether it waits, and
     /// which of its two cards it has: the one for a view whose page stopped is not the one for a
     /// quit that was not expected, whichever way the bateri after it was left.
+    /// An open that ended before its view ran, with the program told, is forgotten by the ledger;
+    /// an offer the program let pass and the end of a view that ran are not this.
+    #[test]
+    fn the_ledger_forgets_a_view_whose_open_ended_before_it_ran() {
+        use bt_core::pencere::{Ended, Ending};
+        let ending = |why, ran| Ending { why, ran };
+        let refused = Ended::Failed {
+            code: "screen",
+            words: None,
+        };
+        assert!(super::open_ended(&ending(refused.clone(), false)));
+        assert!(!super::open_ended(&ending(refused, true)));
+        assert!(!super::open_ended(&ending(Ended::NotOpenedAgain, false)));
+        assert!(!super::open_ended(&ending(Ended::ProgramEnded, false)));
+        let pane = include_str!("pane.rs");
+        let pane = &pane[..pane.find("#[cfg(test)]").unwrap_or(pane.len())];
+        let body_of = |name: &str| {
+            let at = pane.find(name).unwrap_or_else(|| panic!("{name}"));
+            &pane[at..at + pane[at..].find("\n    }\n").expect("its end")]
+        };
+        let forget = body_of("    fn forget_view_that_did_not_open(");
+        assert!(forget.contains("self.host().view_changed(self.uuid(), false, None)"));
+        for guard in [
+            "!open_ended(ending)",
+            "self.program_page_up()",
+            "self.view_host().is_some()",
+            "view_hold.borrow().is_some()",
+        ] {
+            assert!(forget.contains(guard), "{guard}");
+        }
+        // Every end the conversation tells is looked at.
+        let drain = body_of("    pub(crate) fn drain_views(");
+        assert!(drain.contains("self.forget_view_that_did_not_open(&ending)"));
+    }
+
     #[test]
     fn a_view_waits_after_an_unexpected_quit_or_an_unanswered_card_and_says_which() {
         use super::{WaitCause, Why};
