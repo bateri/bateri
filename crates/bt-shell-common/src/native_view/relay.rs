@@ -89,6 +89,9 @@ const UNKNOWN: u64 = u64::MAX;
 #[derive(Default)]
 pub struct Link {
     unread: AtomicU64,
+    /// How many bytes were read in all: a reader that reads nothing for a while is a reader that is stuck,
+    /// which is what the program that waits for it is watched for.
+    read: AtomicU64,
     reader: Mutex<Option<Waker>>,
     writer: Mutex<Option<Waker>>,
 }
@@ -106,6 +109,12 @@ impl Link {
     #[must_use]
     pub fn unread(&self) -> u64 {
         self.unread.load(Ordering::Acquire)
+    }
+
+    /// How many bytes of the files of the folder were read, in all.
+    #[must_use]
+    pub fn read(&self) -> u64 {
+        self.read.load(Ordering::Acquire)
     }
 
     /// The reader is told with `waker` whenever something it waits on has changed.
@@ -135,6 +144,7 @@ impl Link {
     }
 
     fn sub(&self, bytes: u64) {
+        self.read.fetch_add(bytes, Ordering::AcqRel);
         self.unread
             .update(Ordering::AcqRel, Ordering::Acquire, |unread| {
                 unread.saturating_sub(bytes)
@@ -229,6 +239,13 @@ impl Stream {
         {
             let mut state = lock(&self.state);
             if state.deleted || state.end != End::Open {
+                // A file nobody wants (it was let go of before its part was made) is not kept: what is
+                // written to it goes nowhere.
+                if state.deleted
+                    && let Some(path) = &self.dir
+                {
+                    remove_path(path);
+                }
                 return;
             }
             state.file = Some(Arc::new(file));

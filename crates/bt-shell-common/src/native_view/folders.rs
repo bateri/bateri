@@ -49,7 +49,7 @@ use super::files::{NAME_MAX, Part, Quarantine, lock, write_error};
 use super::places::{Ending, Landing, MOST_NAMES, Naming, Settle, no_file_text};
 use super::relay::{Stream, WINDOW};
 use super::transfers::Transfers;
-use super::tree::Tree;
+use super::tree::{MOST_PENDING, Tree};
 use crate::download::{free_space_of, keep_both_names};
 
 /// Whether a disk with `free` bytes (`None`: it could not be asked) takes `extra` more and still has `floor`.
@@ -146,10 +146,19 @@ impl Folder {
 
     /// Whether the next file of the folder waits: the files before it have this much written and not
     /// yet read by the pane that reads them ([`WINDOW`]). A single file is never held.
-    pub(super) fn holds(&self) -> bool {
-        self.relay
-            .as_ref()
-            .is_some_and(|tree| tree.unread() >= WINDOW)
+    ///
+    /// Any entry waits where the other pane has not been told of [`MOST_PENDING`] of them; a folder that
+    /// is over (given up, whole) holds nothing.
+    pub(super) fn holds(&self, file: bool) -> bool {
+        self.relay.as_ref().is_some_and(|tree| {
+            tree.is_open() && ((file && tree.unread() >= WINDOW) || tree.pending() >= MOST_PENDING)
+        })
+    }
+
+    /// How many bytes the pane that reads the folder has read of it: the terminal watches that the
+    /// program that waits for it is not waiting for nothing.
+    pub(super) fn read(&self) -> u64 {
+        self.relay.as_ref().map_or(0, |tree| tree.link().read())
     }
 
     /// How many `make`s of files wait for [`Self::holds`] to end.
@@ -1528,12 +1537,12 @@ mod tests {
         let Watch::Moving(seen) = files.watch(FOLDER, 0) else {
             panic!("the program has sent");
         };
-        assert!(
-            matches!(files.watch(FOLDER, seen), Watch::Moving(_)),
-            "the program waits for the terminal, and is not silent"
-        );
+        // The pane that reads has read nothing: the program waits for a pane that does nothing, and is the
+        // silent one (it is given up after a while, and not waited on for ever).
+        assert_eq!(files.watch(FOLDER, seen), Watch::Stalled);
 
-        // The other pane lists, opens and reads the first file: the next one is made.
+        // The other pane lists and opens the first file, and reads a piece of it: the program waits for a pane
+        // that goes on, and is not silent.
         files.list_folder(1, TARGET, 1 << 19);
         let Told::Listed(1, Ok(page)) = rig.told() else {
             panic!("a page");
@@ -1541,7 +1550,14 @@ mod tests {
         assert_eq!(page.entries.len(), 1, "the held file is not made");
         files.open_in_folder(2, TARGET, vec!["big.bin".to_owned()], "big");
         assert_eq!(rig.told(), Told::Opened(2, Ok(Some(WINDOW))));
-        files.read(3, "big", 0, WINDOW);
+        files.read(3, "big", 0, 1 << 20);
+        assert!(matches!(rig.told(), Told::Read(3, Ok(_))));
+        let Watch::Moving(now) = files.watch(FOLDER, seen) else {
+            panic!("the pane that reads went on");
+        };
+        assert_eq!(files.watch(FOLDER, now), Watch::Stalled);
+        // It reads the rest: the next file is made.
+        files.read(4, "big", 1 << 20, WINDOW);
         let mut told = rig.gather(2);
         assert_eq!(
             pick(
@@ -1550,11 +1566,44 @@ mod tests {
             ),
             Told::Made(second, Ok(None))
         );
-        let Told::Read(3, Ok(bytes)) = pick(&mut told, |told| matches!(told, Told::Read(3, _)))
+        let Told::Read(4, Ok(bytes)) = pick(&mut told, |told| matches!(told, Told::Read(4, _)))
         else {
             panic!("the bytes");
         };
-        assert_eq!(u64::try_from(bytes.len()).expect("a length"), WINDOW);
+        assert_eq!(
+            u64::try_from(bytes.len()).expect("a length"),
+            WINDOW - (1 << 20)
+        );
+    }
+
+    /// A folder the program gives up while its next file is held answers what was held (as for a folder that
+    /// is over) and is held no more: nothing waits on a folder that is gone.
+    #[test]
+    fn a_folder_given_up_answers_the_file_that_waited_for_the_other_pane() {
+        let (rig, _tree) = Rig::relayed("photos");
+        let files = rig.files();
+        assert_eq!(rig.file("big.bin", "c001"), Ok(None));
+        let chunk = vec![7_u8; 1 << 20];
+        let pieces = WINDOW >> 20;
+        for index in 0..pieces {
+            assert_eq!(
+                rig.write("c001", index << 20, &chunk, index + 1 == pieces),
+                Ok(())
+            );
+        }
+        let second = rig.id();
+        files.make_entry(
+            second,
+            FOLDER,
+            vec!["two.bin".to_owned()],
+            Entry::File {
+                handle: "c002".to_owned(),
+            },
+        );
+        rig.quiet();
+        files.abort_folder(FOLDER);
+        assert_eq!(rig.told(), Told::Made(second, Err(EntryError::Io)));
+        assert_eq!(files.watch(FOLDER, 0), Watch::Over);
     }
 
     /// A folder the program gives up is a folder that will not be whole: what waits for it (a page, a read) is

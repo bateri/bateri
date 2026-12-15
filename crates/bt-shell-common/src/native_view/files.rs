@@ -516,12 +516,15 @@ impl ViewFiles {
         };
         // A folder's program is patient as long as a fetch of any file of it is: they run under
         // the handles of the files and not the folder's.
-        // So is a folder built for another pane, whose next file waits for what that pane has not
-        // yet read: the program waits on the terminal then, and is not silent.
         let fetching = self.transfers.fetching(handle)
-            || self.folder(handle).is_some_and(|folder| {
-                folder.fetching(&self.transfers) || folder.held().load(Ordering::Acquire) > 0
-            });
+            || self
+                .folder(handle)
+                .is_some_and(|folder| folder.fetching(&self.transfers));
+        // A folder built for another pane has its next file wait for what that pane has not yet read:
+        // the program is not silent then, as long as the pane that reads goes on reading. What the pane
+        // reads counts as something the program did, so that a program that waits for a pane that
+        // reads nothing is the silent one, and is given up.
+        let touches = touches + self.folder(handle).map_or(0, |folder| folder.read());
         if touches != seen || fetching {
             Watch::Moving(touches)
         } else {
@@ -1130,7 +1133,9 @@ impl Worker {
         let mut blocked: Vec<String> = Vec::new();
         for held in std::mem::take(&mut self.held) {
             let found = self.folder(&held.folder);
-            let stops = blocked.contains(&held.folder) || found.as_ref().is_some_and(|f| f.holds());
+            let file = matches!(held.entry, Entry::File { .. });
+            let stops =
+                blocked.contains(&held.folder) || found.as_ref().is_some_and(|f| f.holds(file));
             if stops {
                 blocked.push(held.folder.clone());
                 self.held.push(held);
@@ -1233,9 +1238,9 @@ impl Worker {
                     // The next file of a folder built for another pane waits while what the files
                     // before it wrote has not been read: the program is not answered, and goes on
                     // when it is. The ones that wait are answered in the order they came.
-                    let waits = matches!(entry, Entry::File { .. })
-                        && (self.held.iter().any(|held| held.folder == folder)
-                            || self.folder(&folder).is_some_and(|found| found.holds()));
+                    let file = matches!(entry, Entry::File { .. });
+                    let waits = self.held.iter().any(|held| held.folder == folder)
+                        || self.folder(&folder).is_some_and(|found| found.holds(file));
                     if waits {
                         if let Some(found) = self.folder(&folder) {
                             found.held().fetch_add(1, Ordering::AcqRel);

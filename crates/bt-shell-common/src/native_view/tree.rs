@@ -18,7 +18,7 @@
 //! after it forgets the page before (the files of it that were never opened are not wanted, and the
 //! writer is told, so that what it still sends of them is not kept).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -28,6 +28,10 @@ use bt_core::pencere::{FolderPage, Left, Listed, ReadError};
 use super::files::lock;
 use super::reading::{MOST_ENTRIES, MOST_LEFT, cost};
 use super::relay::{Link, Stream};
+
+/// How many entries the source may have made that the target has not been told of before its next one waits: a
+/// target that lists slowly (or never) does not make the terminal keep a tree of any size in the process.
+pub const MOST_PENDING: usize = 10_000;
 
 /// What a `list` of a folder in the making comes to.
 pub(super) enum Listing {
@@ -61,6 +65,11 @@ struct Item {
 struct State {
     /// What the source made and the target has not been told of.
     pending: VecDeque<Item>,
+    /// The paths of `pending`, so that one path is not made twice before the target is told of it: two
+    /// entries of one path would be one in the page the target reads.
+    waiting: HashSet<String>,
+    /// The folders the target is told of or will be, so that a file is never told before the folders it is in.
+    folders: HashSet<String>,
     /// The files of the page told last, by their path, and whether each was opened.
     page: HashMap<String, (Arc<Stream>, bool)>,
     /// How many files were made, to name their parts.
@@ -92,6 +101,8 @@ impl Tree {
             store,
             state: Mutex::new(State {
                 pending: VecDeque::new(),
+                waiting: HashSet::new(),
+                folders: HashSet::new(),
                 page: HashMap::new(),
                 made: 0,
                 unfinished: Vec::new(),
@@ -121,15 +132,28 @@ impl Tree {
         self.link.unread()
     }
 
+    /// How many entries the source made that the target has not been told of: what the source's next
+    /// entry waits for while it is [`MOST_PENDING`] or more.
+    #[must_use]
+    pub fn pending(&self) -> usize {
+        lock(&self.state).pending.len()
+    }
+
+    /// Whether the folder is still being built: the source may make entries, and what is made is told.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        let state = lock(&self.state);
+        !state.discarded && matches!(state.end, End::Open)
+    }
+
     /// The source made the folder `parts`.
     pub(super) fn add_folder(&self, parts: &[String]) -> bool {
-        self.add(parts.join("/"), What::Folder).is_some()
+        self.add(parts, What::Folder).is_some()
     }
 
     /// The source made the link `parts`, which points at `target`.
     pub(super) fn add_link(&self, parts: &[String], target: &str) -> bool {
-        self.add(parts.join("/"), What::Link(target.to_owned()))
-            .is_some()
+        self.add(parts, What::Link(target.to_owned())).is_some()
     }
 
     /// The source made the file `parts`: the stream it is read as it is written by, `None` where the
@@ -138,6 +162,10 @@ impl Tree {
         let (stream, path) = {
             let mut state = lock(&self.state);
             if state.discarded || !matches!(state.end, End::Open) {
+                return None;
+            }
+            let path = parts.join("/");
+            if state.waiting.contains(&path) || state.page.contains_key(&path) {
                 return None;
             }
             let part = self.store.join(format!("f{}", state.made));
@@ -150,18 +178,44 @@ impl Tree {
                 state.looked = state.unfinished.len();
             }
             state.unfinished.push(Arc::clone(&stream));
-            (stream, parts.join("/"))
+            (stream, parts)
         };
-        self.add(path, What::File(Arc::clone(&stream)))?;
+        if self.add(path, What::File(Arc::clone(&stream))).is_none() {
+            stream.fail();
+            return None;
+        }
         Some(stream)
     }
 
-    fn add(&self, path: String, what: What) -> Option<()> {
+    /// Tells the target of the entry at `parts`, after the folders it is in that it was not told of.
+    fn add(&self, parts: &[String], what: What) -> Option<()> {
         {
             let mut state = lock(&self.state);
             if state.discarded || !matches!(state.end, End::Open) {
                 return None;
             }
+            let path = parts.join("/");
+            // A folder the target is told of already (a file of it came first) is made, not made twice.
+            if matches!(what, What::Folder) && state.folders.contains(&path) {
+                return Some(());
+            }
+            if state.waiting.contains(&path) || state.page.contains_key(&path) {
+                return None;
+            }
+            for end in 1..parts.len() {
+                let folder = parts[..end].join("/");
+                if state.folders.insert(folder.clone()) {
+                    state.waiting.insert(folder.clone());
+                    state.pending.push_back(Item {
+                        path: folder,
+                        what: What::Folder,
+                    });
+                }
+            }
+            if matches!(what, What::Folder) {
+                state.folders.insert(path.clone());
+            }
+            state.waiting.insert(path.clone());
             state.pending.push_back(Item { path, what });
         }
         self.link.wake_reader();
@@ -170,11 +224,16 @@ impl Tree {
 
     /// The source says the folder is whole, and what it did not send.
     pub(super) fn finish(&self, left: Vec<Left>) {
-        {
+        let unfinished = {
             let mut state = lock(&self.state);
             if matches!(state.end, End::Open) {
                 state.end = End::Finished(left);
             }
+            std::mem::take(&mut state.unfinished)
+        };
+        // A file the source made and never said was whole is not: what waits for it is told it is gone.
+        for stream in unfinished {
+            stream.fail();
         }
         self.link.wake_reader();
     }
@@ -235,6 +294,7 @@ impl Tree {
                 stream.forgo();
             }
         }
+        // What was pending is told by this page or the next, and what the source waits on is lighter.
         // A tree that will not be whole says so at once: what the target takes of a folder that
         // fails is never taken for the folder.
         if matches!(state.end, End::Broken) {
@@ -248,6 +308,7 @@ impl Tree {
             let Some(item) = state.pending.pop_front() else {
                 break;
             };
+            state.waiting.remove(&item.path);
             used += cost(&item.path);
             match item.what {
                 What::Folder => entries.push(Listed {
@@ -283,6 +344,7 @@ impl Tree {
         if entries.is_empty() && !last {
             return Listing::Wait;
         }
+        let popped = !entries.is_empty();
         let left = match &state.end {
             End::Finished(left) if last => {
                 let mut total = 0;
@@ -299,6 +361,11 @@ impl Tree {
             }
             _ => Vec::new(),
         };
+        drop(state);
+        // The source's next entry may have waited for the room this page made.
+        if popped {
+            self.link.wake_writer();
+        }
         Listing::Page(FolderPage {
             entries,
             end: last,
@@ -529,6 +596,68 @@ mod tests {
         assert_eq!(stream.readable(0, 3), Readable::Never);
         assert!(!store.exists());
         assert_eq!(tree.unread(), 0);
+    }
+
+    /// What the source makes is told once and in order: the folders a file is in come before it (a source that
+    /// makes no folder of its own), a folder that was told is not told again, and one path made twice before the
+    /// target was told of it is refused (it would be one entry in the page).
+    #[test]
+    fn a_file_is_told_after_its_folders_and_a_path_is_told_once() {
+        let tree = tree("order");
+        file(&tree, "a/b/c.txt", b"c", true);
+        assert!(tree.add_folder(&["a".to_owned()]), "made again is made");
+        assert!(tree.add_folder(&["d".to_owned()]));
+        assert!(
+            tree.add_file(&["a".to_owned(), "b".to_owned(), "c.txt".to_owned()])
+                .is_none()
+        );
+        assert!(
+            !tree.add_link(&["d".to_owned()], "x"),
+            "a path is told once"
+        );
+        let page = page(tree.list(1 << 19));
+        assert_eq!(
+            paths(&page),
+            [
+                ("folder", "a"),
+                ("folder", "a/b"),
+                ("file", "a/b/c.txt"),
+                ("folder", "d")
+            ]
+        );
+    }
+
+    /// A file the source made and never said was whole is not whole when the source says the folder is: what
+    /// waits for it is told it is gone, and the entries the source makes are bounded by what the target is told.
+    #[test]
+    fn a_file_that_was_never_finished_is_broken_when_the_folder_is_finished() {
+        let tree = tree("unfinished");
+        let never = file(&tree, "never.bin", b"ab", false);
+        let whole = file(&tree, "whole.bin", b"cd", true);
+        tree.finish(Vec::new());
+        assert_eq!(never.readable(0, 100), Readable::Never);
+        assert_eq!(whole.readable(0, 2), Readable::Now);
+        assert_eq!(tree.unread(), 2, "what is not whole is not waited for");
+        assert!(!tree.is_open());
+    }
+
+    /// A file let go of before the source made its part leaves nothing when the part is made after: what the
+    /// source writes for a file nobody reads goes nowhere, whether it writes or pours.
+    #[test]
+    fn the_part_of_a_file_let_go_of_before_it_was_made_is_not_kept() {
+        let tree = tree("late-part");
+        let stream = tree.add_file(&["x.bin".to_owned()]).expect("a stream");
+        stream.forgo();
+        let part = stream.path().expect("a part").to_path_buf();
+        let file = File::options()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&part)
+            .expect("a part");
+        stream.begin(file);
+        assert!(!part.exists());
     }
 
     /// The reader of a tree is told whenever something it waits on happens: an entry made, the folder whole or
