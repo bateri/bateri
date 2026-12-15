@@ -322,14 +322,6 @@ pub(super) enum Source {
 }
 
 impl Source {
-    /// How long the file is.
-    pub(super) fn size(&self) -> u64 {
-        match self {
-            Self::Given(_, source) => source.size,
-            Self::Relayed(stream) => stream.size(),
-        }
-    }
-
     /// Waits for bytes from `at` on: how many can be read now (`0` at the end of the file),
     /// `None` where the transfer was taken back, an error where the file will not come. A file the
     /// person gave is there at once; one another pane's program writes comes as it is written.
@@ -761,7 +753,7 @@ fn run_fetch(
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::native_view) mod tests {
     use super::super::files::{GivenFile, ViewFiles, Watch};
     use super::super::places::Settle;
     use super::*;
@@ -996,6 +988,19 @@ mod tests {
                 Duration::from_secs(20),
             )
         }
+    }
+
+    /// What a server offers a program that runs there, as a pane offers it: its folder, made by the script that makes
+    /// it in `home`, and the way a transfer reaches it, over `served` (the commands run here).
+    pub(in crate::native_view) fn server_offer(
+        home: &Path,
+        token: &str,
+        served: Served,
+    ) -> stage::Offered {
+        fs::create_dir_all(home).expect("a home");
+        let folder =
+            crate::kablo::install::prepare_stage(&Sh(home.to_owned()), token).expect("a folder");
+        stage::Offered::server(&folder, Arc::new(Fixed(served))).expect("an offer")
     }
 
     /// The connection a way reaches the server by.

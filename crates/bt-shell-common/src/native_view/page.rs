@@ -4618,7 +4618,89 @@ return {
         two_programs_cross_a_folder(true);
     }
 
+    /// A folder of **two small files**, one at its top and one in a folder in it, crosses as the
+    /// first builds it: the first is done with all of it before the second has asked for a file.
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_folder_of_small_files_crosses_between_two_real_programs_whole() {
+        two_programs_cross(false, true, false, Order::Together);
+    }
+
+    /// See the test above: the pipes.
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_folder_of_small_files_crosses_between_two_real_programs_through_the_pipes_whole() {
+        two_programs_cross(true, true, false, Order::Together);
+    }
+
+    /// See the test above, where the first is done with the folder before the second asks for it.
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_folder_of_small_files_that_is_built_before_it_is_asked_for_crosses_whole() {
+        two_programs_cross(false, true, false, Order::SourceFirst);
+    }
+
+    /// See the test above: the pipes.
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_folder_of_small_files_that_is_built_before_it_is_asked_for_crosses_whole_through_the_pipes()
+     {
+        two_programs_cross(true, true, false, Order::SourceFirst);
+    }
+
+    /// See the test above, where the second asks for the folder first, as a pane's program does.
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_folder_of_small_files_that_is_asked_for_before_it_is_built_crosses_whole() {
+        two_programs_cross(false, true, false, Order::TargetFirst);
+    }
+
+    /// See the test above: the pipes.
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_folder_of_small_files_that_is_asked_for_before_it_is_built_crosses_whole_through_the_pipes()
+     {
+        two_programs_cross(true, true, false, Order::TargetFirst);
+    }
+
+    /// The second program is one on a server: the files of the folder are poured to it through the connection as they
+    /// come, and a file whose length is not known when the pour begins ends where it does (it ended `gone`).
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_folder_of_small_files_crosses_whole_to_a_program_on_a_server() {
+        two_programs_cross(true, true, true, Order::Together);
+    }
+
+    /// See the test above, where the first is done with the folder before the second asks for it.
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_folder_of_small_files_built_before_it_is_asked_for_crosses_whole_to_a_program_on_a_server()
+    {
+        two_programs_cross(true, true, true, Order::SourceFirst);
+    }
+
+    /// The same of a folder with a file larger than the window, the files after it held until it is read.
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_folder_with_a_large_file_crosses_whole_to_a_program_on_a_server() {
+        two_programs_cross(true, false, true, Order::Together);
+    }
+
+    /// Who of the two programs starts first.
+    #[derive(Debug, Clone, Copy)]
+    enum Order {
+        Together,
+        SourceFirst,
+        TargetFirst,
+    }
+
     fn two_programs_cross_a_folder(offering: bool) {
+        two_programs_cross(offering, false, false, Order::Together);
+    }
+
+    /// `served`: the second program is one on a server (its stages go through a connection). `order`: who starts first. `small`: the tree is two files of a few bytes (`ic.txt`, `alt/alt.txt`), nothing larger than
+    /// the window, no pipe: the folder is whole in the first program before the second reads.
+    fn two_programs_cross(offering: bool, small: bool, served: bool, order: Order) {
         use crate::native_view::{
             Ending, Settle, Tree, ViewFiles, give_up_place, place_relayed_folder,
         };
@@ -4626,7 +4708,7 @@ return {
         use crate::stage::{Offered, prepare_here};
 
         let dir = std::env::temp_dir().join(format!(
-            "bateri-folders-relay-{}-{offering}",
+            "bateri-folders-relay-{}-{offering}-{small}-{served}-{order:?}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -4634,16 +4716,22 @@ return {
         for folder in [&source, &out, &into] {
             std::fs::create_dir_all(folder).expect("a directory");
         }
-        // A file larger than the window, so that the files after it are held until the other has read it.
-        make_source(
-            &source,
-            usize::try_from(crate::native_view::WINDOW).expect("a size") + (1 << 20),
-        );
-        // A pipe of the system is none of what a folder crosses with.
-        let fifo =
-            std::ffi::CString::new(source.join("pipe").to_str().expect("a path")).expect("a name");
-        // SAFETY: a NUL-terminated path that lives through the call.
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        if small {
+            std::fs::create_dir_all(source.join("alt")).expect("a folder");
+            std::fs::write(source.join("ic.txt"), b"ic").expect("a file");
+            std::fs::write(source.join("alt/alt.txt"), b"alt").expect("a file");
+        } else {
+            // A file larger than the window, so that the files after it are held until the other has read it.
+            make_source(
+                &source,
+                usize::try_from(crate::native_view::WINDOW).expect("a size") + (1 << 20),
+            );
+            // A pipe of the system is none of what a folder crosses with.
+            let fifo = std::ffi::CString::new(source.join("pipe").to_str().expect("a path"))
+                .expect("a name");
+            // SAFETY: a NUL-terminated path that lives through the call.
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        }
         // What a pane offers its program: a folder of the terminal's on this machine, one for each.
         let offer = |name: &str, token: &str| {
             let folder = prepare_here(&dir.join(name), token)
@@ -4654,7 +4742,35 @@ return {
                 .expect("a folder");
             Offered::here(&folder).expect("an offer")
         };
-        let (src_offer, tgt_offer) = (offer("home-src", "c148d55c"), offer("home-tgt", "c148d55d"));
+        // The second is a program on a server, whose connection is a real kablo that runs the commands here.
+        let here = if served {
+            // Each test its own name, short (a socket's path has a limit): the tests of a run go side by side, and
+            // a ground by a name that is taken is made again, under the feet of the one that has it.
+            let name = format!(
+                "two-srv-{}{}",
+                if small { 's' } else { 'l' },
+                match order {
+                    Order::Together => 't',
+                    Order::SourceFirst => 's',
+                    Order::TargetFirst => 'f',
+                }
+            );
+            let Some(here) = crate::kablo::local::tests::Here::new(&name) else {
+                return;
+            };
+            Some(here)
+        } else {
+            None
+        };
+        let src_offer = offer("home-src", "c148d55c");
+        let tgt_offer = match &here {
+            Some(here) => crate::native_view::transfers::tests::server_offer(
+                &dir.join("home-tgt"),
+                "c148d55d",
+                here.served(),
+            ),
+            None => offer("home-tgt", "c148d55d"),
+        };
         let session_of = |offered: &Offered| {
             let stage = offering.then(|| offered.dir.clone());
             demopen_session_offering("--files", Arc::new(crate::child::SilentWake), stage)
@@ -4708,49 +4824,77 @@ return {
         // The whole folder crosses.
         let store = dir.join("store-one");
         let (place, handle, kept) = cross("photos", &store);
-        let sent = src.call(
-            "send_folder",
-            &format!(
-                r#"{{"handle":"{}","from":"{}"}}"#,
-                place.handle,
-                source.display()
-            ),
+        let send = format!(
+            r#"{{"handle":"{}","from":"{}"}}"#,
+            place.handle,
+            source.display()
         );
-        let received = tgt.call(
-            "receive_folder",
-            &format!(
-                r#"{{"handle":"{handle}","to":"{}"}}"#,
-                into.join("photos").display()
-            ),
+        let receive = format!(
+            r#"{{"handle":"{handle}","to":"{}"}}"#,
+            into.join("photos").display()
         );
-        let got = tgt.answer_between(received, &mut src);
-        assert!(
-            got.contains(r#""files":5"#) && got.contains(r#""links":2"#),
-            "{got}"
-        );
-        assert!(
-            got.contains(r#""path":"pipe""#) && got.contains(r#""reason":"Special""#),
-            "what the first could not send is said to be left out: {got}"
-        );
-        let said = src.answer_between(sent, &mut tgt);
-        assert!(
-            said.contains(r#""files":5"#) && said.contains(r#""left_out":1"#),
-            "{said}"
-        );
+        let (got, said) = match order {
+            Order::Together => {
+                let sent = src.call("send_folder", &send);
+                let received = tgt.call("receive_folder", &receive);
+                let got = tgt.answer_between(received, &mut src);
+                (got, src.answer_between(sent, &mut tgt))
+            }
+            Order::SourceFirst => {
+                // The first is done with the folder before the second asks for anything of it.
+                let sent = src.call("send_folder", &send);
+                let said = src.answer(sent);
+                let received = tgt.call("receive_folder", &receive);
+                (tgt.answer_between(received, &mut src), said)
+            }
+            Order::TargetFirst => {
+                // The second asks first (as a pane's program does: the first is told to build the
+                // folder when the second lists it) and waits for the first entry.
+                let received = tgt.call("receive_folder", &receive);
+                tgt.until("the second to ask for a page", |tgt| tgt.listed >= 1);
+                let sent = src.call("send_folder", &send);
+                let got = tgt.answer_between(received, &mut src);
+                (got, src.answer_between(sent, &mut tgt))
+            }
+        };
+        if small {
+            assert!(
+                got.contains(r#""files":2"#) && !got.contains("left_out\":[{"),
+                "{got}"
+            );
+        } else {
+            assert!(
+                got.contains(r#""files":5"#) && got.contains(r#""links":2"#),
+                "{got}"
+            );
+            assert!(
+                got.contains(r#""path":"pipe""#) && got.contains(r#""reason":"Special""#),
+                "what the first could not send is said to be left out: {got}"
+            );
+            assert!(
+                said.contains(r#""files":5"#) && said.contains(r#""left_out":1"#),
+                "{said}"
+            );
+        }
         assert_eq!(
             kept.recv_timeout(std::time::Duration::from_secs(10))
                 .expect("the promise ended"),
             Ending::Done
         );
-        std::fs::remove_file(source.join("pipe")).expect("the pipe");
+        if !small {
+            std::fs::remove_file(source.join("pipe")).expect("the pipe");
+        }
         assert_eq!(tree_of(&into.join("photos")), tree_of(&source));
+        let opened = if small { 2 } else { 5 };
         assert!(
-            tgt.listed >= 1 && tgt.opened == 5,
+            tgt.listed >= 1 && tgt.opened == opened,
             "{} {}",
             tgt.listed,
             tgt.opened
         );
-        if offering {
+        if small {
+            // Nothing is asserted of how the bytes crossed: the folder is whole, which is the point.
+        } else if offering {
             assert_eq!(
                 src.in_the_stream + tgt.read,
                 0,
@@ -4778,6 +4922,12 @@ return {
             tgt.pump();
             tgt_files.rows() == 0 && !store.exists()
         });
+        if small {
+            src_session.shutdown();
+            tgt_session.shutdown();
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
 
         // The folder is given up in the middle (the person stops it): both programs end, nothing is left.
         let many = dir.join("many");

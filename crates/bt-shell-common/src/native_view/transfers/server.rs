@@ -281,9 +281,10 @@ pub(super) fn run_stage(
         return Some(Err(StageError::Io));
     };
     let mut buffer = vec![0u8; PIECE];
-    let size = source.size();
     let mut at = offset;
-    while at < size {
+    // The file ends where nothing more is ready, as it does for a pipe of this Mac's: one that another
+    // pane's program is writing has no length until it is whole (`size` is then not a number to stop at).
+    loop {
         if cancel.load(Ordering::Acquire) {
             return None;
         }
@@ -291,7 +292,10 @@ pub(super) fn run_stage(
             Ok(ready) => ready,
             Err(error) => return Some(Err(error)),
         };
-        let wanted = usize::try_from(ready.min(size - at)).map_or(PIECE, |left| left.min(PIECE));
+        if ready == 0 {
+            break;
+        }
+        let wanted = usize::try_from(ready).map_or(PIECE, |left| left.min(PIECE));
         let read = match source.read_at(&mut buffer[..wanted], at) {
             // A file that ends sooner than it said has changed.
             Ok(0) => return Some(Err(StageError::Gone)),
@@ -316,7 +320,7 @@ pub(super) fn run_stage(
     drop(input);
     let code = remote.exited(TAIL, waits.look_again, cancel)?;
     Some(match code {
-        Some(0) => Ok(size),
+        Some(0) => Ok(at),
         other => Err(lost(other).stage()),
     })
 }
@@ -622,6 +626,62 @@ mod tests {
         let second = super::super::tests::read_pipe(path);
         assert_eq!(rig.next(), Told::Staged(2, Ok(file.len() as u64)));
         assert!(second.join().expect("the program") == file[100_000..]);
+    }
+
+    /// A file of a folder another pane's program is sending has no length until it is whole: it is
+    /// poured through the connection as it comes and ends where it does, whether it is a few bytes
+    /// that are whole a moment after they came or more than a piece that is still being written
+    /// when the pour begins (it was `gone`, the end of the file read as a file that is short).
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_file_of_unknown_length_that_is_being_written_is_poured_through_the_connection_to_its_end()
+    {
+        use std::os::unix::fs::FileExt as _;
+        use std::sync::Arc;
+
+        use crate::native_view::{Link, Stream};
+
+        let rig = Rig::server("server-unknown-length", Waits::default());
+        for (at, file) in [bytes(2), bytes(300_017)].into_iter().enumerate() {
+            let part = rig.home.join(format!("relayed-{at}.part"));
+            let stream = Stream::of_unknown_size(part.clone(), Link::new());
+            let handle = format!("{at}").repeat(32);
+            rig.files.keep_relayed(&handle, Arc::clone(&stream));
+            let transfer = u32::try_from(at).expect("a small number") + 1;
+            rig.files.stage(transfer, &handle, 0, PIPE);
+            let writing = fs::File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&part)
+                .expect("a part");
+            stream.begin(writing.try_clone().expect("a descriptor"));
+            let first = file.len().min(100_000);
+            writing.write_all_at(&file[..first], 0).expect("written");
+            stream.advance(first as u64);
+            assert_eq!(rig.next(), Told::PipeReady(transfer));
+            let program = read_pipe(rig.pipe());
+            // The rest comes while the program reads, and the end after it.
+            std::thread::sleep(Duration::from_millis(100));
+            writing
+                .write_all_at(&file[first..], first as u64)
+                .expect("written");
+            stream.advance(file.len() as u64);
+            std::thread::sleep(Duration::from_millis(100));
+            stream.finish_sized(file.len() as u64);
+            assert_eq!(
+                rig.next(),
+                Told::Staged(transfer, Ok(file.len() as u64)),
+                "file {at}"
+            );
+            assert!(
+                program.join().expect("the program") == file,
+                "the same bytes of file {at}"
+            );
+            wait_until("the transfer to be over", || {
+                rig.files.open_transfers() == 0
+            });
+        }
     }
 
     #[test]
