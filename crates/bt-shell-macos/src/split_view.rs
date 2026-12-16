@@ -105,7 +105,8 @@ use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize, NSTimer};
 use objc2_quartz_core::CACurrentMediaTime;
 
 use crate::card::{self, Change, GAP_PT};
-use crate::pane::TerminalPane;
+use crate::pane::{BodyPicture, TerminalPane};
+use crate::pencere_view::Own;
 use crate::sheets::{self, OwnerSlot};
 use crate::split::{
     self, Axis, Direction, Divider, Placement, Rect, Removal, Role, Room, Size, Spacing, Tree,
@@ -129,6 +130,16 @@ const GRIP_PT: f64 = 5.0;
 /// The id a split that has not happened yet gives the pane it would add: only
 /// the arithmetic of the split limit sees it ([`SplitView::halves`]).
 const HYPOTHETICAL: u64 = u64::MAX;
+
+/// A theme's ground (`0xRRGGBB`) as the sRGB components a fill takes.
+fn ground_rgb(background: u32) -> [f64; 3] {
+    [
+        (background >> 16) & 0xff,
+        (background >> 8) & 0xff,
+        background & 0xff,
+    ]
+    .map(|byte| f64::from(byte) / 255.0)
+}
 
 /// The space the tree is laid out with in `style`, however many panes it
 /// has: under [`SplitStyle::Cards`] the card gap between and around — a tab's
@@ -1563,9 +1574,10 @@ impl SplitView {
     }
 
     /// A picture of what stands in `outline` (this view's space) of panes `leaves`, as it
-    /// stands now: the panes' ground, each pane's picture (`TerminalPane::snapshot`, the
-    /// terminal drawn off screen) and each header as AppKit draws it, where they stand. A
-    /// floating card whole, or one flat pane under its header.
+    /// stands now: the panes' ground, each pane's picture ([`SplitView::pane_picture`]: the
+    /// terminal drawn off screen, a page laid out for its room, a web view's own) and each
+    /// header as AppKit draws it, where they stand. A floating card whole, or one flat pane
+    /// under its header.
     fn picture(&self, leaves: &[u64], outline: Rect) -> Option<Retained<NSImage>> {
         let iv = self.ivars();
         let theme = iv.ring_theme.get()?;
@@ -1575,12 +1587,7 @@ impl SplitView {
             pieces.extend(self.pane_picture(*id, scale));
             pieces.extend(self.head_picture(*id));
         }
-        let [r, g, b] = [
-            (theme.background >> 16) & 0xff,
-            (theme.background >> 8) & 0xff,
-            theme.background & 0xff,
-        ]
-        .map(|byte| f64::from(byte) / 255.0);
+        let [r, g, b] = ground_rgb(theme.background);
         let origin = NSPoint::new(outline.x, outline.y);
         let draw = RcBlock::new(move |bounds: NSRect| -> objc2::runtime::Bool {
             NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0).setFill();
@@ -1600,17 +1607,52 @@ impl SplitView {
         ))
     }
 
-    /// Pane `id`'s picture as it stands now and its frame: the terminal drawn off screen at its
-    /// own size. The pane lets go of what the picture took.
+    /// Pane `id`'s picture as it stands now and its frame, for a motion or a card's picture: what
+    /// the pane shows in its own room ([`TerminalPane::motion_picture`]). A terminal is drawn off
+    /// screen at its own size; a page of the kit is laid out for that size and drawn at one pixel
+    /// to a pixel — never the page's last frame stretched to it; a web view is its own picture at
+    /// the size it had, pinned to the top left corner over the ground
+    /// ([`SplitView::pinned_picture`]). The pane lets go of what the picture took.
     fn pane_picture(&self, id: u64, scale: f64) -> Option<(NSRect, Retained<NSImage>)> {
         let view = self.pane(id)?;
         let at = view.frame();
-        let still = view.snapshot((at.size.width, at.size.height), scale);
+        let body = view.motion_picture((at.size.width, at.size.height), scale);
         view.release_snapshot();
-        let still = still?;
-        Some((
-            at,
-            NSImage::initWithCGImage_size(NSImage::alloc(), &still, at.size),
+        let image = match body? {
+            BodyPicture::Whole(still) => {
+                NSImage::initWithCGImage_size(NSImage::alloc(), &still, at.size)
+            }
+            BodyPicture::Pinned(own) => self.pinned_picture(at.size, own)?,
+        };
+        Some((at, image))
+    }
+
+    /// The picture of a pane that shows a web view, `size` points: the pane's ground and, over it,
+    /// the view's own picture at the size the view had, at the top left corner, the corner a view
+    /// is laid out from. It is never scaled to `size`: a room larger than the picture shows the
+    /// ground beyond it (the view fills it once the motion is over), a smaller one cuts it. Only
+    /// the ground when the view has no picture yet.
+    fn pinned_picture(&self, size: NSSize, own: Option<Own>) -> Option<Retained<NSImage>> {
+        let theme = self.ivars().ring_theme.get()?;
+        let [r, g, b] = ground_rgb(theme.background);
+        let view = own.map(|own| {
+            let [x, y, width, height] = own.placed();
+            let at = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
+            (
+                NSImage::initWithCGImage_size(NSImage::alloc(), &own.image, at.size),
+                at,
+            )
+        });
+        let draw = RcBlock::new(move |bounds: NSRect| -> objc2::runtime::Bool {
+            NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0).setFill();
+            NSBezierPath::fillRect(bounds);
+            if let Some((image, at)) = &view {
+                image.drawInRect(*at);
+            }
+            objc2::runtime::Bool::YES
+        });
+        Some(NSImage::imageWithSize_flipped_drawingHandler(
+            size, true, &draw,
         ))
     }
 
@@ -2249,6 +2291,7 @@ impl SplitView {
                 frame: outline,
                 image: self.picture(&leaves, outline)?,
             },
+            body_hold: Hold::BottomLeft,
             head: None,
             tools: None,
         })
@@ -2271,9 +2314,11 @@ impl SplitView {
             frame: rect(at),
             image,
         };
+        let body_hold = self.pane(only)?.body_hold();
         let Some((head_at, head_image)) = self.head_picture(only) else {
             return Some(ZoomParts {
                 body,
+                body_hold,
                 head: None,
                 tools: None,
             });
@@ -2308,6 +2353,7 @@ impl SplitView {
         });
         Some(ZoomParts {
             body,
+            body_hold,
             head: Some(Still {
                 frame: rect(head_at),
                 image: head_image,
@@ -2422,7 +2468,7 @@ impl SplitView {
             }
         }
         for (still, hold) in [
-            (Some(&own.body), Hold::BottomLeft),
+            (Some(&own.body), own.body_hold),
             (own.head.as_ref(), Hold::TopLeft),
             (own.tools.as_ref(), Hold::TopRight),
         ] {
@@ -2551,6 +2597,11 @@ impl SplitView {
             }
         }
         iv.focus_ring.setAlphaValue(1.0);
+        // The web views of the panes show at the sizes they have: their pictures for the next
+        // motion are taken of that, not of what they were when this one began.
+        for pane in self.panes() {
+            pane.keep_view_picture();
+        }
         debug_assert!(motion.round <= iv.zoom_round.get());
     }
 
@@ -2880,7 +2931,7 @@ impl SplitView {
                     let edges = Stage::new(mtm, full);
                     put(&edges);
                     for (still, hold) in [
-                        (Some(&own.body), Hold::BottomLeft),
+                        (Some(&own.body), own.body_hold),
                         (own.head.as_ref(), Hold::TopLeft),
                         (own.tools.as_ref(), Hold::TopRight),
                     ] {
@@ -4432,6 +4483,9 @@ pub(crate) struct ZoomStart {
 /// edges move ([`Hold`]).
 struct ZoomParts {
     body: Still,
+    /// The corner the body holds to while the edges move: a terminal's foot, or the top left of
+    /// a program's view ([`TerminalPane::body_hold`]); a card of several panes, its foot.
+    body_hold: Hold,
     head: Option<Still>,
     tools: Option<Still>,
 }
@@ -4911,6 +4965,35 @@ mod tests {
         let at = source.find(name).expect(name);
         let end = source[at..].find("\n    }\n").expect("its end");
         &source[at..at + end]
+    }
+
+    /// A motion's picture of a pane is what the pane shows in its own room
+    /// (`TerminalPane::motion_picture`), not the card's picture (`TerminalPane::snapshot`, which
+    /// scales the last frame to a tile), and the body holds to the corner its pane is laid out
+    /// from: the pane's own, wherever the picture is played from.
+    #[test]
+    fn a_motions_picture_of_a_pane_is_not_the_cards_and_its_body_holds_the_panes_corner() {
+        let picture = body_of("fn pane_picture(");
+        assert!(picture.contains("view.motion_picture("), "{picture}");
+        assert!(!picture.contains("view.snapshot("), "{picture}");
+        assert!(picture.contains("BodyPicture::Pinned(own) => self.pinned_picture("));
+        // The pane's hold is read where the picture is taken, once, and both plays use it.
+        assert!(body_of("fn single_parts(").contains(".body_hold()"));
+        let source = include_str!("split_view.rs");
+        let source = &source[..source.find("#[cfg(test)]").expect("the tests")];
+        assert_eq!(
+            source.matches("(Some(&own.body), own.body_hold),").count(),
+            2
+        );
+        assert_eq!(
+            source.matches("Hold::BottomLeft").count(),
+            1,
+            "a card of panes"
+        );
+        // A web view's picture never takes the card's, which is cut and scaled to a tile.
+        assert!(!body_of("fn pinned_picture(").contains("snapshot("));
+        // And the next motion's is taken of the view as it stands when this one ends.
+        assert!(body_of("pub(crate) fn zoom_ends(").contains("pane.keep_view_picture()"));
     }
 
     #[test]

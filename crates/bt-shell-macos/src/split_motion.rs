@@ -4,8 +4,8 @@
 //! **What is a picture and what is live.** The panes whose frames change play on pictures, on
 //! the stages of [`crate::zoom_motion`]: the layout changes once and a program is resized once,
 //! and what the eye follows is the pane's picture seen through edges that move, its body held
-//! to the bottom left corner, its header to the top edge, its tools to the top right corner
-//! ([`crate::zoom_motion::Hold`]). Nothing is stretched. A pane that shrinks shows what it
+//! to the bottom left corner (a program's view: the top left), its header to the top edge, its
+//! tools to the top right corner ([`crate::zoom_motion::Hold`]). Nothing is stretched. A pane that shrinks shows what it
 //! showed (a picture of the place it leaves), one that grows shows what it will (a picture of
 //! the place it takes), and the live views wait unseen under the pictures. **The pane that
 //! opens is live**: its views — the pane, its header and the focus frame — stay where they

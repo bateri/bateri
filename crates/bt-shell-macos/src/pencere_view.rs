@@ -120,6 +120,7 @@ use objc2_web_kit::{WKMediaCaptureType, WKPermissionDecision};
 use crate::child;
 use crate::pane::TerminalPane;
 
+pub(crate) use still::Own;
 pub(crate) use wait::Waits;
 
 /// The byte a terminal writes for ⌃C: what the tty turns into the interrupt.
@@ -576,6 +577,7 @@ define_class!(
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
             still::first(web_view, self.mtm(), &self.ivars().shot);
+            still::ask_own(web_view, self.mtm(), &self.ivars().shot, Instant::now());
         }
 
         /// The web content process died: the view is closed now, and the program is told its view
@@ -1056,6 +1058,24 @@ impl ViewHost {
     /// The card is done with the pictures: the last one is let go.
     pub(crate) fn release_still(&self) {
         still::Still::release(&self.shot);
+    }
+
+    /// The picture of the view for a motion that plays while the pane changes size: the whole
+    /// view as it was last taken, at the size it had ([`still::Own`]), to be drawn as it is at the
+    /// pane's top left corner over the pane's ground — never scaled to the pane's new room — and
+    /// a request for the next one. `None` until the first has come, and then the motion shows the
+    /// ground. The card's letting go of its pictures does not take it.
+    pub(crate) fn own_still(&self) -> Option<still::Own> {
+        let own = still::Still::own(&self.shot);
+        self.keep_own_still();
+        own
+    }
+
+    /// Asks for the view's whole picture again, when none is on its way: a motion has ended and
+    /// the view has the size it will have and has painted it, so the next motion plays the view
+    /// as it is now and not as it was when the last one began.
+    pub(crate) fn keep_own_still(&self) {
+        still::ask_own(&self.web, self.web.mtm(), &self.shot, Instant::now());
     }
 
     /// Asks the web view for its page as a picture of the tile's size, cropped to the

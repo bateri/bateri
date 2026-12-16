@@ -13,12 +13,20 @@
 //! is also what a reading of a page that is not seen does (`PageHandle::lay_out_unseen`) — and
 //! the renderer's text atlas, which a list names glyphs of.
 //!
+//! **A motion's picture of a pane** is the same laid-out page ([`motion_picture_of`]): the split,
+//! the close and Zoom Pane play pictures of the panes while the panes' own frames wait, and a pane
+//! that grows has a surface of the size it will have before any frame of that size was drawn. The
+//! page is laid out once for that size and drawn at one pixel to a pixel; the list of the last frame
+//! is used only when it was built for exactly that size, and never stretched to another (that is the
+//! card's picture, which a tile shrinks anyway).
+//!
 //! The one thing it gives the link: when the text atlas filled and was cleared while the list was
 //! built, the list the link kept from the last frame names glyphs that are no longer where it says,
 //! so that list is replaced by this one, which is right (and kept only if there was one).
 
 use bt_core::LinearRgba;
 
+use super::still::PageStills;
 use super::{Core, DisplayLink, Shot, Snapshot};
 use crate::Renderer;
 use crate::renderer::shrink::Chain;
@@ -54,6 +62,33 @@ pub(super) fn picture_of(
     Some((still, flushed.then_some(list)))
 }
 
+/// What a motion plays of a pane that shows a page, as a picture of `size` pixels, one picture
+/// pixel to a page pixel: the list of the page's last frame when that frame was built for a
+/// surface of exactly this size (what a pane that shrinks showed, and a pane that stays), and
+/// otherwise the page laid out once for it (what a pane that grows, or changes its shape, will
+/// show). The last list is never stretched to another size: the pane's grid and its page are
+/// laid out from the top left, and a list built for a smaller room blown up to a larger one shows
+/// the page's marks and text at the wrong size, and one cut to another shape loses its top.
+///
+/// The list the link kept comes back too when the text atlas was cleared on the way, as
+/// [`picture_of`]'s does.
+pub(super) fn motion_picture_of(
+    stills: &PageStills,
+    renderer: &Renderer,
+    chain: &mut Option<Chain>,
+    page: &mut dyn UiPage,
+    cx: &UiContext<'_>,
+    clear: LinearRgba,
+) -> Option<(Snapshot, Option<UiList>)> {
+    let size = cx.size_px;
+    if stills.drawn_at(size) {
+        return stills
+            .snapshot(renderer, chain, size)
+            .map(|still| (still, None));
+    }
+    picture_of(renderer, chain, page, cx, clear, size)
+}
+
 impl Core {
     /// The shown page as it is now at `now` (the pacer's clock), as a `tile`-sized picture: `None`
     /// when no page is shown, the surface has no size, the tile is empty, the page is being built
@@ -63,6 +98,40 @@ impl Core {
             return None;
         }
         let size_px = self.surface.size().filter(|(w, h)| *w > 0 && *h > 0)?;
+        self.page_picture(shot, size_px, now, |renderer, chain, page, cx, clear| {
+            picture_of(renderer, chain, page, cx, clear, tile)
+        })
+    }
+
+    /// The page for a motion that plays a picture of the pane at `size` pixels: see
+    /// [`motion_picture_of`]. `None` when no page is shown, `size` is empty, the page is being
+    /// built (a call from inside its own build) or the GPU said no — never the terminal under the
+    /// page, never the last list stretched.
+    fn snapshot_page_sized(&self, shot: &mut Shot, size: (u32, u32), now: f64) -> Option<Snapshot> {
+        if size.0 == 0 || size.1 == 0 {
+            return None;
+        }
+        self.page_picture(shot, size, now, |renderer, chain, page, cx, clear| {
+            motion_picture_of(&self.page_still, renderer, chain, page, cx, clear)
+        })
+    }
+
+    /// A picture of the shown page made by `make` in a context of `size_px` pixels at `now`, and
+    /// the list the link kept replaced by the one `make` returns when the text atlas was cleared
+    /// on the way.
+    fn page_picture(
+        &self,
+        shot: &mut Shot,
+        size_px: (u32, u32),
+        now: f64,
+        make: impl FnOnce(
+            &Renderer,
+            &mut Option<Chain>,
+            &mut dyn UiPage,
+            &UiContext<'_>,
+            LinearRgba,
+        ) -> Option<(Snapshot, Option<UiList>)>,
+    ) -> Option<Snapshot> {
         let theme = self.session.theme();
         let cx = UiContext {
             renderer: &self.renderer,
@@ -77,14 +146,7 @@ impl Core {
         let (still, replaced) = {
             let mut slot = self.page.try_borrow_mut().ok()?;
             let page = slot.as_mut()?;
-            picture_of(
-                &self.renderer,
-                shot.chain_mut(),
-                page.as_mut(),
-                &cx,
-                clear,
-                tile,
-            )?
+            make(&self.renderer, shot.chain_mut(), page.as_mut(), &cx, clear)?
         };
         if let Some(list) = replaced
             && self.page_still.held()
@@ -126,6 +188,25 @@ impl DisplayLink {
         now: f64,
     ) -> Option<Snapshot> {
         self.core.snapshot_page(shot, tile, fresh, now)
+    }
+
+    /// The page the pane shows, for a motion that plays a picture of the pane at `size` pixels
+    /// (the room the pane has, or is about to have): `size` pixels across and high, one to a page
+    /// pixel. What the pane showed when its last frame was built for exactly that room, and
+    /// otherwise the page laid out once for it at `now` on the frames' clock — never the last
+    /// frame stretched to another room (which [`DisplayLink::snapshot`], the card's picture, does
+    /// on purpose: a card's tile is smaller than the pane).
+    ///
+    /// Not a frame, as [`DisplayLink::snapshot_page`] is not. `None` when no page is shown, `size`
+    /// is empty, the page is being built or the GPU said no: a motion with no picture does not
+    /// play, and the terminal under the page is not a picture of it. Main thread, like the link.
+    pub fn snapshot_page_sized(
+        &self,
+        shot: &mut Shot,
+        size: (u32, u32),
+        now: f64,
+    ) -> Option<Snapshot> {
+        self.core.snapshot_page_sized(shot, size, now)
     }
 }
 
@@ -227,6 +308,159 @@ mod tests {
             !renderer.poll(|_| ()),
             "a page's picture left a frame in flight"
         );
+    }
+
+    /// A page whose layout depends on the room it has: a mark of its own size in the top left
+    /// corner and one in the bottom right corner, wherever that is.
+    struct Cornered {
+        built: usize,
+    }
+
+    impl UiPage for Cornered {
+        fn build(&mut self, cx: &UiContext<'_>) -> UiList {
+            self.built += 1;
+            let (width, height) = (cx.size_px.0 as f32, cx.size_px.1 as f32);
+            let mut list = UiList::new();
+            list.quad(UiQuad::new(UiRect::new(0.0, 0.0, 20.0, 20.0)).fill(tint(WHITE, 1.0)));
+            list.quad(
+                UiQuad::new(UiRect::new(width - 10.0, height - 10.0, 10.0, 10.0))
+                    .fill(tint(WHITE, 1.0)),
+            );
+            list
+        }
+    }
+
+    fn sized<'a>(renderer: &'a Renderer, theme: &'a Theme, size: (u32, u32)) -> UiContext<'a> {
+        UiContext {
+            size_px: size,
+            ..context(renderer, theme)
+        }
+    }
+
+    /// What the page's last frame kept, for a surface of `size`.
+    fn kept(renderer: &Renderer, theme: &Theme, size: (u32, u32)) -> PageStills {
+        let stills = PageStills::default();
+        let list = Cornered { built: 0 }.build(&sized(renderer, theme, size));
+        stills.drew(list, size, theme.background_linear());
+        stills
+    }
+
+    /// A pane that grows or changes its shape plays the page laid out for the room it will have,
+    /// at one pixel to a pixel — the same picture the page's own layout there makes — and not the
+    /// list of its last frame blown up to fill the tile (marks twice their size) or cut to its
+    /// bottom half.
+    #[test]
+    fn a_page_in_a_motion_is_laid_out_for_the_size_it_is_pictured_at() {
+        let renderer = Renderer::new();
+        let theme = Theme::BATERI;
+        let clear = theme.background_linear();
+        let stills = kept(&renderer, &theme, (64, 64));
+        let mut chain = None;
+        let counts = (
+            renderer.frames(),
+            renderer.last_bg_count(),
+            renderer.last_glyph_count(),
+        );
+        for size in [(128, 128), (128, 64), (48, 96)] {
+            let mut page = Cornered { built: 0 };
+            let (still, replaced) = motion_picture_of(
+                &stills,
+                &renderer,
+                &mut chain,
+                &mut page,
+                &sized(&renderer, &theme, size),
+                clear,
+            )
+            .expect("a picture");
+            assert!(replaced.is_none());
+            assert_eq!((still.width, still.height), size);
+            let mut again = Cornered { built: 0 };
+            let laid_out = picture_of(
+                &renderer,
+                &mut chain,
+                &mut again,
+                &sized(&renderer, &theme, size),
+                clear,
+                size,
+            )
+            .expect("the page laid out there")
+            .0;
+            assert!(
+                still.rgba == laid_out.rgba,
+                "the picture at {size:?} is not the page laid out there"
+            );
+            assert_eq!(page.built, 1, "the page was laid out once");
+            // The mark at the top left is its own size, not the last frame's blown up.
+            assert!(white_at(&still, 10, 10));
+            assert!(!white_at(&still, 30, 10), "the page's mark was scaled");
+            assert!(white_at(&still, size.0 as usize - 5, size.1 as usize - 5));
+        }
+        assert_eq!(
+            counts,
+            (
+                renderer.frames(),
+                renderer.last_bg_count(),
+                renderer.last_glyph_count()
+            ),
+            "a motion's picture moved the frame counters"
+        );
+        assert!(
+            !renderer.poll(|_| ()),
+            "a motion's picture left a frame in flight"
+        );
+        assert!(
+            stills.drawn_at((64, 64)),
+            "a motion's picture changed the list the link kept"
+        );
+    }
+
+    /// A pane that shrinks, or stays, shows what it showed: the last frame's list, which is the
+    /// page at that size already, and the page is not laid out again for it.
+    #[test]
+    fn a_page_in_a_motion_that_keeps_its_size_shows_what_it_showed() {
+        let renderer = Renderer::new();
+        let theme = Theme::BATERI;
+        let clear = theme.background_linear();
+        let stills = kept(&renderer, &theme, (96, 96));
+        let mut chain = None;
+        let mut page = Cornered { built: 0 };
+        let (still, replaced) = motion_picture_of(
+            &stills,
+            &renderer,
+            &mut chain,
+            &mut page,
+            &sized(&renderer, &theme, (96, 96)),
+            clear,
+        )
+        .expect("a picture");
+        assert_eq!(page.built, 0, "what it showed is not laid out again");
+        assert!(replaced.is_none());
+        assert_eq!((still.width, still.height), (96, 96));
+        assert!(white_at(&still, 10, 10));
+        assert!(white_at(&still, 90, 90));
+        assert!(!white_at(&still, 30, 10));
+        assert!(stills.drawn_at((96, 96)));
+    }
+
+    /// A page that has not drawn has no list to show: it is laid out for the room it will have.
+    #[test]
+    fn a_page_that_has_not_drawn_is_laid_out_for_a_motion() {
+        let renderer = Renderer::new();
+        let theme = Theme::BATERI;
+        let stills = PageStills::default();
+        let mut chain = None;
+        let mut page = Cornered { built: 0 };
+        let (still, _) = motion_picture_of(
+            &stills,
+            &renderer,
+            &mut chain,
+            &mut page,
+            &sized(&renderer, &theme, (80, 80)),
+            theme.background_linear(),
+        )
+        .expect("a picture");
+        assert_eq!(page.built, 1);
+        assert!(white_at(&still, 75, 75));
     }
 
     /// The picture is made through the page's list and the renderer's, and through nothing of the

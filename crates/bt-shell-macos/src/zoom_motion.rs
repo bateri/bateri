@@ -13,9 +13,10 @@
 //!
 //! **The growing pane's edges move and what is in it stays.** Its picture is uncovered by a
 //! mask that goes from the place it had to the place it has ([`uncover`]); under the mask its
-//! body holds to the bottom left corner, where a terminal's input is, its header to the top
-//! edge, and the header's tools to the top right corner ([`Hold`]). Nothing is stretched: the
-//! text is its own size from the first frame.
+//! body holds to the bottom left corner, where a terminal's input is — or to the top left one
+//! when it shows a program's view, which is laid out from there — its header to the top edge, and
+//! the header's tools to the top right corner ([`Hold`]). Nothing is stretched: the text is its
+//! own size from the first frame.
 //!
 //! The motion is Core Animation's: it asks no pane for a frame and lays nothing out on the way.
 
@@ -163,15 +164,26 @@ pub(crate) enum Run {
 /// The corner of the growing pane a part of its picture holds to while the pane's edges move.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Hold {
-    /// The body: a terminal's input and its last lines are at its foot.
+    /// The body of a terminal: its input and its last lines are at its foot.
     BottomLeft,
-    /// The header: its mark and title.
+    /// The header: its mark and title; the body of a program's view, which is laid out from its
+    /// top left and keeps its first rows there whatever room it has.
     TopLeft,
     /// The header's tools, which end at the pane's right edge.
     TopRight,
 }
 
 impl Hold {
+    /// The corner the body of a pane holds to: a program's view (a page of the kit, a web view)
+    /// is laid out from the top left, a terminal's text is anchored at its foot.
+    pub(crate) fn of_body(shows_view: bool) -> Hold {
+        if shows_view {
+            Hold::TopLeft
+        } else {
+            Hold::BottomLeft
+        }
+    }
+
     /// How far a part that holds to this corner stands from its place while the pane is at
     /// `small` and its place is in the pane at `big`, in points (x, y; top-down).
     pub(crate) fn shift(self, small: Rect, big: Rect) -> (f64, f64) {
@@ -403,5 +415,19 @@ mod tests {
         for hold in [Hold::BottomLeft, Hold::TopLeft, Hold::TopRight] {
             assert_eq!(hold.shift(big, big), (0.0, 0.0));
         }
+    }
+
+    /// A program's view is laid out from its top left and a terminal's text sits on its foot: the
+    /// body of a pane holds to the corner its content is anchored at.
+    #[test]
+    fn the_body_holds_to_the_corner_its_content_is_laid_out_from() {
+        assert_eq!(Hold::of_body(false), Hold::BottomLeft);
+        assert_eq!(Hold::of_body(true), Hold::TopLeft);
+        // The pane that grows to the whole area from the top right: a page's first rows stay
+        // under the pane's top edge, where a terminal's foot goes with the pane's.
+        let small = Rect::new(504.0, 8.0, 488.0, 288.0);
+        let big = Rect::new(8.0, 8.0, 984.0, 584.0);
+        assert_eq!(Hold::of_body(true).shift(small, big), (496.0, 0.0));
+        assert_eq!(Hold::of_body(false).shift(small, big), (496.0, -296.0));
     }
 }

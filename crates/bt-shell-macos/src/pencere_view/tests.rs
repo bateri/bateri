@@ -1108,6 +1108,77 @@ fn the_card_is_given_the_last_picture_and_one_request_is_in_flight() {
     assert!(ask.is_some());
 }
 
+/// A motion plays the view's own picture and never the card's: the whole view, at the size it had
+/// when it was taken (whatever the pixels the web view gave back), at the top left corner of the
+/// room the pane has. The card letting go of its pictures leaves it, a view that could not be shot
+/// leaves the last one, and it is asked for one at a time.
+#[test]
+fn a_motion_plays_the_views_own_picture_at_its_own_size_in_the_top_left_corner() {
+    use std::time::Instant;
+    let shared = Shared::default();
+    let now = Instant::now();
+    assert!(Still::own(&shared).is_none(), "none has come yet");
+    let first = Still::own_due(&shared, now).expect("the first call asks");
+    assert!(
+        Still::own_due(&shared, now + PATIENCE / 2).is_none(),
+        "one at a time"
+    );
+    // 800 × 450 points, taken at two pixels to the point, plus a wide room for it later: the
+    // picture is as big as the view was, not as big as the pixels or the room.
+    Still::own_answered(&shared, first, (800.0, 450.0), Some(picture_of(1600, 900)));
+    let own = Still::own(&shared).expect("the picture that came");
+    assert_eq!(own.placed(), [0.0, 0.0, 800.0, 450.0]);
+    // The card's pictures let go: the motion's is not the card's.
+    Still::release(&shared);
+    let own = Still::own(&shared).expect("a card letting go leaves it");
+    assert_eq!(own.placed(), [0.0, 0.0, 800.0, 450.0]);
+    // A view that could not be shot leaves the last picture where it was and may be asked again.
+    let second = Still::own_due(&shared, now + PATIENCE).expect("asked again");
+    Still::own_answered(&shared, second, (400.0, 300.0), None);
+    assert_eq!(
+        Still::own(&shared).expect("still the last").placed(),
+        [0.0, 0.0, 800.0, 450.0]
+    );
+    // A newer picture, of the view at another size, takes its place at the size it was taken at.
+    let third = Still::own_due(&shared, now + PATIENCE + PATIENCE / 4).expect("asked again");
+    Still::own_answered(&shared, third, (400.0, 300.0), Some(picture_of(800, 600)));
+    assert_eq!(
+        Still::own(&shared).expect("the newer").placed(),
+        [0.0, 0.0, 400.0, 300.0]
+    );
+}
+
+/// A request that took longer than the patience was asked again; its late answer does not take
+/// the place of the newer picture.
+#[test]
+fn a_late_answer_to_an_older_request_for_the_views_own_picture_is_let_go() {
+    use std::time::Instant;
+    let shared = Shared::default();
+    let now = Instant::now();
+    let old = Still::own_due(&shared, now).expect("asked");
+    let new = Still::own_due(&shared, now + PATIENCE).expect("asked again");
+    Still::own_answered(&shared, new, (400.0, 300.0), Some(picture_of(800, 600)));
+    Still::own_answered(&shared, old, (800.0, 450.0), Some(picture_of(1600, 900)));
+    assert_eq!(
+        Still::own(&shared).expect("the newer").placed(),
+        [0.0, 0.0, 400.0, 300.0]
+    );
+}
+
+/// What to ask the web view for to have its own picture: all of it, as wide in points as it is.
+#[test]
+fn the_views_own_picture_is_all_of_the_view_at_its_own_width() {
+    assert_eq!(
+        still::own_capture((800.0, 450.0)),
+        Some(Capture {
+            rect: [0.0, 0.0, 800.0, 450.0],
+            width: 800.0,
+        })
+    );
+    assert_eq!(still::own_capture((0.0, 450.0)), None);
+    assert_eq!(still::own_capture((800.0, 0.0)), None);
+}
+
 /// The card letting go of its pictures lets go of the last one, and an answer to a request
 /// made before is not kept: the picture of a card that is gone would otherwise stay as long
 /// as the view.

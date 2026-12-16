@@ -29,6 +29,19 @@
 //! (`rect` and `snapshotWidth` of its configuration), so what crosses is the tile's pixels.
 //! The view's area is the whole pane; the header over it is the owner's and not in the
 //! picture.
+//!
+//! **A motion plays another picture: the view's own** ([`Own`]). A split that opens, a pane that
+//! closes and Zoom Pane play pictures of the panes while the panes change size, and a tile's
+//! picture (a crop of the view, cut and scaled to the card) stretched to the pane's room is a
+//! blurred, out-of-shape view. The web view cannot be laid out off screen at another size, and
+//! its picture comes later than the motion starts, so the motion plays the last whole picture it
+//! has, at the size the view had when it was taken, pinned to the top left corner of the room the
+//! pane has (the corner a view is laid out from), over the pane's ground: not scaled to the new
+//! room. It is asked for when the page has loaded and again, one at a time, each time a motion
+//! asks and when a motion ends (the view has its final size and has painted it), so the next one
+//! has the view as it was last seen; the card's letting go of its pictures does not take it. A view
+//! that has none yet shows the ground. The picture is the view's full size and stays as long as
+//! the view does: a web view's pane keeps one whole bitmap of itself.
 
 use std::cell::RefCell;
 use std::ptr::NonNull;
@@ -63,6 +76,35 @@ pub(super) struct Still {
     /// Counts the times the pictures were let go: an answer to an older request than the
     /// last release is not kept.
     generation: u64,
+    /// The last whole picture of the view, for a motion ([`Own`]). Not the card's, so the card
+    /// letting go of its pictures leaves it.
+    own: Option<Own>,
+    /// When the request for the next [`Own`] that has not come back was made.
+    own_asked: Option<Instant>,
+    /// Counts the requests for an [`Own`]: an answer to an older one than the last is not kept
+    /// (a request that took longer than [`PATIENCE`] was asked again, and its late answer would
+    /// otherwise take the place of the newer picture).
+    own_epoch: u64,
+}
+
+/// The whole view as a picture, taken at the size the view had.
+#[derive(Clone)]
+pub(crate) struct Own {
+    /// The view, all of it.
+    pub(crate) image: CFRetained<CGImage>,
+    /// What the picture is in the pane's space, points: the size of the view when it was taken,
+    /// whatever the pixels the web view gave back.
+    pub(crate) size: (f64, f64),
+}
+
+impl Own {
+    /// Where the picture stands in the room of the pane, as x, y, width and height in points
+    /// from the top left corner: at the corner, at its own size. The room's size is not an
+    /// argument on purpose: a picture of the view is never scaled to another room, it is drawn
+    /// as it is and what the room has beyond it is the ground, what it lacks is cut.
+    pub(crate) fn placed(&self) -> [f64; 4] {
+        [0.0, 0.0, self.size.0, self.size.1]
+    }
 }
 
 /// What the host and the request's completion share; the completion is a block the web view
@@ -104,6 +146,46 @@ impl Still {
         let mut still = shared.borrow_mut();
         if still.generation == generation && still.image.is_none() {
             still.image = image;
+        }
+    }
+
+    /// The last whole picture of the view, if one has come.
+    pub(super) fn own(shared: &Shared) -> Option<Own> {
+        shared.borrow().own.clone()
+    }
+
+    /// Whether to ask for a new whole picture now: none is on its way, or the one that was has
+    /// not come in [`PATIENCE`]. Says yes once, with the number of the request, and marks it as
+    /// made.
+    pub(super) fn own_due(shared: &Shared, now: Instant) -> Option<u64> {
+        let mut still = shared.borrow_mut();
+        let due = still
+            .own_asked
+            .is_none_or(|asked| now.saturating_duration_since(asked) >= PATIENCE);
+        if !due {
+            return None;
+        }
+        still.own_asked = Some(now);
+        still.own_epoch += 1;
+        Some(still.own_epoch)
+    }
+
+    /// The request numbered `epoch` for the whole picture came back with `image`, taken of a view
+    /// of `size` points, or with nothing (the last picture stays). An answer to an older request
+    /// than the last is let go.
+    pub(super) fn own_answered(
+        shared: &Shared,
+        epoch: u64,
+        size: (f64, f64),
+        image: Option<CFRetained<CGImage>>,
+    ) {
+        let mut still = shared.borrow_mut();
+        if still.own_epoch != epoch {
+            return;
+        }
+        still.own_asked = None;
+        if let Some(image) = image {
+            still.own = Some(Own { image, size });
         }
     }
 
@@ -167,6 +249,34 @@ pub(super) fn first(web: &WKWebView, mtm: MainThreadMarker, shared: &Shared) {
         },
         move |image| Still::first_came(&shared, generation, image),
     );
+}
+
+/// Asks `web` for the whole view at its own size, for the next motion's picture, unless a request
+/// is on its way ([`Still::own_due`]). The answer comes later, on the main queue, and is kept with
+/// the size the view has now.
+pub(super) fn ask_own(web: &WKWebView, mtm: MainThreadMarker, shared: &Shared, now: Instant) {
+    let Some(epoch) = Still::own_due(shared, now) else {
+        return;
+    };
+    let view = web.bounds().size;
+    let size = (view.width, view.height);
+    let Some(capture) = own_capture(size) else {
+        Still::own_answered(shared, epoch, size, None);
+        return;
+    };
+    let shared = Rc::clone(shared);
+    shoot(web, mtm, capture, move |image| {
+        Still::own_answered(&shared, epoch, size, image);
+    });
+}
+
+/// What to ask a web view of `view` points for its whole picture at its own size, or `None` for
+/// a view with nothing in it.
+pub(super) fn own_capture(view: (f64, f64)) -> Option<Capture> {
+    (view.0 >= 1.0 && view.1 >= 1.0).then_some(Capture {
+        rect: [0.0, 0.0, view.0, view.1],
+        width: view.0,
+    })
 }
 
 /// What to ask the web view for, in points: the part of its page that fills the tile and

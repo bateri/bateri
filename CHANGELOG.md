@@ -27,6 +27,7 @@ of every installed copy. A version without a section is not released.
 
 ### Fixed
 
+- **A program's view keeps its size while a split opens, closes or zooms.** It was stretched or cut off until the motion ended.
 - **A copy made in a program pane can be pasted as many times as you like**, as in Finder. The second paste used to fail with "the terminal refused the file".
 - **The pane you drop a program's files on takes the keyboard**, whether the paths were typed or the files copied, and a pane that could not take what you dropped says so.
 - **Quitting after you dragged files out of a program no longer ends bateri half way.** ⌘Q, Dock ▸ Quit, log out and restart skipped saving the session, and the next start said "was open when bateri quit unexpectedly" for every program.

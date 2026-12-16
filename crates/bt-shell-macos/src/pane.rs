@@ -124,6 +124,7 @@ use crate::upload_card::UploadCard;
 use crate::uploader::{StopSheet, UploadPopover};
 use crate::view::BateriView;
 use crate::zoom::Zoom;
+use crate::zoom_motion::Hold;
 use crate::{Run, Workload};
 use crate::{child, locale};
 use bt_shell_common::child::PaneRuns;
@@ -899,6 +900,15 @@ fn paint_layer(layer: &CAMetalLayer, theme: &Theme) {
     CATransaction::setDisableActions(true);
     layer.setBackgroundColor(Some(&ground));
     CATransaction::commit();
+}
+
+/// A pane's body as a motion plays it ([`TerminalPane::motion_picture`]).
+pub(crate) enum BodyPicture {
+    /// The pane drawn in the room asked for: the picture is the room.
+    Whole(CFRetained<CGImage>),
+    /// A web view: its own picture at the size it had, if one has come, to be drawn as it is at
+    /// the top left corner of the room over the ground — the room is not the picture's size.
+    Pinned(Option<pencere_view::Own>),
 }
 
 /// How the layer fits a picture of another size than its bounds (`contentsGravity`): the old
@@ -3890,6 +3900,10 @@ impl TerminalPane {
     /// The textures stay between two calls (the card asks every half second) until
     /// [`TerminalPane::release_snapshot`].
     ///
+    /// **This is the card's picture**: a page's last frame is scaled to the tile on purpose, as a
+    /// thumbnail. A motion that plays a pane at its own size asks [`TerminalPane::motion_picture`],
+    /// which never scales a page.
+    ///
     /// **A pane that shows a program's view is the view's picture**, not the terminal's under it:
     /// the web view's own, asked for and kept (`pencere_view::still`). The view takes its first
     /// picture when it has loaded, so there is one almost always; for the call or two before
@@ -3914,6 +3928,59 @@ impl TerminalPane {
             (tile(size.0), tile(size.1)),
         )?;
         crate::snapshot::image(&still)
+    }
+
+    /// The pane's body as a picture for a motion that plays while the pane changes size (a split
+    /// that opens or closes, Zoom Pane), for a room `size` points across at `scale` pixels to the
+    /// point: **what the pane shows in that room, never the last picture stretched to it**
+    /// ([`BodyPicture`]). A terminal is [`TerminalPane::snapshot`]'s. A page of the kit is laid out
+    /// once for the room and drawn at one pixel to a pixel — what the pane showed when its last
+    /// frame was built for exactly that room, the page as it will be when the room is another
+    /// (`bt_gpu::DisplayLink::snapshot_page_sized`); the card's picture, which scales the page's
+    /// last frame to a tile on purpose, would blow a small page up or cut a reshaped one. A web
+    /// view cannot be laid out off screen: its own picture, at its own size
+    /// ([`ViewHost::own_still`]). `None` before the pane has been laid out, when
+    /// the page is being built or if the GPU declined: a motion with a picture missing does not
+    /// play, and the terminal under a view is never what the pane shows.
+    ///
+    /// Pulled like [`TerminalPane::snapshot`]: the link is asked for no frame and its damage,
+    /// statistics, clock and counters are not touched. A page of the kit is built for the room
+    /// as it is for a frame, though (and, like the unseen page of a `bateri view` picture, tells
+    /// the pane its outline as a frame does), so the page's own layout is at that room from here
+    /// on: the room it is about to have, which the next frame lays it out at again. Let go of
+    /// with [`TerminalPane::release_snapshot`].
+    pub(crate) fn motion_picture(&self, size: (f64, f64), scale: f64) -> Option<BodyPicture> {
+        if let Some(host) = self.view_host() {
+            return Some(BodyPicture::Pinned(host.own_still()));
+        }
+        let link = self.link()?;
+        if link.shows_page() {
+            let tile = |points: f64| (points * scale).round().max(1.0) as u32;
+            // A still asked for from inside a still gets none rather than a second borrow.
+            let mut shot = self.ivars().shot.try_borrow_mut().ok()?;
+            let still = link.snapshot_page_sized(
+                shot.get_or_insert_with(Shot::default),
+                (tile(size.0), tile(size.1)),
+                frames_clock(),
+            )?;
+            return crate::snapshot::image(&still).map(BodyPicture::Whole);
+        }
+        self.snapshot(size, scale).map(BodyPicture::Whole)
+    }
+
+    /// The corner the pane's body holds to while its edges move ([`Hold`]): a program's view, a
+    /// web view or a page of the kit, is laid out from the top left and keeps its first rows
+    /// there; a terminal's text is anchored at its foot.
+    pub(crate) fn body_hold(&self) -> Hold {
+        Hold::of_body(self.shows_web_view() || self.shows_page())
+    }
+
+    /// A motion has ended: a web view over the pane asks for its picture again, to play in the
+    /// next ([`ViewHost::keep_own_still`]). Nothing for any other pane.
+    pub(crate) fn keep_view_picture(&self) {
+        if let Some(host) = self.view_host() {
+            host.keep_own_still();
+        }
     }
 
     /// Lets go of what [`TerminalPane::snapshot`] kept: its textures and buffers. The next

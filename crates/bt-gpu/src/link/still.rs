@@ -159,6 +159,14 @@ impl PageStills {
         self.drawn.try_borrow().is_ok_and(|drawn| drawn.is_some())
     }
 
+    /// Whether the kept list was built for a surface of exactly `size` pixels: only then is it
+    /// the page as it would be laid out there, and a picture of it needs no scaling.
+    pub(super) fn drawn_at(&self, size: (u32, u32)) -> bool {
+        self.drawn
+            .try_borrow()
+            .is_ok_and(|drawn| drawn.as_ref().is_some_and(|drawn| drawn.size == size))
+    }
+
     /// The kept picture as a `tile`-sized one, through `chain` ([`Renderer::snapshot_ui`]):
     /// reads the list and draws it, changes nothing of it. `None` when the GPU said no.
     pub(super) fn snapshot(
