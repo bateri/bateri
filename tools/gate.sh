@@ -6,8 +6,9 @@
 #                       tests (`kablo/…` → `kablo::`), the shell scripts name the shells', the
 #                       agent's and the remote scripts' tests, the page engine and the
 #                       sandbox name the sandbox's (the script against the engine's page
-#                       among them), the program view's files its test; a
-#                       manifest, the Makefile or this script names every heavy test.
+#                       among them), the program view's files and the completion list's
+#                       their tests in a window; a manifest, the Makefile or this script
+#                       names every heavy test.
 #   gate.sh push        everything once, on a clean tree: the fast tier, every heavy test, the
 #                       program view, `make linux-server` when what bateri runs on a server
 #                       changed, `make bundle` when what goes in the package changed. The
@@ -118,6 +119,8 @@ while IFS= read -r f; do
     case $f in
     crates/bt-shell-macos/src/pencere_view* | crates/bt-core/src/pencere* | \
         crates/bt-shell-common/src/view_* | crates/bt-shell-macos/tests/pencere.rs) view=1 ;;
+    crates/*/src/complet* | crates/bt-shell-macos/tests/completion_card.rs | \
+        assets/shell/zsh/complete.zsh) view=1 ;;
     esac
     case $f in
     assets/shell/* | crates/bt-shell-common/src/agent/* | crates/bt-shell-common/src/ssh_wrap* | \

@@ -448,11 +448,15 @@ struct Drawn {
     /// The top of the dock's input block (physical pixels, from the top) and
     /// the number of input rows; `None` → no dock in this frame.
     dock: Option<(f32, u16)>,
+    /// The top of the dock's plate (`Frame::dock_plate_px`), the same way.
+    plate: Option<f32>,
     /// The scroll bar's layout the frame was drawn with.
     scrollbar: ScrollbarLayout,
     /// The insertion point (`Frame::insertion_px`), physical pixels from
     /// the top-left; `None` → none in this frame.
     caret: Option<[f32; 4]>,
+    /// The cell the caret belongs in (`Frame::home_px`), in the same space.
+    home: Option<[f32; 4]>,
 }
 
 impl Origin {
@@ -498,6 +502,12 @@ impl Origin {
         self.0.drawn.get().dock
     }
 
+    /// The top of the dock's plate in the drawn frame, physical pixels from the
+    /// top; `None` → no dock. [`Origin::dock`] is where its text begins.
+    pub fn dock_plate(&self) -> Option<f32> {
+        self.0.drawn.get().plate
+    }
+
     /// The drawn frame's scroll bar layout — where the thumb, its track and
     /// the bar's strip are, and whether there is a bar at all.
     ///
@@ -521,6 +531,14 @@ impl Origin {
     /// two are one frame's picture.
     pub fn caret(&self) -> Option<[f32; 4]> {
         self.0.drawn.get().caret
+    }
+
+    /// The cell the caret stands in or is on its way to, `[x0, y0, x1, y1]`
+    /// in physical pixels from the top-left; `None` → no caret in the drawn
+    /// frame. For a surface that is placed once: [`Origin::caret`] is the
+    /// rectangle of this moment, and the caret glides.
+    pub fn caret_home(&self) -> Option<[f32; 4]> {
+        self.0.drawn.get().home
     }
 
     /// The drawn block mark under a point — physical pixels from the
@@ -917,6 +935,9 @@ struct Core {
     /// ([`DisplayLink::on_first_content_frame`]). The marks notifier's
     /// contract: main thread, no payload, only work sent to the main queue.
     first_content: Cell<Option<Box<dyn FnOnce()>>>,
+    /// Told once, when the next content frame is on its way to the screen
+    /// ([`DisplayLink::after_frame`]); the same contract.
+    after_frame: Cell<Option<Box<dyn FnOnce()>>>,
     /// **Motion** frame: no damage but an animation that has not settled.
     ///
     /// `content_frames`' sibling and separate from it on purpose: both count
@@ -1643,6 +1664,10 @@ impl Core {
                 // The offset is published only here too: the mouse mapping
                 // must read the offset of the frame standing on screen.
                 self.publish_origin(&frame);
+                // One look per content frame; the notifier only queues work.
+                if let Some(notify) = self.after_frame.take() {
+                    notify();
+                }
                 // What is drawn is on the GPU: the store's pixels are the
                 // store's again, to be edited where they lie.
                 frame.release_pictures(|picture| self.renderer.has_picture_texture(picture));
@@ -2146,6 +2171,7 @@ impl Core {
                 fill_rows: frame.fill_rows(),
                 edge_px: frame.edge_px(),
                 dock: frame.dock_hit(),
+                plate: frame.dock_plate_px(),
                 // The mouse's region follows the form: none in `Never`. A
                 // change of form draws one frame ([`Scrollbar::set_mode`]),
                 // so it is published here too.
@@ -2155,6 +2181,7 @@ impl Core {
                     .mode()
                     .region(self.scrollbar_layout.get()),
                 caret: frame.insertion_px(),
+                home: frame.home_px(),
             },
             if drawn { marks.blocks() } else { &[] },
         );
@@ -2601,6 +2628,9 @@ fn place_caret(
     if caret.is_none() && !cursor.caret_in_dock && cursor.display_offset == 0 {
         frame.set_hidden_caret(in_grid(cursor.col));
     }
+    if let Some((at, _)) = caret {
+        frame.set_home(at);
+    }
     Placed { caret, band_target }
 }
 
@@ -2970,6 +3000,7 @@ impl DisplayLink {
             origin: Origin::default(),
             content_frames: Cell::new(0),
             first_content: Cell::new(None),
+            after_frame: Cell::new(None),
             motion_frames: Cell::new(0),
             slide_frames: Cell::new(0),
             motion: Cell::new(Motion::default()),
@@ -3270,6 +3301,19 @@ impl DisplayLink {
         } else {
             self.core.first_content.set(Some(notify));
         }
+    }
+
+    /// Asks for a frame of what the session holds now and tells `notify` when
+    /// it is drawn: what [`Origin`] says from then on is of that content. For a
+    /// surface that stands by something the shell has just printed.
+    ///
+    /// [`Self::on_first_content_frame`]'s contract: told from inside the tick,
+    /// once, so the notifier must only send work to the main queue, and a second
+    /// call replaces a notifier not yet told. A link that draws nothing (an
+    /// occluded window) tells nothing until it draws.
+    pub fn after_frame(&self, notify: Box<dyn FnOnce()>) {
+        self.core.after_frame.set(Some(notify));
+        self.request_frame();
     }
 
     /// The scroll bar's marks of the whole history changed — a search pass

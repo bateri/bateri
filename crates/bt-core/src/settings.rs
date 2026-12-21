@@ -3678,6 +3678,7 @@ animate = true
                 || self.tab_running != new.tab_running,
             tab_position: self.tab_position != new.tab_position,
             ports: self.shell_ports != new.shell_ports,
+            completion_list: self.shell_completion_list != new.shell_completion_list,
             environment: self.shell_python_env != new.shell_python_env
                 || self.shell_node_version != new.shell_node_version,
             keys: self.keys != new.keys,
@@ -4487,6 +4488,10 @@ pub struct Changes {
     /// every pane's port probe. A field of its own, for [`Self::caret`]'s
     /// reason.
     pub ports: bool,
+    /// [`Settings::shell_completion_list`] changed: a list that is open goes,
+    /// and the panes answer the shells that still ask. A field of its own, for
+    /// [`Self::caret`]'s reason.
+    pub completion_list: bool,
     /// [`Settings::shell_python_env`] or [`Settings::shell_node_version`]
     /// changed: every pane shows or hides that part of its context row. One
     /// field for both, because the pane does the same for either.
@@ -5717,6 +5722,7 @@ mod tests {
                 tab_icons: false,
                 tab_position: false,
                 ports: false,
+                completion_list: false,
                 environment: false,
                 keys: false,
                 feedback: false,
@@ -5987,6 +5993,7 @@ mod tests {
             tab_icons: false,
             tab_position: false,
             ports: false,
+            completion_list: false,
             environment: false,
             keys: false,
             feedback: false,
@@ -6227,6 +6234,7 @@ mod tests {
                 tab_icons: false,
                 tab_position: false,
                 ports: false,
+                completion_list: false,
                 environment: false,
                 keys: false,
                 feedback: false,
@@ -6391,6 +6399,7 @@ found {found}; using \"spring\""
                 tab_icons: false,
                 tab_position: false,
                 ports: false,
+                completion_list: false,
                 environment: false,
                 keys: false,
                 feedback: false,
@@ -6495,6 +6504,7 @@ found {found}; using \"system\""
                 tab_icons: false,
                 tab_position: false,
                 ports: false,
+                completion_list: false,
                 environment: false,
                 keys: false,
                 feedback: false,
@@ -8465,6 +8475,7 @@ hosts = [
                     tab_icons: false,
                     tab_position: false,
                     ports: false,
+                    completion_list: false,
                     environment: false,
                     keys: false,
                     feedback: false,
@@ -8578,6 +8589,7 @@ hosts = [
                 tab_icons: false,
                 tab_position: false,
                 ports: false,
+                completion_list: false,
                 environment: false,
                 keys: false,
                 feedback: false,
@@ -8695,6 +8707,7 @@ hosts = [
                 tab_icons: false,
                 tab_position: false,
                 ports: false,
+                completion_list: false,
                 environment: false,
                 keys: false,
                 feedback: false,

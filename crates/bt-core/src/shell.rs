@@ -3536,18 +3536,19 @@ impl ShellLog {
         answers: u64,
     ) -> ScanOutcome {
         let mut outcome = ScanOutcome::default();
-        // A shell that waits for an answer prints nothing: a mark, or the line's end,
-        // says it waits no more, whatever kept it from saying so itself.
-        let waited = matches!(
-            event,
-            ScanEvent::Mark(_)
-                | ScanEvent::RemoteMark(_)
-                | ScanEvent::Dock(DockEvent::End)
-                | ScanEvent::RemoteDock {
-                    event: DockEvent::End,
-                    ..
-                }
-        ) && self.completion.take().is_some();
+        // A shell that waits for an answer runs nothing: a mark, or the line's end, says it
+        // waits no more, whatever kept it from saying so itself. The prompt's end alone says
+        // nothing: zsh draws the prompt again when the terminal's size changes, waiting or not,
+        // and a new prompt starts with its own mark.
+        let over = match &event {
+            ScanEvent::Mark(mark) => !matches!(mark, Mark::PromptEnd),
+            ScanEvent::RemoteMark(remote) => !matches!(remote.mark, Mark::PromptEnd),
+            ScanEvent::Dock(event) | ScanEvent::RemoteDock { event, .. } => {
+                matches!(event, DockEvent::End)
+            }
+            _ => false,
+        };
+        let waited = over && self.completion.take().is_some();
         match event {
             ScanEvent::Mark(mark) => {
                 // A new prompt ends what a program reported — ours, or the one of
@@ -12779,6 +12780,11 @@ mod tests {
             !says(&mut log, &dock_update(1, "", "s", "", &[])),
             "a mirror is not an end"
         );
+        assert!(
+            !says(&mut log, b"\r\x1b[J\x1b]133;B\x07"),
+            "nor is the prompt zsh draws again in a terminal of another size"
+        );
+        assert!(log.completion.is_some());
         assert!(says(&mut log, &completion("x;1")));
         assert!(log.completion.is_none());
 

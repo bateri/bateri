@@ -175,6 +175,7 @@ use objc2_quartz_core::{
 use crate::app;
 use crate::arrange;
 use crate::card::{IDENTITY, fitted, grown};
+use crate::drawing::face_of;
 use crate::groups::{Click, GroupId, group_place, group_spot_at, spot_at};
 use crate::icon;
 use crate::pencere_view::face::{self, Face as ProgramFace, FaceId};
@@ -409,6 +410,7 @@ pub(crate) fn single_label(title: &str, notice: &str) -> String {
     }
 }
 
+pub(crate) use crate::drawing::{inner_line, rounded};
 pub(crate) use crate::tint::Tint;
 
 /// The bar's colours, from the theme's roles: the foreground at the
@@ -738,36 +740,6 @@ fn label(mtm: MainThreadMarker) -> Retained<NSTextField> {
     text
 }
 
-/// A rounded rect `rect` filled with `fill`, its inside edge stroked with
-/// `line` if any.
-pub(crate) fn rounded(rect: NSRect, radius: f64, fill: Tint, line: Option<Tint>) {
-    face_of(round_corners, rect, radius, fill, line);
-}
-
-/// What draws a face's outline in a rect at a radius: [`round_corners`] or [`shaped`].
-type Corners = fn(NSRect, f64) -> Retained<NSBezierPath>;
-
-fn round_corners(rect: NSRect, radius: f64) -> Retained<NSBezierPath> {
-    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius)
-}
-
-/// A face in `rect`, filled, with `line` along its inside edge if any.
-fn face_of(corners: Corners, rect: NSRect, radius: f64, fill: Tint, line: Option<Tint>) {
-    fill.color().setFill();
-    corners(rect, radius).fill();
-    if let Some(line) = line {
-        edge_of(corners, rect, radius, line);
-    }
-}
-
-/// The 1 pt `line` along the inside edge of a face in `rect`.
-fn edge_of(corners: Corners, rect: NSRect, radius: f64, line: Tint) {
-    let path = corners(grown(rect, -0.5), radius - 0.5);
-    path.setLineWidth(1.0);
-    line.color().setStroke();
-    path.stroke();
-}
-
 /// How many straight runs a corner of [`shaped`] is cut into: at a tab's radius each is well under a
 /// pixel's turn.
 const CORNER_STEPS: usize = 12;
@@ -853,12 +825,6 @@ fn draw_selected(bounds: NSRect, face: SelectedFace) {
     edge.setLineWidth(0.5);
     face.line.color().setStroke();
     edge.stroke();
-}
-
-/// The 1 pt `line` along the inside edge of a rounded `rect` — [`rounded`]'s line, alone, for what
-/// is painted over something else.
-pub(crate) fn inner_line(rect: NSRect, radius: f64, line: Tint) {
-    edge_of(round_corners, rect, radius, line);
 }
 
 /// A glyph's stroked path in `color`, round caps and joins.

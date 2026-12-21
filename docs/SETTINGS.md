@@ -2173,7 +2173,7 @@ node_version = true
 | key | type | default | meaning |
 |---|---|---|---|
 | `integration` | `"auto"`, `"blocks"` or `"off"` | `"auto"` | whether to set up integration in the shell, and how much |
-| `completion_list` | `true` or `false` | `true` | whether Tab's matches open in a list at the cursor |
+| `completion_list` | `true` or `false` | `true` | whether Tab's matches open in a [list at the cursor](#completion-list) |
 | `ports` | `true` or `false` | `true` | whether the dock shows the ports the tab's programs listen on |
 | `python_env` | `true` or `false` | `true` | whether the dock's bottom line starts with the active Python environment |
 | `node_version` | `true` or `false` | `true` | whether the dock's bottom line shows the Node version in a Node project |
@@ -2343,6 +2343,27 @@ should stay in the grid", the key was retired.
 The handover happens in **zsh**, **fish** and **bash** 4.4 or newer. An older
 bash, the far side of SSH and an `integration = "off"` session already show
 your prompt as it is.
+
+#### Completion list
+
+In zsh, when Tab has more than one match, they open in a list at the cursor
+instead of being printed under the line. zsh finds the matches with its own
+completion, as it always did, so what your setup completes is in the list. A
+single match goes straight on the line.
+
+| key | what it does |
+|---|---|
+| any letter | narrows the list |
+| ↑ and ↓, Ctrl-P and Ctrl-N, Shift-Tab | move; Page Up and Page Down move eight rows |
+| Enter, Tab, →, or a click | puts the match on the line; nothing runs |
+| Esc, Ctrl-G | closes the list; what you typed to narrow it goes on the line |
+| Space | the same, with the space after it |
+| Ctrl-W, Ctrl-U | empties the filter |
+| Ctrl-C | gives the line up, as at the prompt |
+
+A Tab you gave to something else (fzf-tab, a widget of your own) is not taken.
+Where the list cannot open, for example in a pane too small for it, zsh prints
+the matches as before.
 
 #### Listening ports
 

@@ -43,10 +43,9 @@ use std::time::{Duration, Instant};
 
 use bt_core::pencere::{Action, ShellGroup, State, ViewOptions, font_stack};
 use bt_core::{
-    BlockHandle, BlockInfo, Chord, CommandId, CommandPhase, CompletionAnswer, ContentEdge,
-    FontOptions, Osc52, PaneUuid, ProgramBar, RemoteFiles, RemoteTarget, ScrollBounce, SearchCover,
-    SearchDirection, SearchReport, SearchStatus, Session, SessionOptions, Settings, Theme,
-    Transfer, TtyModes, Wake,
+    BlockHandle, BlockInfo, Chord, CommandId, CommandPhase, ContentEdge, FontOptions, Osc52,
+    PaneUuid, ProgramBar, RemoteFiles, RemoteTarget, ScrollBounce, SearchCover, SearchDirection,
+    SearchReport, SearchStatus, Session, SessionOptions, Settings, Theme, Transfer, TtyModes, Wake,
 };
 use bt_core::{load_shell, smoke_shell};
 use bt_gpu::{
@@ -79,6 +78,7 @@ use objc2_quartz_core::{
 };
 
 use crate::card::{self, FrameBox};
+use crate::completion_card::CompletionSeat;
 use crate::environment::Wants;
 
 use crate::clipboard::{self, PendingCopy};
@@ -1998,10 +1998,8 @@ impl Wake for ShellWake {
         DispatchQueue::main().exec_async(move || {
             // audit: a block running on the main queue is on the main thread by definition.
             let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
-            if let Some(session) = lookup(mtm, id).and_then(|pane| pane.session().cloned())
-                && let Some(request) = session.completion()
-            {
-                session.answer_completion(request.asked.id, CompletionAnswer::Declined);
+            if let Some(pane) = lookup(mtm, id) {
+                pane.completion_changed();
             }
         });
     }
@@ -2635,6 +2633,8 @@ pub struct PaneIvars {
     /// A card the application holds over the pane's top right corner
     /// ([`TerminalPane::set_corner_card`]).
     corner_card: RefCell<Option<Retained<NSView>>>,
+    /// The list of what Tab found ([`crate::completion_card`]).
+    completion: CompletionSeat,
     /// The ports the pane's programs listen on, as the last scan found them
     /// ([`crate::footer`]): the dock shows their numbers, the ports menu
     /// these records.
@@ -3277,6 +3277,8 @@ impl TerminalPane {
         let remote_files = settings.remote_files.clone();
         let stats_seat = StatsSeat::new(settings.remote_stats);
         let ports_on = run.is_none() && settings.shell_ports;
+        // A timed run has nobody to choose from a list.
+        let completion_list = run.is_none() && settings.shell_completion_list;
         // A timed run reads no file for the row, like it scans no port.
         let environment_wants = Wants {
             python: run.is_none() && settings.shell_python_env,
@@ -3454,6 +3456,7 @@ impl TerminalPane {
             list_closed_at: Cell::new(None),
             server_card: RefCell::new(None),
             corner_card: RefCell::new(None),
+            completion: CompletionSeat::new(completion_list),
             card_closed_at: Cell::new(None),
             listeners: RefCell::new(Vec::new()),
             environment_wants: Cell::new(environment_wants),
@@ -5468,6 +5471,7 @@ impl TerminalPane {
         if let Some(wait) = self.ivars().program_wait.borrow().as_ref() {
             wait.paint(&theme);
         }
+        self.paint_completion(&theme);
         self.ivars().card_frame.paint(&theme);
         self.ivars().link_label.0.paint(&theme);
         self.ivars().block_tip.paint(&theme);
@@ -6761,6 +6765,7 @@ impl TerminalPane {
     /// moves into a tab that is not shown both come here.
     pub fn leave_screen(&self) {
         self.apply_focus(false);
+        self.drop_completion();
         self.close_server_card();
         self.close_upload_list();
         self.unhover_footer();
@@ -6869,6 +6874,8 @@ impl TerminalPane {
         // First: a job's thread waiting at the password sheet holds the helper's
         // worker too — dropping the sender answers it, then `close` is served.
         self.close_password();
+        // The list goes while the shell can still be told.
+        self.drop_completion();
         // The view goes with the pane: what it vibrates and plays ends.
         self.end_feel();
         // The questions a background tab parked go the way an open sheet
@@ -6972,6 +6979,8 @@ impl TerminalPane {
         }
         // "Jump to latest" stands on the reserves that just moved.
         self.refresh_jump();
+        // An open list stands by a line that moved with them.
+        self.completion_moved();
         // So does the veil over a grid that waits for its connection.
         self.place_link_veil();
         // The cursor's bar is as thick as the font's rule is at this scale: the page is told it.
@@ -10279,6 +10288,22 @@ impl TerminalPane {
     /// The helper ssh session's handle.
     pub(crate) fn remote_helper(&self) -> &RefCell<RemoteHelper> {
         &self.ivars().remote_helper
+    }
+
+    /// The pane's completion list ([`crate::completion_card`]).
+    pub(crate) fn completion_seat(&self) -> &CompletionSeat {
+        &self.ivars().completion
+    }
+
+    /// The veil of a pane that is not the focused one: what floats over the terminal goes
+    /// under it.
+    pub(crate) fn dim_veil(&self) -> &NSView {
+        &self.ivars().dim
+    }
+
+    /// The family the settings give the terminal, if any.
+    pub(crate) fn font_family(&self) -> Option<String> {
+        self.ivars().font.borrow().family.clone()
     }
 
     /// The pane's seat in its server's load sampling ([`crate::stats`]).

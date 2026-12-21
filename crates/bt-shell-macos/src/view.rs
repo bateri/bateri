@@ -3425,6 +3425,16 @@ impl BateriView {
         ))
     }
 
+    /// Where the line being typed stands in the drawn frame, in the view's points: the caret's
+    /// cell — where it is going, if it is on its way — and the top of the dock's plate, if there
+    /// is a dock.
+    pub(crate) fn line_place(&self) -> Option<(NSRect, Option<f64>)> {
+        let origin = self.ivars().origin.get()?;
+        let scale = self.window()?.backingScaleFactor();
+        let plate = origin.dock_plate().map(|top| f64::from(top) / scale);
+        Some((self.px_rect(origin.caret_home()?)?, plate))
+    }
+
     /// A cell-high, zero-width line at the view's bottom-left, in its points:
     /// where the caret is when the drawn frame gives none
     /// (`firstRectForCharacterRange:`). The height is the cell's, or nothing

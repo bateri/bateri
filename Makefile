@@ -192,9 +192,9 @@ clippy:
 # and `vendor/alacritty_terminal` there), and their tests, upstream's and ours, run in
 # kablo's gate: the owner of the code owns its tests. Here only the workspace's own.
 # This is the fast tier: the heavy tests — those that start a real shell, program, ssh or
-# kablo, or wait seconds on a clock — are `#[ignore = "heavy: …"]`, and the program view's
-# test (its own `main`) runs only with `BT_HEAVY`. `test-heavy` and `test-view` run them; which
-# of them a change needs, `make gate` and `make gate-push` decide.
+# kablo, or wait seconds on a clock — are `#[ignore = "heavy: …"]`, and the program view's and
+# the completion list's tests (their own `main`) run only with `BT_HEAVY`. `test-heavy` and
+# `test-view` run them; which of them a change needs, `make gate` and `make gate-push` decide.
 # `--no-fail-fast`: a test binary that fails does not hide the ones after it.
 test:
 	$(TEST_ENV) $(CARGO) test --workspace --all-targets --no-fail-fast
@@ -236,9 +236,10 @@ test-heavy: demopen
 demopen:
 	$(CARGO) build -p bt-core --example demopen
 
-# The program view's test, end to end in a real web view (tens of seconds, one at a time).
+# The tests that go end to end in a window on screen (tens of seconds, one at a time): the
+# program view in a real web view, and the completion list over a real zsh.
 test-view:
-	$(TEST_ENV) BT_HEAVY=1 $(CARGO) test --workspace --test pencere
+	$(TEST_ENV) BT_HEAVY=1 $(CARGO) test --workspace --test pencere --test completion_card
 
 # One test, by its whole name, alone in its binary: what `tools/gate.sh` asks of a test that
 # failed beside the others. `SELECT` is the targets cargo said failed.

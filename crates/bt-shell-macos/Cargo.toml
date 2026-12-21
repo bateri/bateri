@@ -290,6 +290,13 @@ harness = false
 name = "pencere"
 harness = false
 
+# What Tab finds, chosen from the list over the line: a real zsh in a pane, keys through the
+# window, and what the shell then runs. Its own `main`, for the same reason as `embed`'s; with
+# `BT_COMPLETION_SHOTS=<dir>` it also writes the card there as PNGs.
+[[test]]
+name = "completion_card"
+harness = false
+
 # The hotkey window's panel opened through the shell's own setup and read back: the class, the
 # style, the standing flags and the frames the rules compute. Its own `main`, for the same reason
 # as `embed`'s; no global key and no event monitor.

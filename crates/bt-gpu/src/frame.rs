@@ -1442,6 +1442,8 @@ pub(crate) struct Frame {
     /// Where the text an input method is composing starts
     /// ([`Frame::set_composing`]); only the insertion point reads it.
     composing: Option<[f32; 2]>,
+    /// The cell the caret stands in or is on its way to ([`Frame::set_home`]).
+    home: Option<[f32; 2]>,
     /// The SDF uniform's **test override**; always `None` in production.
     ///
     /// **A half override**: it only flips the fragment
@@ -1733,6 +1735,7 @@ impl Frame {
         self.clear_caret();
         // Not in `clear_caret`: a caret gliding over the same frame keeps it.
         self.composing = None;
+        self.home = None;
         self.cell_px = (f32::from(cell_px.0), f32::from(cell_px.1));
         self.context_cell_px = f32::from(metrics.context_cell_px());
         self.rule_px = f32::from(metrics.rule_px());
@@ -2527,6 +2530,20 @@ impl Frame {
             y += self.frac_px;
         }
         [x, y, x + self.cell_px.0, y + self.cell_px.1]
+    }
+
+    /// Records the cell the caret belongs in, in the space of
+    /// [`Frame::push_caret`]'s `at`: the drawn one glides there.
+    pub(crate) fn set_home(&mut self, at: [f32; 2]) {
+        self.home = Some(at);
+    }
+
+    /// The cell the caret belongs in, `[x0, y0, x1, y1]` in the space of
+    /// [`Frame::insertion_px`]; `None` when the frame has no caret. Whole, and
+    /// where the glide ends: a surface that is placed once and stays is placed
+    /// by this and not by the rectangle of one moment.
+    pub(crate) fn home_px(&self) -> Option<[f32; 4]> {
+        self.home.map(|at| self.cell_px_at(at))
     }
 
     /// The insertion point the text input system anchors its surfaces to —
@@ -3677,12 +3694,18 @@ impl Frame {
     /// bottom-anchored and stays in place throughout the animation, so the
     /// letter that is clicked is the layout's letter.
     pub(crate) fn dock_hit(&self) -> Option<(f32, u16)> {
-        self.dock_band?;
-        self.dock?;
         Some((
-            self.dock_bottom_px - self.dock_layout_px() + self.dock_pad(),
+            self.dock_plate_px()? + self.dock_pad(),
             self.dock_rows - u16::from(self.dock_context),
         ))
+    }
+
+    /// The top of the dock's plate, in the space and by the layout of
+    /// [`Frame::dock_hit`]: its line, over the room above the input block.
+    pub(crate) fn dock_plate_px(&self) -> Option<f32> {
+        self.dock_band?;
+        self.dock?;
+        Some(self.dock_bottom_px - self.dock_layout_px())
     }
 
     /// Whether this row is the context row: the layout's **last** row, in a
@@ -5191,6 +5214,25 @@ mod tests {
             None,
             "a composition outlived its frame"
         );
+    }
+
+    /// A surface placed by the caret stands by where it is going, whole cell and
+    /// all, while the caret itself is still on its way there.
+    #[test]
+    fn the_carets_home_is_its_cell_and_not_the_place_it_glides_through() {
+        let mut frame = Frame::default();
+        frame.clear(gutted(), CaretStyle::default());
+        assert_eq!(frame.home_px(), None);
+        frame.set_home([5.0, 3.0]);
+        frame.push_caret([2.5, 3.0], TEXT, CURSOR, OPAQUE, CaretShape::Beam, true);
+        let mut there = Frame::default();
+        there.clear(gutted(), CaretStyle::default());
+        there.push_caret([5.0, 3.0], TEXT, CURSOR, OPAQUE, CaretShape::Block, true);
+        assert_eq!(frame.home_px(), Some(there.caret_core()));
+        frame.move_caret([3.5, 3.0], TEXT, CURSOR, OPAQUE, true);
+        assert_eq!(frame.home_px(), Some(there.caret_core()));
+        frame.clear(gutted(), CaretStyle::default());
+        assert_eq!(frame.home_px(), None, "a caret's home outlived its frame");
     }
 
     #[test]
@@ -7003,6 +7045,11 @@ mod tests {
         // The geometry that goes to the mouse: the input block's top
         // (600 − 100 + 7) and three rows.
         assert_eq!(frame.dock_hit(), Some((507.0, 3)));
+        assert_eq!(
+            frame.dock_plate_px(),
+            Some(507.0 - f32::from(GUTTER)),
+            "the plate begins over the room above the text"
+        );
     }
 
     #[test]

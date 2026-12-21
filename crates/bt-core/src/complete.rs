@@ -36,6 +36,8 @@
 
 use std::sync::Arc;
 
+use crate::cluster::Walk;
+
 /// The most matches one request carries; the shells' scripts hold the same number.
 pub(crate) const MAX_ITEMS: usize = 2000;
 
@@ -59,6 +61,16 @@ pub struct Completions {
     pub more: bool,
     pub groups: Vec<CompletionGroup>,
     pub items: Vec<Completion>,
+}
+
+impl Completions {
+    /// How many cells left of the caret the word being completed begins: the
+    /// columns [`Self::typed`] takes on the line.
+    pub fn typed_columns(&self) -> usize {
+        let mut columns = 0;
+        Walk::new().run(self.typed.chars(), |cluster| columns += cluster.width);
+        columns
+    }
 }
 
 /// The head some matches stand under.
@@ -301,6 +313,21 @@ mod tests {
             Some(CompletionEvent::Asked(all)) => all,
             other => panic!("not a request: {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_typed_word_is_as_wide_as_the_line_draws_it() {
+        let wide = |typed: &str| {
+            Completions {
+                typed: typed.to_owned(),
+                ..Completions::default()
+            }
+            .typed_columns()
+        };
+        assert_eq!(wide(""), 0);
+        assert_eq!(wide("src/m\\ a"), 8);
+        assert_eq!(wide("写真/ş"), 6);
+        assert_eq!(wide("e\u{301}t"), 2, "a mark takes no cell of its own");
     }
 
     /// The request as the first scripts that send it print it. **It stays as it

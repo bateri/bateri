@@ -7148,6 +7148,12 @@ impl AppDelegate {
                 pane.set_ports_shown(new.shell_ports);
             }
         }
+        // An open list of what Tab found goes at once; the shells that still ask are told no.
+        if changes.completion_list {
+            for pane in &panes {
+                pane.set_completion_list(new.shell_completion_list);
+            }
+        }
         // The active environment's parts come and go at once in every pane.
         if changes.environment {
             let wants = crate::environment::Wants {

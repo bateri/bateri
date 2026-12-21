@@ -56,6 +56,7 @@ pub mod browser;
 pub mod card_gesture;
 pub mod child;
 pub mod clock;
+pub mod complete;
 pub mod config_command;
 pub mod digest;
 pub mod download;

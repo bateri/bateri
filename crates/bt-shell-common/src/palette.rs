@@ -31,10 +31,10 @@
 //! shell, the rule that finds them is here.
 
 mod catalog;
-mod fold;
+pub(crate) mod fold;
 mod history;
 mod list;
-mod matching;
+pub(crate) mod matching;
 mod menu;
 mod pages;
 mod path;
