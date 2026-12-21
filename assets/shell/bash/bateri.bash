@@ -44,7 +44,7 @@ if [ "${BATERI_DOCK-}" = off ]; then
 else
   __bateri_dock=1
 fi
-unset BATERI_BIN BATERI_SSH_INSTANCE BATERI_SSH_CWD BATERI_DOCK
+unset BATERI_BIN BATERI_SSH_INSTANCE BATERI_SSH_CWD BATERI_DOCK BATERI_COMPLETE
 
 # POSIX mode's default history file is `~/.sh_history`, set before any startup file is read.
 # A login bash keeps `~/.bash_history`, so the default is put back, unless the user's

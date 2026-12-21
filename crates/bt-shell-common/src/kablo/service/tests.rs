@@ -163,6 +163,7 @@ struct Fake {
     next_number: AtomicU64,
     /// The settings draw the dock (`[shell] integration = "auto"`).
     dock: AtomicBool,
+    completion_list: AtomicBool,
     /// A terminal of this Mac shown again is read from its past ([`Backend::shows_past`]).
     past: AtomicBool,
     /// Who opened what, as the server's records say.
@@ -228,6 +229,7 @@ impl Fake {
             letters: Mutex::new(Vec::new()),
             next_number: AtomicU64::new(0),
             dock: AtomicBool::new(true),
+            completion_list: AtomicBool::new(true),
             past: AtomicBool::new(true),
             records: Mutex::new(Vec::new()),
             records_take: Mutex::new(Duration::ZERO),
@@ -519,6 +521,10 @@ impl Backend for Fake {
 
     fn dock(&self) -> bool {
         self.dock.load(Ordering::SeqCst)
+    }
+
+    fn completion_list(&self) -> bool {
+        self.completion_list.load(Ordering::SeqCst)
     }
 
     fn shows_past(&self) -> bool {
@@ -3462,13 +3468,19 @@ fn a_plain_panes_terminal_keeps_its_first_questions_for_the_pane() {
 
 /// The dock's tier is the settings' (`[shell] integration`): `"blocks"` reaches a new terminal as
 /// `BATERI_DOCK=off` in its environment, the dock leaves the environment as it is — the
-/// shells there read it, and `bateri` hands it to the terminals it opens.
+/// shells there read it, and `bateri` hands it to the terminals it opens. `completion_list`
+/// goes the same way, as `BATERI_COMPLETE=off`.
 #[test]
 fn a_new_terminal_gets_the_dock_tier_the_settings_say() {
-    for (dock, expected) in [(true, Vec::new()), (false, vec![("BATERI_DOCK", "off")])] {
-        let rig = Rig::new(if dock { "tier-dock" } else { "tier-blocks" });
+    for (name, dock, list, expected) in [
+        ("tier-dock", true, true, Vec::new()),
+        ("tier-blocks", false, true, vec![("BATERI_DOCK", "off")]),
+        ("tier-list", true, false, vec![("BATERI_COMPLETE", "off")]),
+    ] {
+        let rig = Rig::new(name);
         pane_named(&rig.world);
         rig.world.dock.store(dock, Ordering::SeqCst);
+        rig.world.completion_list.store(list, Ordering::SeqCst);
         let _holder = Holder::new(&rig.socket(), "b-1");
         let terminal = rig.terminals(1).remove(0);
         let env = rig
@@ -3490,7 +3502,7 @@ fn a_new_terminal_gets_the_dock_tier_the_settings_say() {
             .into_iter()
             .map(|(name, value)| (name.to_owned(), value.to_owned()))
             .collect();
-        assert_eq!(env, expected, "dock: {dock}");
+        assert_eq!(env, expected, "dock: {dock}, list: {list}");
     }
 }
 

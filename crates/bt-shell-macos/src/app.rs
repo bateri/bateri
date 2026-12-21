@@ -741,6 +741,7 @@ fn clamp_frame(frame: Frame, screens: &[Frame]) -> Frame {
 fn shell_integration_env(
     inputs: &Inputs,
     setting: ShellIntegration,
+    completion_list: bool,
     shell: impl FnOnce() -> Option<PathBuf>,
     script_dir: impl FnOnce(child::ShellKind) -> Option<PathBuf>,
     bash_version: impl FnOnce(&Path) -> Option<child::BashVersion>,
@@ -749,7 +750,14 @@ fn shell_integration_env(
     if matches!(inputs, Inputs::Hermetic) {
         return Integration::default();
     }
-    launch::integration_env(setting, shell, script_dir, bash_version, process)
+    launch::integration_env(
+        setting,
+        completion_list,
+        shell,
+        script_dir,
+        bash_version,
+        process,
+    )
 }
 
 /// The application's delegate — the way back from a window to the app level.
@@ -6476,11 +6484,15 @@ impl AppDelegate {
     /// [`Self::shell_integration`] for the shell at `shell`; `None` is the user's own. The same
     /// decision whichever it is: a shell with no script, or a bash too old, has none and no dock.
     fn shell_integration_of(&self, shell: Option<&Path>) -> Integration {
-        let setting = self.ivars().settings.borrow().shell_integration;
+        let (setting, completion_list) = {
+            let settings = self.ivars().settings.borrow();
+            (settings.shell_integration, settings.shell_completion_list)
+        };
         let identity = &self.ivars().identity;
         let wrapper = shell_integration_env(
             &self.inputs(),
             setting,
+            completion_list,
             || shell.map(Path::to_path_buf).or_else(child::shell),
             |kind| identity.script_dir(kind),
             child::bash_version,
@@ -8496,6 +8508,7 @@ mod tests {
         super::shell_integration_env(
             inputs,
             setting,
+            true,
             shell,
             script_dir,
             |_| Some(child::BashVersion::new(5, 3)),
@@ -10334,6 +10347,32 @@ mod tests {
         }
     }
 
+    /// `[shell] completion_list = false` is told to the script, whatever the tier; the default
+    /// adds nothing to the environment.
+    #[test]
+    fn only_a_shell_without_the_completion_list_is_told_so() {
+        for setting in [ShellIntegration::Auto, ShellIntegration::Blocks] {
+            for list in [true, false] {
+                let (shell, dir) = zsh_and_dir();
+                let got = super::shell_integration_env(
+                    &Inputs::User { config_root: None },
+                    setting,
+                    list,
+                    shell,
+                    dir,
+                    |_| None,
+                    ProcessEnv::default(),
+                );
+                assert_eq!(
+                    got.env.contains(&pair("BATERI_COMPLETE", "off")),
+                    !list,
+                    "{:?}",
+                    got.env
+                );
+            }
+        }
+    }
+
     #[test]
     fn fish_gets_its_dock_by_the_same_rule_as_zsh() {
         // The dock reads fish's line from the grid, so the one decision is the
@@ -10425,6 +10464,7 @@ mod tests {
         super::shell_integration_env(
             &Inputs::User { config_root: None },
             setting,
+            true,
             || Some(PathBuf::from("/opt/homebrew/bin/bash")),
             |kind| {
                 assert_eq!(
@@ -10525,6 +10565,7 @@ mod tests {
         let got = super::shell_integration_env(
             &user,
             ShellIntegration::Off,
+            true,
             || panic!("\"off\" resolved the shell"),
             |_| panic!("\"off\" looked for the script"),
             never,
@@ -10534,6 +10575,7 @@ mod tests {
         let got = super::shell_integration_env(
             &user,
             ShellIntegration::Auto,
+            true,
             bash,
             |_| None,
             never,
@@ -10544,6 +10586,7 @@ mod tests {
         let got = super::shell_integration_env(
             &user,
             ShellIntegration::Auto,
+            true,
             shell,
             dir,
             never,

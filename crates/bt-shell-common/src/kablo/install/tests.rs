@@ -246,6 +246,7 @@ fn the_shells_files_go_with_the_look_for_kablo_and_cost_no_call_of_their_own() {
         "bash/dock.bash",
         "fish/dock.fish",
         "zsh/dock.zsh",
+        "zsh/complete.zsh",
         "boot.sh",
         "zsh/.zshenv",
     ] {

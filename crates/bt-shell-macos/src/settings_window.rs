@@ -314,6 +314,7 @@ enum Key {
     KeepRunning,
     Scrollbar,
     ContentEdge,
+    CompletionList,
     Ports,
     MinimumContrast,
     DimSplits,
@@ -348,7 +349,7 @@ enum Key {
 
 impl Key {
     /// The order is the `tag` itself: `ALL[tag]`.
-    const ALL: [Key; 66] = [
+    const ALL: [Key; 67] = [
         Key::ConfirmClose,
         Key::Clipboard,
         Key::Scrollback,
@@ -385,6 +386,7 @@ impl Key {
         Key::KeepRunning,
         Key::Scrollbar,
         Key::ContentEdge,
+        Key::CompletionList,
         Key::Ports,
         Key::MinimumContrast,
         Key::DimSplits,
@@ -477,6 +479,7 @@ impl Key {
             Key::RemoteStats => "remote.stats",
             Key::StatsInterval => "remote.stats_interval",
             Key::RemoteIntegration => "remote.integration",
+            Key::CompletionList => "shell.completion_list",
             Key::Ports => "shell.ports",
             Key::PythonEnv => "shell.python_env",
             Key::NodeVersion => "shell.node_version",
@@ -1027,6 +1030,11 @@ fn row_description(key: Key, settings: &Settings, resolved: Resolved) -> Option<
                 "Commands become blocks; the prompt and the line stay your shell\u{2019}s. New tabs only."
             }
             ShellIntegration::Off => "bateri sets nothing up in your shell. New tabs only.",
+        }),
+        Key::CompletionList => Some(if settings.shell_completion_list {
+            "Tab opens what it finds in a list at the cursor."
+        } else {
+            "Your shell prints what Tab finds. Turned on, it reaches new tabs only."
         }),
         Key::PythonEnv => Some("As activate prints it."),
         Key::NodeVersion => {
@@ -1955,6 +1963,7 @@ struct Controls {
     remote_stats: Retained<NSPopUpButton>,
     stats_interval: Number,
     remote_integration: Retained<NSPopUpButton>,
+    completion_list: Retained<ThemeSwitch>,
     ports: Retained<ThemeSwitch>,
     python_env: Retained<ThemeSwitch>,
     node_version: Retained<ThemeSwitch>,
@@ -2502,6 +2511,7 @@ define_class!(
                     ScrollBounce::Off
                 })),
                 Some(Key::DownloadNotify) => Some(SettingsEdit::DownloadNotify(on)),
+                Some(Key::CompletionList) => Some(SettingsEdit::ShellCompletionList(on)),
                 Some(Key::Ports) => Some(SettingsEdit::ShellPorts(on)),
                 Some(Key::PythonEnv) => Some(SettingsEdit::ShellPythonEnv(on)),
                 Some(Key::NodeVersion) => Some(SettingsEdit::ShellNodeVersion(on)),
@@ -3057,6 +3067,7 @@ impl SettingsWindow {
         select_choice(&c.dock_arrival, settings.dock_arrival);
 
         select_choice(&c.remote_integration, settings.remote_integration);
+        set_switch(&c.completion_list, settings.shell_completion_list);
         set_switch(&c.ports, settings.shell_ports);
         set_switch(&c.python_env, settings.shell_python_env);
         set_switch(&c.node_version, settings.shell_node_version);
@@ -4385,6 +4396,7 @@ impl SettingsWindow {
         let clipboard = self.switch(Key::Clipboard);
         let scrollback = self.number(Key::Scrollback, 0.0, SCROLLBACK_MAX as f64, 1000.0, 76.0);
         let shell_integration = self.popup::<ShellIntegration>(Key::ShellIntegration);
+        let completion_list = self.switch(Key::CompletionList);
         let ports = self.switch(Key::Ports);
         let python_env = self.switch(Key::PythonEnv);
         let node_version = self.switch(Key::NodeVersion);
@@ -4550,6 +4562,7 @@ impl SettingsWindow {
             remote_stats,
             stats_interval,
             remote_integration,
+            completion_list,
             ports,
             python_env,
             node_version,
@@ -5101,6 +5114,7 @@ impl Controls {
             Key::RemoteStats => Parts::of(&self.remote_stats),
             Key::StatsInterval => number(&self.stats_interval),
             Key::RemoteIntegration => Parts::of(&self.remote_integration),
+            Key::CompletionList => Parts::of(&self.completion_list),
             Key::Ports => Parts::of(&self.ports),
             Key::PythonEnv => Parts::of(&self.python_env),
             Key::NodeVersion => Parts::of(&self.node_version),
@@ -6153,7 +6167,7 @@ mod tests {
                     keypress = []\nerase = []\ndock_arrival = []\n\
                     [agents]\nclaude_integration = []\nclaude_skill = []\n\
                     [feedback]\nhaptics = []\nsounds = []\napps = []\n\
-                    [shell]\nintegration = []\nports = []\npython_env = []\nnode_version = []\n\
+                    [shell]\nintegration = []\ncompletion_list = []\nports = []\npython_env = []\nnode_version = []\n\
                     [commands]\nlevel = []\n\
                     [apps]\nopen_with = []\nopen_links_with = []\n\
                     [remote]\n\
@@ -6212,6 +6226,7 @@ mod tests {
                 Key::RemoteStats => SettingsEdit::RemoteStats(RemoteStatsMode::Off),
                 Key::StatsInterval => SettingsEdit::StatsInterval(3),
                 Key::RemoteIntegration => SettingsEdit::RemoteIntegration(RemoteIntegration::Off),
+                Key::CompletionList => SettingsEdit::ShellCompletionList(false),
                 Key::Ports => SettingsEdit::ShellPorts(false),
                 Key::PythonEnv => SettingsEdit::ShellPythonEnv(false),
                 Key::NodeVersion => SettingsEdit::ShellNodeVersion(false),
@@ -7203,6 +7218,23 @@ mod tests {
             dimmed(Some("Program icons are off."))
         );
         assert_eq!(pages::dependency(Key::TabIconColors, &icons(true)), free);
+        // The completion list is the integration's, dock or no dock.
+        for (mode, answer) in [
+            (ShellIntegration::Auto, free),
+            (ShellIntegration::Blocks, free),
+            (
+                ShellIntegration::Off,
+                dimmed(Some("Shell integration is Off.")),
+            ),
+        ] {
+            assert_eq!(
+                pages::dependency(
+                    Key::CompletionList,
+                    &with(&|s: &mut Settings| s.shell_integration = mode)
+                ),
+                answer
+            );
+        }
         // The dock's three rows need Shell integration to be Auto; the group says so, not the rows.
         let shell = |mode| with(&|s: &mut Settings| s.shell_integration = mode);
         for key in [Key::PythonEnv, Key::NodeVersion, Key::Ports] {

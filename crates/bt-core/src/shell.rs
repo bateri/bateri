@@ -107,11 +107,13 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use unicode_width::UnicodeWidthChar;
 
+use crate::complete::{self, CompletionEvent, CompletionRequest};
 use crate::dock::{self, DockPoint};
 use crate::grid_input::GridPos;
 use crate::notify::{self, NOTIFY_OSC, NOTIFY_PAYLOAD_LIMIT, Notification, Pending};
@@ -2899,6 +2901,11 @@ pub(crate) struct ShellLog {
     /// answer passes ([`Self::set_environment`]). Outside the context: the
     /// frame path draws the answer, never the report.
     environment: EnvironmentRequest,
+    /// What the shell offers for the word at its caret, while it waits for the
+    /// answer ([`crate::Session::answer_completion`]). The answer that ends the
+    /// wait takes it, and so does whatever else says the shell waits no more: its
+    /// own word, a mark, the line's end.
+    pub(crate) completion: Option<CompletionRequest>,
 }
 
 /// How many commands ended, by code: `ok` with `0`, `failed` with any other;
@@ -3203,6 +3210,7 @@ impl ShellLog {
             seen_in_past: Ends::default(),
             notes: Pending::default(),
             environment: EnvironmentRequest::default(),
+            completion: None,
         }
     }
 
@@ -3492,6 +3500,10 @@ impl ShellLog {
     /// of this lock would mark the tab finished: a reader of [`Self::results`] runs on another
     /// thread while the past is scanned (a program's report in it is told).
     pub(crate) fn apply_past_scan(&mut self, event: ScanEvent<'_>, answers: u64) -> ScanOutcome {
+        // The shell gave up on a request of the past long ago: no list is shown for it.
+        if matches!(event, ScanEvent::Complete { .. }) {
+            return ScanOutcome::default();
+        }
         let outcome = self.apply_scan_answering(event, answers);
         self.seen_in_past = self.ended();
         outcome
@@ -3524,6 +3536,18 @@ impl ShellLog {
         answers: u64,
     ) -> ScanOutcome {
         let mut outcome = ScanOutcome::default();
+        // A shell that waits for an answer prints nothing: a mark, or the line's end,
+        // says it waits no more, whatever kept it from saying so itself.
+        let waited = matches!(
+            event,
+            ScanEvent::Mark(_)
+                | ScanEvent::RemoteMark(_)
+                | ScanEvent::Dock(DockEvent::End)
+                | ScanEvent::RemoteDock {
+                    event: DockEvent::End,
+                    ..
+                }
+        ) && self.completion.take().is_some();
         match event {
             ScanEvent::Mark(mark) => {
                 // A new prompt ends what a program reported — ours, or the one of
@@ -3564,6 +3588,9 @@ impl ShellLog {
             ScanEvent::Notify(note) => {
                 self.notes.push(note);
                 outcome.notified = true;
+            }
+            ScanEvent::Complete { shell, event } => {
+                outcome.completion = self.apply_completion(shell, event);
             }
             // **While a remote session is active an identity-less OSC 8133 is
             // ignored**: the local shell is behind ssh and the only 8133 that can
@@ -3640,8 +3667,47 @@ impl ShellLog {
                 }
             }
         }
+        outcome.completion |= waited;
         self.observe_caret();
         outcome
+    }
+
+    /// Takes what a shell says about completing its word; `true` if the request that
+    /// waits changed.
+    ///
+    /// **The gate is the dock's**: the local form only outside a remote session
+    /// and at a prompt, our remote shell's under [`Self::remote_dock_gate`]. The
+    /// answer is written to whoever reads the terminal, so a request nobody but a
+    /// shell at its prompt can have made is the only one there is an answer to — a
+    /// file that is `cat`ed and holds one gets none.
+    fn apply_completion(&mut self, shell: Option<RemoteShell>, event: CompletionEvent) -> bool {
+        let taken = match shell {
+            Some(shell) => self.remote_dock_gate(shell),
+            None => self.context.remote.is_none() && self.at_prompt(),
+        };
+        if !taken {
+            return false;
+        }
+        match event {
+            CompletionEvent::Asked(all) => {
+                self.completion = Some(CompletionRequest {
+                    asked: Arc::new(all),
+                    found: None,
+                });
+                true
+            }
+            CompletionEvent::Found(all) => match &mut self.completion {
+                Some(request) if request.asked.id == all.id => {
+                    request.found = Some(Arc::new(all));
+                    true
+                }
+                _ => false,
+            },
+            CompletionEvent::Over(id) => self
+                .completion
+                .take_if(|request| request.asked.id == id)
+                .is_some(),
+        }
     }
 
     /// The running command's generation ([`Self::command`]); `None` if no command is
@@ -5012,6 +5078,17 @@ const PAYLOAD_LIMIT: usize = 256;
 /// the grid — the user still sees what they type, just not in the dock.
 const DOCK_PAYLOAD_LIMIT: usize = 64 * 1024;
 
+/// The number a shell's completion request comes on ([`complete`]); why it is not
+/// a letter of [`DOCK_OSC`] is that module's to say.
+const COMPLETE_OSC: u32 = 8134;
+
+/// The upper bound of the `ESC ] 8134 ;` payload, in bytes: [`complete::MAX_ITEMS`]
+/// matches of 128 bytes each, word and description together. The shell counts to
+/// the same bound and says it has more matches than it sent, so a payload past it
+/// is no request of ours and is dropped without a word: the shell lists the
+/// matches itself when no answer comes.
+const COMPLETE_PAYLOAD_LIMIT: usize = 256 * 1024;
+
 /// The directory arm's OSC number — not our choice but a contract we comply with.
 ///
 /// `7` is the de facto standard for "working directory": iTerm2, kitty, WezTerm,
@@ -5214,6 +5291,8 @@ enum Arm {
     Progress,
     /// [`NOTIFY_OSC`] — urxvt's notification.
     Notify,
+    /// [`COMPLETE_OSC`] — what the shell offers for the word at the caret.
+    Complete,
 }
 
 /// The answer of [`ShellLog::apply_scan_answering`]: the notifications the reader
@@ -5257,6 +5336,9 @@ pub(crate) struct ScanOutcome {
     pub(crate) status: bool,
     /// A program asked for a notification → [`crate::Wake::notification`].
     pub(crate) notified: bool,
+    /// The completion request that waits for an answer came, changed or went
+    /// ([`ShellLog::completion`]) → [`crate::Wake::completion_changed`].
+    pub(crate) completion: bool,
     /// The shell's environment report or the directory it was made in
     /// changed → [`crate::Wake::environment_changed`].
     pub(crate) environment: bool,
@@ -5326,6 +5408,13 @@ pub(crate) enum ScanEvent<'a> {
     /// A notification a program asked for (`OSC 9 ; text`, `OSC 777 ; notify ; …`):
     /// owned, rare.
     Notify(Notification),
+    /// What a shell says about completing the word at its caret ([`complete`]);
+    /// `shell` is our remote shell's identity, `None` the local form, as for the
+    /// dock's events. Owned: one per Tab.
+    Complete {
+        shell: Option<RemoteShell>,
+        event: CompletionEvent,
+    },
 }
 
 /// The mirror arm's events.
@@ -5453,6 +5542,9 @@ pub(crate) struct Scanner {
     progress: Vec<u8>,
     /// The payload after `777;`: a sixth buffer, the notification's bound.
     notify: Vec<u8>,
+    /// The payload after `8134;`: a seventh buffer, [`COMPLETE_PAYLOAD_LIMIT`];
+    /// empty but while a request is read.
+    complete: Vec<u8>,
     /// The intermediate buffer base64 output lands in; reused for every field.
     decoded: Vec<u8>,
     /// The mirror's decoded state — the buffer [`DockEvent::Update`] lends.
@@ -5498,6 +5590,7 @@ impl Scanner {
             status: Vec::new(),
             progress: Vec::new(),
             notify: Vec::new(),
+            complete: Vec::new(),
             decoded: Vec::new(),
             line: DockState::default(),
             path: String::new(),
@@ -5661,6 +5754,10 @@ impl Scanner {
                             self.notify.clear();
                             ScanState::Payload(Arm::Notify)
                         }
+                        (true, COMPLETE_OSC) => {
+                            self.complete.clear();
+                            ScanState::Payload(Arm::Complete)
+                        }
                         _ => ScanState::Skip,
                     };
                 }
@@ -5818,6 +5915,25 @@ impl Scanner {
                     self.notify.push(byte);
                 }
             }
+            ScanState::Payload(Arm::Complete) => {
+                if is_terminator(byte) {
+                    let (shell, body) = split_remote(&self.complete);
+                    let event = complete::parse(body);
+                    // The buffer goes with the request: one Tab in a while fills it,
+                    // and most sessions never do.
+                    self.complete = Vec::new();
+                    self.close(byte);
+                    if let Some(event) = event {
+                        on_event(ScanEvent::Complete { shell, event });
+                    }
+                } else if is_ignored(byte) {
+                } else if self.complete.len() == COMPLETE_PAYLOAD_LIMIT {
+                    self.complete = Vec::new();
+                    self.state = ScanState::Skip;
+                } else {
+                    self.complete.push(byte);
+                }
+            }
             ScanState::Skip => {
                 if is_terminator(byte) {
                     self.close(byte);
@@ -5886,6 +6002,7 @@ impl Scanner {
         self.status.clear();
         self.progress.clear();
         self.notify.clear();
+        self.complete.clear();
         self.state = if terminator == 0x1b {
             ScanState::Escape
         } else {
@@ -9355,7 +9472,8 @@ mod tests {
             | ScanEvent::CellSizeQuery
             | ScanEvent::Status(_)
             | ScanEvent::Progress(_)
-            | ScanEvent::Notify(_) => {}
+            | ScanEvent::Notify(_)
+            | ScanEvent::Complete { .. } => {}
         });
 
         assert_eq!(marks, vec![Mark::PromptEnd]);
@@ -12594,6 +12712,108 @@ mod tests {
         untouched(&log, "a branch");
     }
 
+    /// `8134;{body}`, whole.
+    fn completion(body: &str) -> Vec<u8> {
+        format!("\x1b]8134;{body}\x07").into_bytes()
+    }
+
+    const ASKED: &str = "q;1;0;s;s;0;dd;1,2;-,-;src/;site/;;";
+
+    fn asked(log: &ShellLog) -> Option<u32> {
+        log.completion.as_ref().map(|request| request.asked.id)
+    }
+
+    /// The answer to a request is written to whoever reads the terminal, so only a
+    /// shell at its prompt has one taken: not a file that is `cat`ed, not a program
+    /// behind an ssh, not a shell that is not the server's own.
+    #[test]
+    fn a_completion_request_is_taken_from_a_shell_at_its_prompt_only() {
+        let mut log = ShellLog::new(100);
+        feed(&mut log, &completion(ASKED));
+        assert_eq!(asked(&log), None, "a shell that printed no mark");
+        feed(&mut log, b"\x1b]133;A;bt_block=1\x07\x1b]133;B\x07");
+        feed(&mut log, &completion(ASKED));
+        assert_eq!(asked(&log), Some(1));
+        feed(&mut log, b"\x1b]133;C\x07");
+        assert_eq!(asked(&log), None, "the line was run: nobody waits");
+        feed(&mut log, &completion(ASKED));
+        assert_eq!(asked(&log), None, "a command's output");
+
+        let mine = completion(&format!("bt_remote=1.9.1;{ASKED}"));
+        let mut log = server_log();
+        feed(&mut log, &completion(ASKED));
+        assert_eq!(asked(&log), None, "no identity, over ssh");
+        feed(&mut log, &completion(&format!("bt_remote=2.9.1;{ASKED}")));
+        assert_eq!(asked(&log), None, "another shell's identity");
+        feed(&mut log, &mine);
+        assert_eq!(asked(&log), Some(1));
+        feed(&mut log, b"\x1b]133;C;bt_remote=1.9.1\x07");
+        assert_eq!(asked(&log), None);
+        feed(&mut log, &mine);
+        assert_eq!(asked(&log), None, "a command runs on the server");
+    }
+
+    #[test]
+    fn a_completion_request_lasts_until_the_shell_stops_waiting() {
+        let mut log = ShellLog::new(100);
+        feed(&mut log, b"\x1b]133;A;bt_block=1\x07\x1b]133;B\x07");
+        let mut scanner = Scanner::new();
+        let mut says = |log: &mut ShellLog, bytes: &[u8]| {
+            let mut told = false;
+            scanner.feed(bytes, |event| {
+                told |= log.apply_scan_answering(event, 0).completion;
+            });
+            told
+        };
+        assert!(says(&mut log, &completion(ASKED)));
+        assert!(
+            !says(&mut log, &completion("f;9;0;x;;0;d;1;-;xx/;")),
+            "of another request"
+        );
+        assert!(!says(&mut log, &completion("x;9")));
+        assert!(says(&mut log, &completion("f;1;0;x;;0;d;1;-;xx/;")));
+        let request = log.completion.as_ref().expect("the request waits on");
+        assert_eq!(request.asked.items.len(), 2);
+        assert_eq!(request.found.as_ref().map(|found| &*found.typed), Some("x"));
+        assert!(
+            !says(&mut log, &dock_update(1, "", "s", "", &[])),
+            "a mirror is not an end"
+        );
+        assert!(says(&mut log, &completion("x;1")));
+        assert!(log.completion.is_none());
+
+        // A line that ends, and a prompt that is drawn again, without a word of it.
+        for over in [&b"\x1b]8133;e\x07"[..], b"\x1b]133;A;bt_block=2\x07"] {
+            says(&mut log, &completion(ASKED));
+            assert!(says(&mut log, over));
+            assert!(log.completion.is_none());
+        }
+        // The past of a terminal shown again: whoever asked gave up long ago.
+        Scanner::new().feed(&completion(ASKED), |event| {
+            assert!(!log.apply_past_scan(event, 0).completion);
+        });
+        assert!(log.completion.is_none());
+    }
+
+    #[test]
+    fn a_completion_payload_past_its_bound_is_dropped_and_leaves_no_buffer() {
+        let mut scanner = Scanner::new();
+        let mut stream = b"\x1b]8134;q;1;0;".to_vec();
+        stream.extend(std::iter::repeat_n(b'x', COMPLETE_PAYLOAD_LIMIT));
+        stream.extend_from_slice(b"\x07");
+        stream.extend_from_slice(&completion(ASKED));
+        let mut seen = 0;
+        scanner.feed(&stream, |event| {
+            seen += 1;
+            let ScanEvent::Complete { shell: None, event } = event else {
+                panic!("not a request");
+            };
+            assert!(matches!(event, CompletionEvent::Asked(all) if all.items.len() == 2));
+        });
+        assert_eq!(seen, 1, "the one after it is still read");
+        assert_eq!(scanner.complete.capacity(), 0);
+    }
+
     /// A nested ssh is the remote shell's command (`Running` on its trail): the
     /// dock's input closes by itself and opens again at the prompt that follows.
     #[test]
@@ -13421,6 +13641,7 @@ mod tests {
                 ScanEvent::Status(report) => format!("status {report:?}"),
                 ScanEvent::Progress(report) => format!("progress {report:?}"),
                 ScanEvent::Notify(note) => format!("notify {note:?}"),
+                ScanEvent::Complete { event, .. } => format!("complete {event:?}"),
             });
         });
         assert_eq!(

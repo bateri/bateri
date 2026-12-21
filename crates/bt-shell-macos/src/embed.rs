@@ -190,6 +190,7 @@ pub fn shell_integration(
     let setting = settings.shell_integration;
     let wrapper = launch::integration_env(
         setting,
+        settings.shell_completion_list,
         child::shell,
         |kind| identity.script_dir(kind),
         child::bash_version,

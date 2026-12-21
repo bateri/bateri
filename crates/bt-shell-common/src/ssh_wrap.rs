@@ -808,13 +808,13 @@ const MAGIC: &str = "bateri_boot=1";
 /// **verbatim**, the remote zsh body beside them, bash's `ENV` file and fish's
 /// `vendor_conf.d` file, with the dock's functions each of the three shares with
 /// the Mac's own wrapper (`zsh/dock.zsh`, `bash/dock.bash`, `fish/dock.fish`: the
-/// same bytes, not a copy) and the agents' function each of the three shares too
+/// same bytes, not a copy), what hands zsh's completion to the terminal (`zsh/complete.zsh`) and the agents' function each of the three shares too
 /// (`zsh/agents.zsh`, `bash/agents.bash`, `fish/agents.fish`), the agent's command, the files a
 /// program is started through (`start`, `wrap/claude`), and the bootstrap. The hook that
 /// `wrap/claude` reads (`agents/claude.json`) and the skill it hands to the agent
 /// (`agents/claude-plugin/`) are not here: they are the settings' and are written by
 /// [`files_script_of`] ([`Wants`]).
-const REMOTE_FILES: [(&str, &str); 18] = [
+const REMOTE_FILES: [(&str, &str); 19] = [
     (
         "zsh/.zshenv",
         include_str!("../../../assets/shell/zsh/.zshenv"),
@@ -838,6 +838,10 @@ const REMOTE_FILES: [(&str, &str); 18] = [
     (
         "zsh/dock.zsh",
         include_str!("../../../assets/shell/zsh/dock.zsh"),
+    ),
+    (
+        "zsh/complete.zsh",
+        include_str!("../../../assets/shell/zsh/complete.zsh"),
     ),
     (
         "zsh/agents.zsh",
@@ -2962,6 +2966,10 @@ mod tests {
             (
                 "zsh/dock.zsh",
                 include_str!("../../../assets/shell/zsh/dock.zsh"),
+            ),
+            (
+                "zsh/complete.zsh",
+                include_str!("../../../assets/shell/zsh/complete.zsh"),
             ),
             (
                 "bash/dock.bash",

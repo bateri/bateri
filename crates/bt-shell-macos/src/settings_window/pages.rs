@@ -167,7 +167,10 @@ const FEEDBACK: &[Group] = &[
 ];
 
 const SHELL: &[Group] = &[
-    group(None, &[row(Key::ShellIntegration)]),
+    group(
+        None,
+        &[row(Key::ShellIntegration), row(Key::CompletionList)],
+    ),
     Group {
         title: Some("In the dock"),
         aside: dock_aside,
@@ -326,6 +329,7 @@ pub(super) fn label(key: Key) -> &'static str {
         Key::SmoothScroll => "Smooth scrolling",
         Key::ScrollBounce => "Bounce at the ends",
         Key::ShellIntegration => "Shell integration",
+        Key::CompletionList => "Completion list",
         Key::PythonEnv => "Python environment",
         Key::NodeVersion => "Node version",
         Key::Ports => "Listening ports",
@@ -477,6 +481,9 @@ pub(super) fn dependency(key: Key, settings: &Settings) -> Dependency {
         }
         Key::StatsInterval if settings.remote_stats.mode == RemoteStatsMode::Off => {
             Dependency::off(Some("Server load is Off."))
+        }
+        Key::CompletionList if settings.shell_integration == ShellIntegration::Off => {
+            Dependency::off(Some("Shell integration is Off."))
         }
         Key::PythonEnv | Key::NodeVersion | Key::Ports
             if settings.shell_integration != ShellIntegration::Auto =>

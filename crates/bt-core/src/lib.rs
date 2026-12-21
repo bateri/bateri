@@ -54,6 +54,7 @@ mod block_index;
 mod cluster;
 mod color;
 mod commands;
+mod complete;
 mod compose;
 mod dock;
 mod flow;
@@ -85,6 +86,9 @@ mod wake;
 pub use cluster::{ClusterId, Clusters};
 pub use color::{LinearRgba, Theme, contrast_ratio};
 pub use commands::{CommandId, CommandPhase, CommandState};
+pub use complete::{
+    Completion, CompletionAnswer, CompletionGroup, CompletionKind, CompletionRequest, Completions,
+};
 pub use dock::{
     Dock, DockBudget, DockButton, DockCaret, DockCols, DockEdit, EDIT_MAX, EditCells,
     FooterControl, FooterHit, PORTS_GLYPHS, PROGRAM_GLYPHS, STATS_GLYPHS, STATS_THRESHOLDS,

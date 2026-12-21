@@ -59,6 +59,8 @@ Choices:
   project the schemes come from, with its copyright line and license — MIT
   under the MIT text given once, Apache-2.0 under the Apache text the file
   already carries (alacritty_terminal's).
+- The code the shell scripts adapt (`SHELL_CODE`): the project, its copyright line and
+  what follows it, under the MIT text.
 """
 
 import json
@@ -365,6 +367,7 @@ def main():
     out += module_notices(pkgs)
     out += pdf_data_notices(pkgs)
 
+    out += shell_notices()
     out += theme_notices("Version 2.0" in "\n".join(out))
     out += font_notices()
     sys.stdout.write("\n".join(out))
@@ -481,6 +484,26 @@ def llvm_exception_notices(pkgs, crates):
         out += [notice, ""]
     out += [text, "", ""]
     return out
+
+
+# Code in `assets/shell` that follows another project's, all under the MIT License:
+# (title, copyright line, address, what follows it).
+SHELL_CODE = [
+    ("tern", "Copyright (c) 2026 Stencil Labs, Inc.", "https://github.com/stencil-hq/tern",
+     "zsh/complete.zsh: how the matches are recorded and put back on the line"),
+]
+
+
+def shell_notices():
+    """The notices of the code the shell scripts adapt."""
+    out = [RULE,
+           "Shell scripts. bateri's shell integration (Contents/Resources/shell, and the",
+           "files it writes to a server) follows code of these projects, used under the",
+           "MIT License; the license text follows the list.",
+           RULE, ""]
+    for title, copyright_line, url, what in SHELL_CODE:
+        out += [title, f"  {copyright_line}", f"  {url}", f"  {what}", ""]
+    return out + ["MIT License", "", MIT_TEXT, "", ""]
 
 
 def theme_notices(apache_given):

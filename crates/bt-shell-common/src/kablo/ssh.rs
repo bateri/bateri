@@ -884,6 +884,10 @@ impl Backend for SshBackend {
         (self.settings)().shell_integration.wants_dock()
     }
 
+    fn completion_list(&self) -> bool {
+        (self.settings)().shell_completion_list
+    }
+
     fn terminal_changed(&self, pane: &PaneUuid) {
         (self.changed)(pane);
     }

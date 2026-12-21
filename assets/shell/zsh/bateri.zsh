@@ -25,6 +25,9 @@
 #                   user's and the arms that feed the dock are never set up. Its
 #                   absence is the default, i.e. the dock EXISTS. The terminal
 #                   makes the decision, it is not asked here.
+#   BATERI_COMPLETE if `off`, Tab's matches are listed by zsh as they always were
+#                   (`[shell] completion_list = false`). Its absence is the
+#                   default: the terminal shows them.
 #
 # A KNOWN AND LIMITED DIFFERENCE: inside a top-level `source` zsh sets `$0` to
 # the path of the file being loaded; at a real startup it would be the shell's
@@ -105,6 +108,19 @@ if (( ! ${+__bateri_dock} )); then
   if (( __bateri_dock )); then
     __bateri_dock_start
   fi
+fi
+
+# THE COMPLETION LIST is in `complete.zsh`, shared with the remote wrapper: Tab's matches, handed
+# to the terminal to show. Decided once per shell, out of the environment and `source`d at the
+# top level, all for the dock's reasons; it stands without a dock too (`blocks`), since the list
+# is drawn at the caret, wherever the line is. Without the file Tab is the user's.
+if (( ! ${+__bateri_list} )); then
+  __bateri_list=0
+  if [[ $BATERI_COMPLETE != off && -r $__bateri_dir/complete.zsh ]] \
+    && source $__bateri_dir/complete.zsh; then
+    __bateri_list=1
+  fi
+  unset BATERI_COMPLETE
 fi
 
 # THE BINARY THAT DECIDES `ssh`'s WRAPPING: `BATERI_BIN`, the path of the
@@ -209,6 +225,9 @@ __bateri_hooks() {
   # debt list.
   if (( __bateri_dock )); then
     __bateri_dock_setup
+  fi
+  if (( __bateri_list )); then
+    __bateri_complete_setup
   fi
   # THE REMOTE INTEGRATION'S `ssh`: the user types plain `ssh`
   # and bateri decides whether the connection gets the remote bootstrap

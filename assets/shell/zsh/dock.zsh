@@ -366,11 +366,15 @@ typeset -g __bateri_dock_edit_wait=0.5
 __bateri_dock_edit() {
   emulate -L zsh
   local payload= ch=
+  local -i most=64
   while read -k 1 -t $__bateri_dock_edit_wait ch; do
     [[ $ch == $'\a' ]] && break
     payload+=$ch
-    # A legitimate payload is four numbers: reading without limit would swallow the line on a corrupt wire.
-    (( ${#payload} > 64 )) && break
+    # A legitimate payload is four numbers: reading without limit would swallow the line on a
+    # corrupt wire. The other one is an answer to the completion list that came too late
+    # (`complete.zsh`): it carries a line of text, and is read to its end to be dropped.
+    [[ $payload == c ]] && most=512
+    (( ${#payload} > most )) && break
   done
   if [[ $ch == $'\a' && $payload == d\;<->\;<->\;<-> ]]; then
     local -a field

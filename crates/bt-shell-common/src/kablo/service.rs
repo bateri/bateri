@@ -686,6 +686,12 @@ pub trait Backend: Send + Sync + 'static {
         true
     }
 
+    /// Whether the shells of a new terminal hand Tab's matches to the terminal to show (the
+    /// settings' `[shell] completion_list`), as the Mac's own do.
+    fn completion_list(&self) -> bool {
+        true
+    }
+
     /// The connection to the server of the terminal `pane` shows went or came
     /// back: told once per **change** of what the pane looks like
     /// ([`PaneLink::is_passive`]), never per attempt — the clock that tries
@@ -6217,9 +6223,14 @@ fn new_session(shared: &Shared, pane: &PaneInfo) -> NewSession {
         pane.tab.as_ref(),
     );
     // The dock's tier goes with the terminal, in its environment: the shells there read it, and
-    // `bateri` (the agent's command) hands it to the terminals it opens.
+    // `bateri` (the agent's command) hands it to the terminals it opens. So does whether Tab's
+    // matches are handed over.
     if !shared.backend.dock() {
         spec.env.push((b"BATERI_DOCK".to_vec(), b"off".to_vec()));
+    }
+    if !shared.backend.completion_list() {
+        spec.env
+            .push((b"BATERI_COMPLETE".to_vec(), b"off".to_vec()));
     }
     spec.history = shared.backend.history();
     // The shell asks the moment it starts, a round trip before the pane can have attached: its

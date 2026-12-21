@@ -53,8 +53,9 @@ existing file — comments, order, keys it does not recognize — is touched.
 
 A change takes effect **the moment you save** — in the settings file and in
 the file of the theme in use alike; the shell and the program inside it keep
-running. The one exception is [`[shell] integration`](#shell): the shell has
-already been started, so that key takes effect in the next session. It does
+running. The exceptions are both in [`[shell]`](#shell), for a shell that has
+already been started: `integration` takes effect in the next session, and so
+does turning `completion_list` on (turning it off works at once). It does
 not matter how your editor saves (writing in place, truncating, a temporary
 file moved over the original, writing to the target of a symbolic link). The
 system's light/dark appearance is also followed live: while the theme is
@@ -529,6 +530,13 @@ dock_arrival = "ripple"
 # Unlike every other key here, this one only takes effect in shells started
 # after the change; shells already open keep what they were started with.
 integration = "auto"
+# true | false. Shows what Tab offers in a list at the cursor: type to narrow
+# it, move with the arrows, Return or Tab puts the choice on the line, Esc
+# closes it. false leaves the matches to your shell, which prints them under
+# the line. A Tab you gave to something else (fzf-tab, a widget of your own)
+# is never taken. Turning it off works at once; turning it on, in shells
+# started after the change.
+completion_list = true
 # true | false. Shows the ports your programs listen on at the right of the
 # dock's bottom line, like ↗ :3000 for a dev server, and lists them under
 # Shell > Open Port. Click one to see them all, Command-click a port to open
@@ -2156,6 +2164,7 @@ The rules are the same for all of them:
 ```toml
 [shell]
 integration = "auto"
+completion_list = true
 ports = true
 python_env = true
 node_version = true
@@ -2164,6 +2173,7 @@ node_version = true
 | key | type | default | meaning |
 |---|---|---|---|
 | `integration` | `"auto"`, `"blocks"` or `"off"` | `"auto"` | whether to set up integration in the shell, and how much |
+| `completion_list` | `true` or `false` | `true` | whether Tab's matches open in a list at the cursor |
 | `ports` | `true` or `false` | `true` | whether the dock shows the ports the tab's programs listen on |
 | `python_env` | `true` or `false` | `true` | whether the dock's bottom line starts with the active Python environment |
 | `node_version` | `true` or `false` | `true` | whether the dock's bottom line shows the Node version in a Node project |

@@ -1654,6 +1654,11 @@ pub struct Settings {
     /// `[shell] integration`: whether the shell wrapper is installed. Takes effect
     /// **in the next session** ([`ShellIntegration`]).
     pub shell_integration: ShellIntegration,
+    /// `[shell] completion_list`: whether the shell hands Tab's matches to the
+    /// terminal to show ([`crate::Session::completion`]). A shell started while it is
+    /// off never does; one that does is told no from the moment it is turned
+    /// off. Doesn't enter `TerminalOptions`.
+    pub shell_completion_list: bool,
     /// `[shell] ports`: whether the dock's context row shows the TCP ports the
     /// pane's programs listen on (`↗ :3000`), and Shell ▸ Open Port ▸ lists
     /// them. Takes effect at once. Doesn't enter `TerminalOptions`.
@@ -1791,6 +1796,7 @@ impl Default for Settings {
             erase: Erase::default(),
             dock_arrival: DockArrival::default(),
             shell_integration: ShellIntegration::default(),
+            shell_completion_list: true,
             shell_ports: true,
             shell_python_env: true,
             shell_node_version: true,
@@ -1949,6 +1955,8 @@ pub enum SettingsEdit {
     Erase(Erase),
     DockArrival(DockArrival),
     ShellIntegration(ShellIntegration),
+    /// The settings window's "Completion list": `[shell] completion_list`.
+    ShellCompletionList(bool),
     /// The settings window's "Show listening ports": `[shell] ports`.
     ShellPorts(bool),
     /// The settings window's "Show Python environment": `[shell] python_env`.
@@ -2159,6 +2167,7 @@ impl SettingsEdit {
             Self::Erase(_) => ("motion", "erase", "motion.erase"),
             Self::DockArrival(_) => ("motion", "dock_arrival", "motion.dock_arrival"),
             Self::ShellIntegration(_) => ("shell", "integration", "shell.integration"),
+            Self::ShellCompletionList(_) => ("shell", "completion_list", "shell.completion_list"),
             Self::ShellPorts(_) => ("shell", "ports", "shell.ports"),
             Self::ShellPythonEnv(_) => ("shell", "python_env", "shell.python_env"),
             Self::ShellNodeVersion(_) => ("shell", "node_version", "shell.node_version"),
@@ -2257,6 +2266,7 @@ impl SettingsEdit {
             // Decided from the text in `with_edit`, which is the only caller.
             Self::RemoteIntegrationUpdated => String::new().into(),
             Self::DownloadNotify(on)
+            | Self::ShellCompletionList(on)
             | Self::ShellPorts(on)
             | Self::ShellPythonEnv(on)
             | Self::ShellNodeVersion(on)
@@ -2550,6 +2560,13 @@ dock_arrival = "ripple"
 # Unlike every other key here, this one only takes effect in shells started
 # after the change; shells already open keep what they were started with.
 integration = "auto"
+# true | false. Shows what Tab offers in a list at the cursor: type to narrow
+# it, move with the arrows, Return or Tab puts the choice on the line, Esc
+# closes it. false leaves the matches to your shell, which prints them under
+# the line. A Tab you gave to something else (fzf-tab, a widget of your own)
+# is never taken. Turning it off works at once; turning it on, in shells
+# started after the change.
+completion_list = true
 # true | false. Shows the ports your programs listen on at the right of the
 # dock's bottom line, like ↗ :3000 for a dev server, and lists them under
 # Shell > Open Port. Click one to see them all, Command-click a port to open
@@ -3268,6 +3285,15 @@ animate = true
                         &mut parsed.diagnostics,
                     );
                 }
+                if let Some(item) = shell.get("completion_list") {
+                    parsed.settings.shell_completion_list = boolean(
+                        text,
+                        item,
+                        "shell.completion_list",
+                        fallback.shell_completion_list,
+                        &mut parsed.diagnostics,
+                    );
+                }
                 if let Some(item) = shell.get("ports") {
                     parsed.settings.shell_ports = boolean(
                         text,
@@ -3308,6 +3334,7 @@ animate = true
             }
             None if root.contains_key("shell") => {
                 parsed.settings.shell_integration = fallback.shell_integration;
+                parsed.settings.shell_completion_list = fallback.shell_completion_list;
                 parsed.settings.shell_ports = fallback.shell_ports;
                 parsed.settings.shell_python_env = fallback.shell_python_env;
                 parsed.settings.shell_node_version = fallback.shell_node_version;
@@ -5515,6 +5542,7 @@ mod tests {
             ("motion", "erase"),
             ("motion", "dock_arrival"),
             ("shell", "integration"),
+            ("shell", "completion_list"),
             ("shell", "ports"),
             ("shell", "python_env"),
             ("shell", "node_version"),
@@ -5747,6 +5775,7 @@ mod tests {
             erase: Erase::Recede,
             dock_arrival: DockArrival::Ripple,
             shell_integration: ShellIntegration::Auto,
+            shell_completion_list: true,
             shell_ports: true,
             shell_python_env: true,
             shell_node_version: true,
@@ -9544,6 +9573,7 @@ cursor = \"spring\"
             SettingsEdit::ShellIntegration(integration) => {
                 settings.shell_integration = integration;
             }
+            SettingsEdit::ShellCompletionList(on) => settings.shell_completion_list = on,
             SettingsEdit::ShellPorts(on) => settings.shell_ports = on,
             SettingsEdit::ShellPythonEnv(on) => settings.shell_python_env = on,
             SettingsEdit::ShellNodeVersion(on) => settings.shell_node_version = on,
@@ -9704,6 +9734,7 @@ cursor = \"spring\"
             SettingsEdit::AppsOpenWith(String::new()),
             SettingsEdit::AppsOpenLinksWith("browserpen".to_owned()),
             SettingsEdit::AppsOpenLinksWith(String::new()),
+            SettingsEdit::ShellCompletionList(false),
             SettingsEdit::ShellPorts(false),
             SettingsEdit::ShellPythonEnv(false),
             SettingsEdit::ShellNodeVersion(false),

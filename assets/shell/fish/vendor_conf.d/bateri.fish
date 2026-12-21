@@ -53,7 +53,7 @@ if test "$BATERI_DOCK" = off
 else
     set -g __bateri_dock 1
 end
-set -e BATERI_DOCK
+set -e BATERI_DOCK BATERI_COMPLETE
 
 status is-interactive; or return
 

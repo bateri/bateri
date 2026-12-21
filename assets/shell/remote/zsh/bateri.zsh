@@ -45,6 +45,18 @@ if (( ! ${+__bateri_dock} )); then
   fi
 fi
 
+# THE COMPLETION LIST (`complete.zsh`, beside this file, shared with the Mac's own wrapper), under
+# the dock's rules: wanted by the Mac (`BATERI_COMPLETE=off` is its `[shell] completion_list =
+# false`; read, and left in the environment for the terminals `bateri` opens), and only in a shell
+# with an identity, which a request to the terminal carries. It stands without a dock too.
+if (( ! ${+__bateri_list} )); then
+  __bateri_list=0
+  if [[ $BATERI_COMPLETE != off && $__bateri_rblock == <-> && -r $__bateri_dir/complete.zsh ]] \
+    && source $__bateri_dir/complete.zsh; then
+    __bateri_list=1
+  fi
+fi
+
 # `.zshrc` calls it after the user's file; `add-zsh-hook` appends, so ours runs
 # after the user's hooks.
 __bateri_hooks() {
@@ -83,6 +95,9 @@ __bateri_hooks() {
       # `zle reset-prompt`) keeps it; the identity is the one every mark of this shell carries.
       typeset -g __bateri_anchor=$'%{\e]8;;bateri://rblock/'$__bateri_rshell$'.%9v\a%}'
       __bateri_dock_setup
+    fi
+    if (( __bateri_list )); then
+      __bateri_complete_setup
     fi
   fi
 }

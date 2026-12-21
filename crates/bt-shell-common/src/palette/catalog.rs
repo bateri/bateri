@@ -520,7 +520,7 @@ macro_rules! number {
 const WHILE_MATCHING_SYSTEM: Option<&str> = Some("while Theme is Match System");
 const NEW_SHELLS: Option<&str> = Some("new shells only");
 
-static CATALOG: [Setting; 42] = [
+static CATALOG: [Setting; 43] = [
     Setting {
         key: "appearance.theme",
         section: Section::Appearance,
@@ -918,6 +918,16 @@ static CATALOG: [Setting; 42] = [
         SettingsEdit::ShellIntegration
     ),
     toggle!(
+        "shell.completion_list",
+        Shell,
+        "Completion List",
+        "tab autocomplete suggestions",
+        false,
+        None,
+        |s| s.shell_completion_list,
+        SettingsEdit::ShellCompletionList
+    ),
+    toggle!(
         "shell.ports",
         Shell,
         "Listening Ports",
@@ -1018,8 +1028,8 @@ mod tests {
     }
 
     #[test]
-    fn the_catalog_lists_the_forty_two_settings_once_each() {
-        assert_eq!(all().len(), 42);
+    fn the_catalog_lists_the_forty_three_settings_once_each() {
+        assert_eq!(all().len(), 43);
         for (n, setting) in all().iter().enumerate() {
             assert!(
                 all()[n + 1..]
@@ -1159,8 +1169,8 @@ mod tests {
         assert_eq!(dark.subtitle, "while Theme is Match System");
         assert_eq!(dark.value.as_deref(), Some("bateri"));
         // The font's own options are the machine's, so only the table is counted.
-        assert_eq!(all().len(), 42);
-        assert_eq!(rows(&settings).len(), 42 + font_rows(&settings).len());
+        assert_eq!(all().len(), 43);
+        assert_eq!(rows(&settings).len(), 43 + font_rows(&settings).len());
     }
 
     #[test]

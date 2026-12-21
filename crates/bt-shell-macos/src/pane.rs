@@ -43,9 +43,10 @@ use std::time::{Duration, Instant};
 
 use bt_core::pencere::{Action, ShellGroup, State, ViewOptions, font_stack};
 use bt_core::{
-    BlockHandle, BlockInfo, Chord, CommandId, CommandPhase, ContentEdge, FontOptions, Osc52,
-    PaneUuid, ProgramBar, RemoteFiles, RemoteTarget, ScrollBounce, SearchCover, SearchDirection,
-    SearchReport, SearchStatus, Session, SessionOptions, Settings, Theme, Transfer, TtyModes, Wake,
+    BlockHandle, BlockInfo, Chord, CommandId, CommandPhase, CompletionAnswer, ContentEdge,
+    FontOptions, Osc52, PaneUuid, ProgramBar, RemoteFiles, RemoteTarget, ScrollBounce, SearchCover,
+    SearchDirection, SearchReport, SearchStatus, Session, SessionOptions, Settings, Theme,
+    Transfer, TtyModes, Wake,
 };
 use bt_core::{load_shell, smoke_shell};
 use bt_gpu::{
@@ -1986,6 +1987,21 @@ impl Wake for ShellWake {
             for note in session.take_notifications() {
                 pane.host()
                     .program_notification(id, note.title.as_deref(), &note.body);
+            }
+        });
+    }
+
+    fn completion_changed(&self) {
+        // Reader thread. The shell waits for the answer, so there is one job per word
+        // of it, none folded into another.
+        let (id, lookup) = (self.id, self.lookup);
+        DispatchQueue::main().exec_async(move || {
+            // audit: a block running on the main queue is on the main thread by definition.
+            let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
+            if let Some(session) = lookup(mtm, id).and_then(|pane| pane.session().cloned())
+                && let Some(request) = session.completion()
+            {
+                session.answer_completion(request.asked.id, CompletionAnswer::Declined);
             }
         });
     }

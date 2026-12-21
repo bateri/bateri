@@ -178,9 +178,9 @@ fn info_plist_template_carries_the_updater_keys() {
     );
 }
 
-/// The zsh wrapper's inventory is **exactly** these eight files (the ZDOTDIR
+/// The zsh wrapper's inventory is **exactly** these nine files (the ZDOTDIR
 /// swap, `zdotdir.zsh`, the dock's functions, `dock.zsh`, and the agents' function, `agents.zsh`,
-/// joined with remote shell integration).
+/// joined with remote shell integration; `complete.zsh` hands Tab's matches to the terminal).
 ///
 /// The "nothing missing" half is also asked by `bt-shell-common` (the test of
 /// `child::zsh_wrapper_dir`); the half this one alone sees is **the excess**.
@@ -223,6 +223,7 @@ fn zsh_wrapper_inventory_is_exactly_what_the_bundle_copies() {
             ".zshrc",
             "agents.zsh",
             "bateri.zsh",
+            "complete.zsh",
             "dock.zsh",
             "zdotdir.zsh"
         ],

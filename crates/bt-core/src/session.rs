@@ -79,6 +79,7 @@ use crate::block_index::{self, BlockPass, Observation};
 use crate::cluster::{ClusterId, Clusters};
 use crate::color::{self, LinearRgba, Theme};
 use crate::commands::{CommandId, CommandPhase, CommandState, command_state};
+use crate::complete::{CompletionAnswer, CompletionRequest};
 use crate::compose::Compose;
 use crate::dock::{self, Dock, DockBudget, DockCols, DockEdit, DockPoint};
 use crate::flow::Flow;
@@ -2946,6 +2947,9 @@ impl io::Read for TappedPty {
             }
             if outcome.notified {
                 wake.notification();
+            }
+            if outcome.completion {
+                wake.completion_changed();
             }
             if outcome.prompt
                 && let Some(line) = initial_input.take()
@@ -13208,6 +13212,43 @@ impl Session {
         self.send_input(|mode| input::typed_text(text, mode));
     }
 
+    /// What the shell offers for the word at its caret, while it waits for an
+    /// answer ([`Session::answer_completion`]); `None` when it waits for none.
+    pub fn completion(&self) -> Option<CompletionRequest> {
+        lock(&self.shell).completion.clone()
+    }
+
+    /// Answers the shell's completion request `id`. `false`, and nothing is sent,
+    /// if that request does not wait any more: an answer the shell does not read
+    /// would be read by whatever reads the terminal next.
+    ///
+    /// The answers that change the line are the user's input and go the way of a
+    /// key ([`Session::send_input`]): the mirror the shell prints after them is the
+    /// reply the dock's freshness gate waits for. The others change nothing, and go
+    /// the way of the terminal's own replies.
+    pub fn answer_completion(&self, id: u32, answer: CompletionAnswer<'_>) -> bool {
+        {
+            let mut log = lock(&self.shell);
+            let waits = log
+                .completion
+                .as_ref()
+                .is_some_and(|request| request.asked.id == id);
+            if !waits {
+                return false;
+            }
+            if answer.ends() {
+                log.completion = None;
+            }
+        }
+        let bytes = answer.bytes(id);
+        if answer.edits() {
+            self.send_input(|_| bytes);
+        } else {
+            self.adapter.input(bytes);
+        }
+        true
+    }
+
     /// Shows the text an input method is composing — a dead key waiting for
     /// its letter, a word being converted — at the caret, wherever it is; an
     /// empty `text` takes it away. `caret` is the input method's own, in
@@ -14497,6 +14538,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::complete::CompletionKind;
     use crate::settings::HostMark;
     use crate::shell::{DockContext, DockFault, DockState, DockStatus, HighlightColor, ShellPhase};
 
@@ -19531,6 +19573,181 @@ mod tests {
         session.write(b"Y");
         wait_edited(&session, &mut dock, "wYZld");
 
+        session.shutdown();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Startup lines for a shell whose request waits for a test on a busy machine.
+    const PATIENT: &str = "__bateri_cmp_wait=20\n";
+
+    /// A real zsh with the completion system set up, in a folder of its own: `src/`, `site/` and
+    /// a name with a space in it. The session is at an empty prompt.
+    /// `rc` ends its startup file.
+    fn spawn_completing_zsh(name: &str, dock: bool, rc: &str) -> (Session, PathBuf) {
+        let home = empty_home(name);
+        std::fs::write(
+            home.join(".zshrc"),
+            format!("autoload -Uz compinit; compinit -u -D\ncd ~/work\n{rc}"),
+        )
+        .expect("the startup file");
+        for folder in ["work/src", "work/site"] {
+            std::fs::create_dir_all(home.join(folder)).expect("a folder");
+        }
+        std::fs::write(home.join("work/s p.txt"), "").expect("a file");
+        let mut options = test_options(("/bin/zsh".into(), vec!["-i".into()]), 60);
+        options.dock = dock;
+        let mut env = vec![
+            ("HOME", home.display().to_string()),
+            ("ZDOTDIR", wrapper_dir().display().to_string()),
+        ];
+        if !dock {
+            env.push(("BATERI_DOCK", "off".to_owned()));
+        }
+        for (key, value) in env {
+            options.env.insert(key.into(), value);
+        }
+        let session = Session::spawn(options, Arc::new(TestWake::default())).unwrap();
+        wait_until("no prompt", Duration::from_secs(10), || {
+            if dock {
+                session.can_edit_dock()
+            } else {
+                lock(&session.shell).at_prompt()
+            }
+        });
+        (session, home)
+    }
+
+    /// Types `line` and a Tab; the request the shell answers it with.
+    fn completion_of(session: &Session, line: &str) -> CompletionRequest {
+        session.write(line.as_bytes());
+        session.write(b"\t");
+        wait_until("no request came", Duration::from_secs(10), || {
+            session.completion().is_some()
+        });
+        session.completion().expect("the request")
+    }
+
+    #[test]
+    fn tab_hands_the_matches_to_the_terminal_and_the_pick_comes_back_quoted() {
+        let (session, home) = spawn_completing_zsh("complete-pick", true, PATIENT);
+        let mut dock = DockState::default();
+        let asked = completion_of(&session, "ls s").asked;
+        assert_eq!((&*asked.typed, &*asked.word), ("s", "s"));
+        assert!(!asked.more);
+        let mut words: Vec<_> = asked
+            .items
+            .iter()
+            .map(|item| (&*item.word, item.kind))
+            .collect();
+        words.sort_by_key(|(word, _)| *word);
+        assert_eq!(
+            words,
+            [
+                ("s p.txt", CompletionKind::File),
+                ("site/", CompletionKind::Folder),
+                ("src/", CompletionKind::Folder),
+            ]
+        );
+        let number = |word: &str| {
+            let found = asked.items.iter().find(|item| item.word == word);
+            found.expect("the match").number
+        };
+
+        assert!(session.answer_completion(asked.id, CompletionAnswer::Shown));
+        assert!(session.answer_completion(asked.id, CompletionAnswer::Find("rc")));
+        wait_until("nothing was found", Duration::from_secs(5), || {
+            session
+                .completion()
+                .is_some_and(|request| request.found.is_some())
+        });
+        let found = session.completion().and_then(|request| request.found);
+        let found = found.expect("what was found");
+        assert_eq!((&*found.typed, found.items.len()), ("rc", 1));
+        assert_eq!(found.items[0].number, number("src/"), "one numbering");
+
+        let pick = CompletionAnswer::Pick(number("s p.txt"));
+        assert!(session.answer_completion(asked.id, pick));
+        assert!(session.completion().is_none(), "the pick ends the wait");
+        assert!(!session.answer_completion(asked.id, pick), "nobody waits");
+        wait_edited(&session, &mut dock, "ls s\\ p.txt ");
+        session.shutdown();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_list_that_is_left_keeps_what_was_typed_and_gives_the_shell_its_keys_back() {
+        let (session, home) = spawn_completing_zsh("complete-leave", true, PATIENT);
+        let mut dock = DockState::default();
+        // What was typed into the list goes on the line.
+        let asked = completion_of(&session, "ls s").asked;
+        assert!(session.answer_completion(asked.id, CompletionAnswer::Shown));
+        assert!(session.answer_completion(asked.id, CompletionAnswer::Keep("rc/x")));
+        wait_edited(&session, &mut dock, "ls src/x");
+        session.write(b"\x15");
+        wait_edited(&session, &mut dock, "");
+        // A key that reaches the shell while it waits is a key on the line, and the list's end.
+        let asked = completion_of(&session, "ls s").asked;
+        assert!(session.answer_completion(asked.id, CompletionAnswer::Shown));
+        session.write(b"r");
+        wait_edited(&session, &mut dock, "ls sr");
+        assert!(session.completion().is_none(), "the shell said it is over");
+        session.write(b"\x15");
+        wait_edited(&session, &mut dock, "");
+        // No list: zsh lists the matches in the grid, and the line stays.
+        let asked = completion_of(&session, "ls s").asked;
+        assert!(session.answer_completion(asked.id, CompletionAnswer::Declined));
+        wait_edited(&session, &mut dock, "ls s");
+        session.shutdown();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// One match needs no list, a terminal that says nothing gets none, and a Tab the user gave to
+    /// a widget of their own is theirs.
+    #[test]
+    fn tab_is_the_shells_own_where_there_is_no_list_to_show() {
+        let (session, home) = spawn_completing_zsh("complete-own", true, "");
+        let mut dock = DockState::default();
+        session.write(b"ls sr\t");
+        wait_edited(&session, &mut dock, "ls src/");
+        assert!(session.completion().is_none(), "one match");
+        session.write(b"\x15");
+        wait_edited(&session, &mut dock, "");
+        completion_of(&session, "ls s");
+        wait_until("the shell waits on", Duration::from_secs(5), || {
+            session.completion().is_none()
+        });
+        wait_edited(&session, &mut dock, "ls s");
+        session.shutdown();
+        let _ = std::fs::remove_dir_all(&home);
+
+        let (session, home) = spawn_completing_zsh(
+            "complete-theirs",
+            true,
+            "mine() { LBUFFER+=mine }; zle -N mine; bindkey '^I' mine\n",
+        );
+        session.write(b"ls s\t");
+        wait_edited(&session, &mut dock, "ls smine");
+        assert!(session.completion().is_none());
+        session.shutdown();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn without_a_dock_the_line_completes_where_it_is() {
+        let (session, home) = spawn_completing_zsh("complete-blocks", false, PATIENT);
+        let asked = completion_of(&session, "cd s").asked;
+        let src = asked.items.iter().find(|item| item.word == "src/");
+        let pick = CompletionAnswer::Pick(src.expect("the folder").number);
+        assert!(session.answer_completion(asked.id, CompletionAnswer::Shown));
+        assert!(session.answer_completion(asked.id, pick));
+        // An answer that comes when nobody waits is not typed into the line, here as with
+        // the dock's widget.
+        session.write(&CompletionAnswer::Shown.bytes(asked.id));
+        session.write(b"; pwd >~/out\r");
+        let out = home.join("out");
+        wait_until("the line did not run", Duration::from_secs(5), || {
+            std::fs::read_to_string(&out).is_ok_and(|text| text.ends_with("/work/src\n"))
+        });
         session.shutdown();
         let _ = std::fs::remove_dir_all(&home);
     }

@@ -300,6 +300,23 @@ pub trait Wake: Send + Sync + 'static {
     /// one** job to its queue.
     fn notification(&self);
 
+    /// The shell offers matches for the word at its caret and waits for an
+    /// answer, sent the ones a filter found, or waits no more: the receiver reads
+    /// [`crate::Session::completion`] and answers with
+    /// [`crate::Session::answer_completion`]. **The answer is awaited**: a shell
+    /// that hears nothing for a moment lists the matches itself, so a receiver
+    /// that shows no list says so at once.
+    ///
+    /// **Edge-triggered and payload-free** (the precedent is
+    /// [`Wake::notification`]): once per Tab. It arrives on the reader thread
+    /// after the ledger's leaf lock has been released; the contract assumes the
+    /// `Term` lock may be held and the three prohibitions above apply. The
+    /// implementor posts **at most one** job to its queue.
+    ///
+    /// **Has a default body, empty**, as [`Wake::view_changed`] does: the shell's
+    /// own list is what a receiver without one gets.
+    fn completion_changed(&self) {}
+
     /// A program in the pane is showing, or has stopped showing, a view
     /// ([`crate::pencere`]): the desk has something for the shell to take
     /// ([`crate::Session::take_view_actions`]) — a view to start, a message for

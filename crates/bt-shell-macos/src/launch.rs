@@ -161,6 +161,7 @@ pub(crate) fn shell_env(runs: &PaneRuns) -> Vec<(String, String)> {
 /// several and the caller chains it next to `locale_env()`.
 pub(crate) fn integration_env(
     setting: ShellIntegration,
+    completion_list: bool,
     shell: impl FnOnce() -> Option<PathBuf>,
     script_dir: impl FnOnce(child::ShellKind) -> Option<PathBuf>,
     bash_version: impl FnOnce(&Path) -> Option<child::BashVersion>,
@@ -211,6 +212,11 @@ pub(crate) fn integration_env(
     // from the same predicate (`kablo::Backend::dock`, as `BATERI_DOCK=off` in its environment).
     if !setting.wants_dock() {
         env.push(("BATERI_DOCK".to_owned(), "off".to_owned()));
+    }
+    // `[shell] completion_list`, by the same rule: only the setting that differs from the
+    // default is sent. The list does not depend on the dock, so neither does this.
+    if !completion_list {
+        env.push(("BATERI_COMPLETE".to_owned(), "off".to_owned()));
     }
     Integration {
         env,

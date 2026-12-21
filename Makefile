@@ -537,8 +537,9 @@ bundle: sparkle
 	@# as long as ZDOTDIR points at our directory, an arm that writes there
 	@# (`/etc/zshrc` once spawned a `.zsh_history` there) or a
 	@# `.DS_Store` would silently enter the product through a recursive copy.
-	@# That the directory's inventory is EXACTLY these eight files (the dock's
-	@# functions, `dock.zsh`, and the agents' function, `agents.zsh`, among them) is tested
+	@# That the directory's inventory is EXACTLY these nine files (the dock's
+	@# functions, `dock.zsh`, the completion's, `complete.zsh`, and the agents' function,
+	@# `agents.zsh`, among them) is tested
 	@# by `bundle_assets`; fish's is the file below, in the `vendor_conf.d`
 	@# fish reads it from (`shell/` is the `XDG_DATA_DIRS` entry that
 	@# makes fish find it) and its dock's functions, `dock.fish`, and the agents' function,
@@ -549,7 +550,8 @@ bundle: sparkle
 	mkdir -p $(STAGE)/Contents/Resources/shell/zsh
 	cp assets/shell/zsh/.zshenv assets/shell/zsh/.zprofile assets/shell/zsh/.zshrc \
 		assets/shell/zsh/.zlogin assets/shell/zsh/bateri.zsh assets/shell/zsh/dock.zsh \
-		assets/shell/zsh/agents.zsh assets/shell/zsh/zdotdir.zsh $(STAGE)/Contents/Resources/shell/zsh/
+		assets/shell/zsh/complete.zsh assets/shell/zsh/agents.zsh assets/shell/zsh/zdotdir.zsh \
+		$(STAGE)/Contents/Resources/shell/zsh/
 	mkdir -p $(STAGE)/Contents/Resources/shell/fish/vendor_conf.d
 	cp assets/shell/fish/vendor_conf.d/bateri.fish $(STAGE)/Contents/Resources/shell/fish/vendor_conf.d/
 	cp assets/shell/fish/dock.fish assets/shell/fish/agents.fish $(STAGE)/Contents/Resources/shell/fish/
@@ -620,7 +622,7 @@ bundle: sparkle
 	for f in Credits.html THIRD-PARTY-LICENSES.txt; do \
 		cmp -s assets/bundle/$$f $$c/Resources/$$f || fail "$$f is not in the package or differs from the input"; \
 	done; \
-	for f in zsh/.zshenv zsh/.zprofile zsh/.zshrc zsh/.zlogin zsh/bateri.zsh zsh/dock.zsh zsh/agents.zsh zsh/zdotdir.zsh fish/vendor_conf.d/bateri.fish fish/dock.fish fish/agents.fish bash/bateri.bash bash/dock.bash bash/agents.bash; do \
+	for f in zsh/.zshenv zsh/.zprofile zsh/.zshrc zsh/.zlogin zsh/bateri.zsh zsh/dock.zsh zsh/complete.zsh zsh/agents.zsh zsh/zdotdir.zsh fish/vendor_conf.d/bateri.fish fish/dock.fish fish/agents.fish bash/bateri.bash bash/dock.bash bash/agents.bash; do \
 		cmp -s assets/shell/$$f $$c/Resources/shell/$$f || fail "shell/$$f is not in the package or differs from the input"; \
 	done; \
 	fd=$$c/Resources/fonts; \
