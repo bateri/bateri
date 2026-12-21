@@ -54,6 +54,7 @@ mod block_index;
 mod cluster;
 mod color;
 mod commands;
+mod compose;
 mod dock;
 mod flow;
 mod graphics;

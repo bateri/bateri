@@ -2374,7 +2374,7 @@ fn place_dock(
     fx: Option<&mut GlyphFx>,
     shape: &dyn Fn(&mut [GlyphCell], Above<'_>),
     theme: &Theme,
-) -> Option<(DockCaret, LinearRgba)> {
+) -> Option<DockHome> {
     let mut dock_caret = None;
     if view.dock_rows > 0 {
         // **The layout before the cells** (`Frame::set_dock_input_rows`):
@@ -2474,7 +2474,11 @@ fn place_dock(
             frame.suppress_dock(fx);
             frame.set_dock_fx(fx.iter(), fx.clusters(), theme.cursor_linear());
         }
-        dock_caret = dock.caret.map(|at| (at, dock.caret_text));
+        dock_caret = dock.caret.map(|at| DockHome {
+            at,
+            text: dock.caret_text,
+            composing: dock.composing,
+        });
         // The dock's selection is the grid's shape and colour uniform; the
         // colour was written above with `push_selection` — one selection per
         // window, one colour.
@@ -2502,6 +2506,16 @@ fn place_dock(
     dock_caret
 }
 
+/// The caret in the dock ([`place_dock`]): its cell, the colour of the text
+/// under it and the column where the text an input method composes there
+/// starts (`bt_core::Dock::composing`).
+#[derive(Clone, Copy)]
+struct DockHome {
+    at: DockCaret,
+    text: LinearRgba,
+    composing: Option<u16>,
+}
+
 /// What [`place_caret`] decided.
 struct Placed {
     /// The caret's target, in screen cells, with the colour of the text under
@@ -2518,7 +2532,7 @@ fn place_caret(
     frame: &mut Frame,
     view: &View,
     cursor: &Cursor,
-    dock_caret: Option<(DockCaret, LinearRgba)>,
+    dock_caret: Option<DockHome>,
     band_rows: Option<u16>,
     viewport_height: f32,
 ) -> Placed {
@@ -2547,46 +2561,45 @@ fn place_caret(
     // the grid is ([`grid_caret_at`]); the dock's is not — the dock is
     // its own panel.
     let band_target = band_target(band_rows, view.dock_rows, view.cell);
-    let caret = dock_caret
-        .map(|(at, text)| {
+    let edge_px = frame.edge_px();
+    let in_grid = |col| {
+        grid_caret_at(
+            col,
+            cursor.row,
+            origin_target(cursor),
+            band_target,
+            edge_px,
+            view.cell,
+        )
+    };
+    let caret = match dock_caret {
+        Some(DockHome {
+            at,
+            text,
+            composing,
+        }) => {
             // A dock caret exists only on a band with input rows: the
             // dock gives none with no band.
-            let at = dock_caret_at(
-                at.col,
-                at.row,
-                cursor.input_rows,
-                viewport_height,
-                view.cell,
-            );
-            (at, text)
-        })
-        .or_else(|| {
-            cursor.visible.then(|| {
-                let at = grid_caret_at(
-                    cursor.col,
-                    cursor.row,
-                    origin_target(cursor),
-                    band_target,
-                    frame.edge_px(),
-                    view.cell,
-                );
-                (at, cursor.text)
-            })
-        });
+            let in_dock =
+                |col| dock_caret_at(col, at.row, cursor.input_rows, viewport_height, view.cell);
+            if let Some(col) = composing {
+                frame.set_composing(in_dock(col));
+            }
+            Some((in_dock(at.col), text))
+        }
+        None => {
+            if let Some(col) = cursor.composing {
+                frame.set_composing(in_grid(col));
+            }
+            cursor.visible.then(|| (in_grid(cursor.col), cursor.text))
+        }
+    };
     // **The hidden cursor keeps its place for the text input system**
     // ([`Frame::set_hidden_caret`]): only the one a program hid. One the
     // dock took over has its caret there, and one scrolled out of the
     // window has no real row — `Cursor` clamps it to the window's edge.
     if caret.is_none() && !cursor.caret_in_dock && cursor.display_offset == 0 {
-        let at = grid_caret_at(
-            cursor.col,
-            cursor.row,
-            origin_target(cursor),
-            band_target,
-            frame.edge_px(),
-            view.cell,
-        );
-        frame.set_hidden_caret(at);
+        frame.set_hidden_caret(in_grid(cursor.col));
     }
     Placed { caret, band_target }
 }

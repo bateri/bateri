@@ -79,6 +79,7 @@ use crate::block_index::{self, BlockPass, Observation};
 use crate::cluster::{ClusterId, Clusters};
 use crate::color::{self, LinearRgba, Theme};
 use crate::commands::{CommandId, CommandPhase, CommandState, command_state};
+use crate::compose::Compose;
 use crate::dock::{self, Dock, DockBudget, DockCols, DockEdit, DockPoint};
 use crate::flow::Flow;
 use crate::graphics::{self, Hub, Pictures};
@@ -328,6 +329,12 @@ impl Default for Cell {
 pub struct Cursor {
     pub col: u16,
     pub row: u16,
+    /// The column, on the cursor's row, where the text an input method is
+    /// composing in the grid starts ([`Session::set_composing`]); `None` when
+    /// nothing is composed here. [`Cursor::col`] is then the caret inside or
+    /// after that text, and the input method's own surfaces (a candidate
+    /// window) belong at its start.
+    pub composing: Option<u16>,
     pub visible: bool,
     /// Whether the **dock** took the caret over in this frame.
     ///
@@ -5718,6 +5725,11 @@ pub struct Session {
     /// checked (`Arc::ptr_eq`): a hover the view set while the frame ran is not
     /// the stale one.
     link_hover: Mutex<Option<Arc<LinkHover>>>,
+    /// The text an input method is composing here ([`Session::set_composing`]);
+    /// a leaf lock, copied before `Term`'s like the theme.
+    compose: Mutex<Compose>,
+    /// Whether the last frame drew such a text ([`Session::sweep_composing`]).
+    composing_drawn: AtomicBool,
     /// The **identity of the row at the screen's top** in the previous
     /// bottom-anchored frame ([`row_identity`]); `0` means "no frame to compare".
     ///
@@ -6257,6 +6269,8 @@ impl Session {
             fill_shown: AtomicU16::new(0),
             hostname: options.hostname,
             link_hover: Mutex::new(None),
+            compose: Mutex::new(Compose::default()),
+            composing_drawn: AtomicBool::new(false),
             // No frame to compare: the first frame writes the identity and returns zero.
             scroll_probe: AtomicUsize::new(0),
             scroll_probe_size: AtomicU32::new(0),
@@ -6403,6 +6417,7 @@ impl Session {
         // leaf lock does not go under `Term`.
         let blink = *lock(&self.adapter.0.blink);
         let background = theme.background_rgb();
+        let compose = lock(&self.compose).clone();
         // **The suppression decision is also before the `Term` lock** and for the
         // same reason as the theme: the leaf lock (`shell`) does not go under the
         // `Term` lock (module header). A single read, because the phase and the
@@ -6940,6 +6955,23 @@ impl Session {
         // The copy Select All reads (the doc of [`Session::caret_in_dock`]).
         self.caret_in_dock.store(caret_in_dock, Ordering::Relaxed);
 
+        // **What an input method is composing** stands over the cells from the
+        // cursor on, when the caret is the grid's. A cursor the program hid
+        // counts: programs that draw their own caret leave the terminal's on
+        // their input line. The ground is the covered cell's own, so an input
+        // box a program paints has no hole in it; a program's caret is an
+        // inverse cell, and its ground is read as written, not inverted.
+        let composed = (!caret_in_dock && !link_down && (0..rows).contains(&cursor_row))
+            .then(|| compose.place(cursor_screen_row, cursor_col, 0, grid_cols))
+            .flatten();
+        self.composing_drawn
+            .store(composed.is_some(), Ordering::Relaxed);
+        let composed_ground = composed
+            .as_ref()
+            .map(|_| color::resolve(term.grid()[cursor_point].bg, colors, &theme))
+            .filter(|ground| *ground != background)
+            .map(color::linear_rgba);
+
         // The four states with no ink fall to a single `None` and the drawing side
         // asks no flag. One is `HIDDEN` (`\e[8m`) and it is **not** in this mask:
         // since hidden drops the rules along with the ink it lives below in a single
@@ -7337,7 +7369,20 @@ impl Session {
                 },
             };
             underline_link(&mut drawn, hovered);
+            if composed.as_ref().is_some_and(|text| text.covers(&drawn)) {
+                continue;
+            }
             sink(drawn);
+        }
+        if let Some(composed) = &composed {
+            let ink = theme.foreground_linear();
+            let behind = composed_ground.unwrap_or_else(|| theme.background_linear());
+            composed.draw(
+                ink.legible_on(behind, contrast),
+                composed_ground,
+                clusters,
+                &mut sink,
+            );
         }
         selection.runs.extend(open_run);
         // **The suppressed input row gives no run either**: it is not drawn in the
@@ -7745,13 +7790,18 @@ impl Session {
         // alternative to moving it was to create the two fields with zero and fix
         // them afterwards, and that would mean a field wrong for one frame.
         let mut cursor = Cursor {
-            col: cursor_col,
+            // Inside or after what is being composed, where the next letter goes.
+            col: composed.as_ref().map_or(cursor_col, |text| text.caret()),
             row: cursor_screen_row,
+            composing: composed.as_ref().map(|text| text.start()),
             // **The suppressed row's cursor is not drawn either.** The caret is in
             // the dock (`Dock::caret`) and had both been drawn the user would see two
             // carets — and the one in the grid, since the letter beneath it is
             // suppressed, would stand as an empty block.
-            visible: cursor_visible && !caret_in_dock,
+            //
+            // A cursor the program hid is drawn while text is composed over the
+            // caret the program drew itself: one caret, after the text.
+            visible: (cursor_visible || composed.is_some()) && !caret_in_dock,
             // **The handover's answer crosses the boundary, it is not computed a
             // second time.** `visible` does not answer this question: the cursor also
             // becomes invisible through the application hiding it (`\e[?25l`) or
@@ -11622,6 +11672,7 @@ impl Session {
         {
             self.drop_link_hover(taken);
         }
+        let compose = lock(&self.compose).clone();
         let mut edit = None;
         let (dock, top, rows) = dock::render_with(
             into,
@@ -11633,6 +11684,7 @@ impl Session {
             band,
             scroll,
             caret_in_dock,
+            &compose,
             selection,
             link,
             change.as_ref(),
@@ -11642,6 +11694,10 @@ impl Session {
             sink,
             |made| edit = Some(made),
         );
+        if caret_in_dock {
+            self.composing_drawn
+                .store(dock.composing.is_some(), Ordering::Relaxed);
+        }
         // The hit test's trace: this frame's window ([`Session::dock_window`]).
         // The vertical window's shift is from the **last drawn** top: so that
         // in-flight effects slide with the text. No shift in the first frame.
@@ -13150,6 +13206,55 @@ impl Session {
         }
         self.dock_delete_selection();
         self.send_input(|mode| input::typed_text(text, mode));
+    }
+
+    /// Shows the text an input method is composing — a dead key waiting for
+    /// its letter, a word being converted — at the caret, wherever it is; an
+    /// empty `text` takes it away. `caret` is the input method's own, in
+    /// UTF-16 units of `text`.
+    ///
+    /// **Nothing is sent**: the program hears the text only when it is typed
+    /// ([`Session::type_text`]). It is typing all the same, so a window looking
+    /// at the scrollback returns to the bottom as it does for a letter
+    /// ([`Session::send_input`]): a text shown out of sight is not shown. The
+    /// same value asks for no frame.
+    pub fn set_composing(&self, text: &str, caret: usize) {
+        let next = Compose::new(text, caret);
+        let composing = !next.is_empty();
+        {
+            let mut held = lock(&self.compose);
+            if *held == next {
+                return;
+            }
+            *held = next;
+        }
+        if composing {
+            let mut term = self.term.lock();
+            self.reset_scroll();
+            self.scroll_user(&mut term, i32::MIN, self.band_shown());
+        }
+        self.request_frame();
+    }
+
+    /// The composed text is being typed: it is forgotten **without a frame**,
+    /// `true` when the last one still shows it.
+    ///
+    /// The frame that shows the typed letter is the one the program's echo
+    /// asks for. One asked for here would come before it and show neither: the
+    /// letter would blink on its way in. The caller sweeps
+    /// ([`Session::sweep_composing`]) after a moment, for a program that echoes
+    /// nothing.
+    pub fn type_composed(&self) -> bool {
+        *lock(&self.compose) = Compose::default();
+        self.composing_drawn.load(Ordering::Relaxed)
+    }
+
+    /// Takes a composed text that was typed off the screen if no frame has
+    /// since ([`Session::type_composed`]).
+    pub fn sweep_composing(&self) {
+        if self.composing_drawn.load(Ordering::Relaxed) && lock(&self.compose).is_empty() {
+            self.request_frame();
+        }
     }
 
     /// An owning write: the same gate as `write`, but does not copy the bytes
@@ -17016,6 +17121,143 @@ mod tests {
             },
         );
         wait_settled(session);
+    }
+
+    /// The next frame's cells and cursor, damaged or not.
+    fn drawn_now(session: &Session) -> (Vec<Cell>, Cursor) {
+        session.request_frame();
+        let mut cells = Vec::new();
+        let cursor = frame_if_damaged(session, |cell| cells.push(cell)).unwrap();
+        (cells, cursor)
+    }
+
+    /// The columns of a row an underline runs under.
+    fn underlined(cells: &[Cell], row: u16) -> Vec<u16> {
+        cells
+            .iter()
+            .filter(|cell| cell.row == row && cell.underline != UnderlineStyle::None)
+            .map(|cell| cell.col)
+            .collect()
+    }
+
+    #[test]
+    fn composed_text_stands_over_the_grids_cells_and_leaves_them() {
+        // `abcd` with the cursor on `b`: a dead key covers that one cell.
+        let wake = Arc::new(TestWake::default());
+        let session = spawn_session(
+            "stty -echo; printf 'abcd\\033[3D'; sleep 60",
+            Arc::clone(&wake),
+        );
+        wait_cursor(&session, &wake, |cells| row_glyphs(cells, 0) == "abcd");
+        wait_settled(&session);
+
+        session.set_composing("~", 1);
+        let mut cells = Vec::new();
+        let cursor = frame_if_damaged(&session, |cell| cells.push(cell))
+            .expect("the composed text asked for no frame");
+        assert_eq!(row_glyphs(&cells, 0), "a~cd");
+        assert_eq!(underlined(&cells, 0), [1]);
+        assert_eq!((cursor.col, cursor.composing), (2, Some(1)), "{cursor:?}");
+        session.set_composing("~", 1);
+        assert!(
+            frame_if_damaged(&session, |_| ()).is_none(),
+            "the same text asked for a frame"
+        );
+
+        // Given up, the cells are as they were.
+        session.set_composing("", 0);
+        let mut cells = Vec::new();
+        let cursor = frame_if_damaged(&session, |cell| cells.push(cell)).unwrap();
+        assert_eq!(row_glyphs(&cells, 0), "abcd");
+        assert_eq!((cursor.col, cursor.composing), (1, None), "{cursor:?}");
+        session.shutdown();
+    }
+
+    #[test]
+    fn composed_text_replaces_the_caret_a_program_draws_itself() {
+        // The terminal's cursor hidden and an inverse cell in its place, on a
+        // painted input box: the text takes the box's ground, not the inverted
+        // one, and the terminal's caret stands after it.
+        let wake = Arc::new(TestWake::default());
+        let session = spawn_session(
+            "stty -echo; printf '\\033[?25l\\033[44mab\\033[7m \\033[27m  \\033[3D'; sleep 60",
+            Arc::clone(&wake),
+        );
+        wait_cursor(&session, &wake, |cells| {
+            row_glyphs(cells, 0) == "ab" && cells.iter().filter(|cell| cell.row == 0).count() == 5
+        });
+        let (before, cursor) = drawn_now(&session);
+        assert!(!cursor.visible, "{cursor:?}");
+        let ground = |cells: &[Cell], col| cells.iter().find(|cell| cell.col == col).unwrap().bg;
+
+        session.set_composing("´", 1);
+        let (cells, cursor) = drawn_now(&session);
+        assert_eq!(row_glyphs(&cells, 0), "ab´");
+        assert_eq!(ground(&cells, 2), ground(&before, 1), "a hole in the box");
+        assert_ne!(ground(&before, 2), ground(&before, 1));
+        assert!(cursor.visible, "{cursor:?}");
+        assert_eq!((cursor.col, cursor.composing), (3, Some(2)), "{cursor:?}");
+        session.shutdown();
+    }
+
+    #[test]
+    fn composing_brings_a_scrolled_window_back_to_the_line() {
+        let wake = Arc::new(TestWake::default());
+        let session = spawn_session("stty -echo; seq 1 60; sleep 60", Arc::clone(&wake));
+        wait_cursor(&session, &wake, |cells| {
+            cells.iter().any(|cell| cell.ch == Some('6'))
+                && cells.iter().map(|cell| cell.row).max() >= Some(3)
+        });
+        wait_settled(&session);
+        assert!(session.scroll_page(1).is_some_and(|moved| moved > 0));
+        assert!(drawn_now(&session).1.display_offset > 0);
+        session.set_composing("~", 1);
+        let (cells, cursor) = drawn_now(&session);
+        assert_eq!(cursor.display_offset, 0, "{cursor:?}");
+        assert_eq!(underlined(&cells, cursor.row), [0]);
+        session.shutdown();
+    }
+
+    #[test]
+    fn a_typed_composition_stays_drawn_until_the_echo_or_the_sweep() {
+        let wake = Arc::new(TestWake::default());
+        let session = spawn_session("stty -echo; printf 'ok'; sleep 60", Arc::clone(&wake));
+        wait_cursor(&session, &wake, |cells| row_glyphs(cells, 0) == "ok");
+        wait_settled(&session);
+        assert!(!session.type_composed(), "nothing was composed");
+
+        session.set_composing("~", 1);
+        assert_eq!(row_glyphs(&drawn_now(&session).0, 0), "ok~");
+        assert!(session.type_composed());
+        assert!(
+            frame_if_damaged(&session, |_| ()).is_none(),
+            "a frame was asked for before the echo"
+        );
+        // Nothing echoed: the sweep takes it away, once.
+        session.sweep_composing();
+        let mut cells = Vec::new();
+        assert!(frame_if_damaged(&session, |cell| cells.push(cell)).is_some());
+        assert_eq!(row_glyphs(&cells, 0), "ok");
+        session.sweep_composing();
+        assert!(frame_if_damaged(&session, |_| ()).is_none());
+        session.shutdown();
+    }
+
+    #[test]
+    fn composed_text_is_the_docks_when_the_dock_has_the_caret() {
+        let wake = Arc::new(TestWake::default());
+        let session = spawn_typing_session(&mirror("bHMgLWxh", 6), Arc::clone(&wake));
+        wait_mirror(&session, DockStatus::Live);
+        session.set_composing("~", 1);
+        let (cells, cursor) = drawn_now(&session);
+        assert!(cursor.caret_in_dock, "{cursor:?}");
+        assert_eq!(cursor.composing, None, "drawn in the hidden row too");
+        assert!(cells.iter().all(|cell| cell.ch != Some('~')));
+        let (dock, _) = draw_dock(&session);
+        let caret = dock.caret.unwrap();
+        assert_eq!(dock.composing, Some(caret.col - 1), "{dock:?}");
+        assert!(session.type_composed(), "the dock's frame showed it");
+        session.shutdown();
     }
 
     #[test]

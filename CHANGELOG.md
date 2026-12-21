@@ -19,6 +19,7 @@ of every installed copy. A version without a section is not released.
 - **Drag a folder from one program pane to another, across machines too.** It arrives as a folder from Finder does: the first files are there while the rest is still being sent, files the source could not read are named at the end, and stopping it leaves nothing behind.
 - **A folder you drop on a program is read by the program, whether or not it runs on this Mac.** The program lists the folder and reads the files in it one at a time, so a folder dropped on a program over SSH arrives too, with the files it could not read named at the end. A link inside is taken as a link and never followed.
 - **Files copied in a program pane can be pasted in Finder.** Files from another machine are fetched first, and the program's line shows it with Stop.
+- **A dead key shows the moment you press it.** `~`, `^` or `¨` on a Turkish keyboard, and a word an input method is still composing, stand underlined at the cursor until the next key settles them.
 
 ### Changed
 

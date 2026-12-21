@@ -48,12 +48,14 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bt_core::{
     BlockHandle, CellHalf, Click, KeyEvent, KeyPhase, Mods, MouseButton, MouseModifiers, Pointer,
     PointerShape, ScrollIntent, SearchCover, SelectionPoint, Session, Wheel,
 };
 use bt_gpu::{CellMetrics, ContextStrip, ContextTrailing, Origin, ScrollbarLayout};
+use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, ProtocolObject, Sel};
 use objc2::{
@@ -846,16 +848,11 @@ pub(crate) struct ViewIvars {
     /// thread (the main thread) it is not shared state - the precedent beside
     /// it is [`ViewIvars::gesture`].
     ///
-    /// **There is a state it cannot see and it was not measured:** a key that
-    /// cancels a pending composition only with `unmarkText` (Backspace or Esc
-    /// after a dead key) does not set the flag, so the event falls to
-    /// `encode_key` and `0x7f` goes to the PTY - a letter the user **really**
-    /// typed is deleted. The opposite state was not measured either: counting
-    /// `unmarkText` as consumption would also swallow the first arrow after a
-    /// composition (the stack gives it as `unmarkText` + `moveLeft:`). The two
-    /// directions separate with one key round and the defence is built
-    /// **after** that measurement - an arm written today could pick the wrong
-    /// half without knowing which is real.
+    /// **A key that ends a dead key without a letter arrives as text and a
+    /// command** (measured on the Turkish Q layout: Backspace, Left, Return
+    /// and Esc after `^` give `insertText:"^"` and then `deleteBackward:`,
+    /// `moveLeft:`, `insertNewline:`, `cancelOperation:`). So Backspace takes
+    /// away the accent alone: it goes out, and `0x7f` after it deletes it.
     ///
     /// **It is not the whole verdict:** an input method can take the event
     /// and name a command for it too ([`ViewIvars::commanded`]), and then the
@@ -889,14 +886,14 @@ pub(crate) struct ViewIvars {
     /// from outside `keyDown:` (the character viewer) appends too; the next
     /// key empties it first.
     committed: RefCell<String>,
-    /// The **minimal** state of the composition (marked text): the stack's
-    /// not-yet-completed input. There is **no drawing** - `bt-gpu`'s
-    /// underlined preedit surface is not born in this set; here there is only
-    /// the **state** that `hasMarkedText`/`markedRange`/`selectedRange` can answer with.
+    /// The composition (marked text): the stack's not-yet-completed input,
+    /// which `hasMarkedText`/`markedRange`/`selectedRange` answer with. It is
+    /// drawn at the caret by the session's frame, which is told of every
+    /// change from the same two places that write this field
+    /// ([`BateriView::compose`], [`BateriView::composition_typed`]).
     ///
     /// An empty string means "no composition": `unmarkText` and `insertText:`
-    /// empty it. Leaving a stub (saying "no composition" to everything) was an
-    /// **unmeasured** claim; alacritty and ghostty both keep a marked-text field.
+    /// empty it.
     marked_text: RefCell<String>,
     /// The wheel's remainder not yet turned into lines ([`wheel_lines`]). It
     /// is reset in three places, and in all three the remaining remainder does
@@ -2097,7 +2094,7 @@ define_class!(
             // a type we do not recognise arrives the stack has finished that
             // composition, and had the state stayed there `hasMarkedText` would
             // say `true` forever.
-            self.ivars().marked_text.borrow_mut().clear();
+            self.composition_typed();
             let Some(text) = resolve_text(string) else {
                 return;
             };
@@ -2154,8 +2151,8 @@ define_class!(
         }
 
         /// The composition continues (a dead key was pressed, not yet
-        /// completed): the state is updated. **No drawing** - the underlined
-        /// preedit surface is not born in this set.
+        /// completed): it is kept and shown at the caret, the input method's
+        /// caret at the end of the part it selects.
         ///
         /// This method sets the flag too ([`ViewIvars::consumed`]): the
         /// invariant is "the stack took the event", not "text arrived".
@@ -2192,7 +2189,8 @@ define_class!(
                 return;
             };
             self.ivars().consumed.set(true);
-            *self.ivars().marked_text.borrow_mut() = text;
+            // `NSNotFound` says no place: past any text's end, i.e. its end.
+            self.compose(text, selected_range.location.saturating_add(selected_range.length));
         }
 
         /// The composition was cancelled or completed. The flag is **not
@@ -2224,7 +2222,7 @@ define_class!(
                 pane.page_edited();
                 return;
             }
-            self.ivars().marked_text.borrow_mut().clear();
+            self.compose(String::new(), 0);
         }
 
         /// The selection range. Our model is one sentence: **document =
@@ -2302,8 +2300,8 @@ define_class!(
         }
 
         /// The attributes marked text can carry: **none**. The empty array
-        /// says "I cannot apply underline, colouring, ruby - none of them" and
-        /// since we do not draw the preedit this is the right answer.
+        /// says "I cannot apply underline, colouring, ruby - none of them":
+        /// the whole composition is drawn alike, with one underline of ours.
         #[unsafe(method_id(validAttributesForMarkedText))]
         fn valid_attributes_for_marked_text(&self) -> Retained<NSArray<NSAttributedStringKey>> {
             NSArray::new()
@@ -2316,7 +2314,8 @@ define_class!(
         /// It is the **caret's**: the drawn frame's insertion point
         /// ([`bt_gpu::Origin::caret`]) - the caret's painted rectangle in the
         /// grid or the dock, or the cell of a cursor the program hid, which
-        /// is where a program drawing its own caret leaves it. The view's own
+        /// is where a program drawing its own caret leaves it; while a text is
+        /// composed, the cell that text starts in. The view's own
         /// rectangle is not an answer: the indicator stood at the pane's
         /// top-left corner, far from where one types.
         ///
@@ -2699,6 +2698,11 @@ fn range_of(range: NSRange) -> Option<(usize, usize)> {
     (range.location != NOT_FOUND).then_some((range.location, range.length))
 }
 
+/// How long a typed composition may stay drawn without the program's echo
+/// ([`BateriView::composition_typed`]): longer than a shell's answer, here or
+/// over a near connection, shorter than a pause one would notice.
+const ECHO_WAIT: Duration = Duration::from_millis(120);
+
 /// Reduces the text object the stack gave to a string - the **single**
 /// decoding rule ([`NSTextInputClient::insertText_replacementRange`] and
 /// `setMarkedText:` ask the same question).
@@ -3041,6 +3045,44 @@ impl BateriView {
     /// written the stack would see the composition's length as longer than it is.
     fn marked_utf16_len(&self) -> usize {
         self.ivars().marked_text.borrow().encode_utf16().count()
+    }
+
+    /// The composition changed, or was given up (`text` empty): kept for the
+    /// stack's questions and shown at the caret. `caret` is in UTF-16 units.
+    ///
+    /// Only the stack ends one. A view that loses the keyboard does not: what
+    /// is pending is still pending there (measured: a dead key, another
+    /// responder and back, then `a` types `â`), and an input method that ends
+    /// it on the way out does so with its own `insertText:` or an empty
+    /// `setMarkedText:` - given up here first, a half-typed word would be lost.
+    fn compose(&self, text: String, caret: usize) {
+        if let Some(session) = self.ivars().session.get() {
+            session.set_composing(&text, caret);
+        }
+        *self.ivars().marked_text.borrow_mut() = text;
+    }
+
+    /// The composition is being typed. What is on the screen of it stays until
+    /// the program's echo draws the letter in its place - taken away at once,
+    /// the letter would blink - and no longer than [`ECHO_WAIT`]: a password
+    /// prompt echoes nothing.
+    fn composition_typed(&self) {
+        if self.ivars().marked_text.take().is_empty() {
+            return;
+        }
+        let Some(session) = self.ivars().session.get() else {
+            return;
+        };
+        if session.type_composed()
+            && let Ok(when) = DispatchTime::try_from(ECHO_WAIT)
+        {
+            let session = Arc::downgrade(session);
+            let _ = DispatchQueue::main().after(when, move || {
+                if let Some(session) = session.upgrade() {
+                    session.sweep_composing();
+                }
+            });
+        }
     }
 
     /// Attaches the session; from this moment the keys go to the PTY.

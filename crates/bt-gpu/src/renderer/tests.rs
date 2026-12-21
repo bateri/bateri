@@ -2458,6 +2458,7 @@ pub(crate) fn cursor_at(col: u16, text: LinearRgba) -> Cursor {
         next_tick: None,
         col,
         row: 0,
+        composing: None,
         visible: true,
         // These tests ask about the pixel; the handover is `link`'s question.
         caret_in_dock: false,

@@ -21,6 +21,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::cluster::{ClusterId, Clusters, Walk};
 use crate::color::{self, LinearRgba, Theme};
+use crate::compose::Compose;
 use crate::session::{
     Cell, CellHalf, LEAD_CHARS, SelectKind, SelectionRun, UnderlineStyle, WORD_SEPARATORS,
 };
@@ -101,6 +102,11 @@ pub struct Dock {
     /// input row). `None` → no caret is drawn (ZLE is not editing the line or
     /// the mirror could not be read).
     pub caret: Option<DockCaret>,
+    /// The column, on the caret's row, where the text an input method is
+    /// composing starts; `None` when nothing is composed here. The caret is
+    /// then inside or after that text, and the input method's own surfaces
+    /// (a candidate window) belong at its start.
+    pub composing: Option<u16>,
     /// Color of the text under the caret block — the same rule and the same
     /// value as [`crate::Cursor::text`] in the grid.
     pub caret_text: LinearRgba,
@@ -1476,6 +1482,7 @@ pub(crate) fn render_with(
     band: Option<u16>,
     scroll: Option<usize>,
     owned: bool,
+    compose: &Compose,
     selection: Option<(usize, usize)>,
     link: Option<(std::ops::Range<usize>, UnderlineStyle)>,
     change: Option<&Change>,
@@ -1522,6 +1529,7 @@ pub(crate) fn render_with(
             .as_ref()
             .is_some_and(|transfer| transfer.kind != TransferKind::Upload),
         caret: None,
+        composing: None,
         caret_text: theme.background_linear(),
         // With no input row (a remote session whose shell has not taken the dock)
         // there is no mark either:
@@ -1596,8 +1604,13 @@ pub(crate) fn render_with(
     // the caret jump when the prompt arrives.
     if state.status != DockStatus::Live {
         if owned {
+            let composed = compose.place(0, TEXT_COL, TEXT_COL, cols.input);
+            if let Some(composed) = &composed {
+                composed.draw(theme.foreground_linear(), None, clusters, &mut sink);
+            }
+            surface.composing = composed.as_ref().map(|composed| composed.start());
             surface.caret = Some(DockCaret {
-                col: TEXT_COL,
+                col: composed.map_or(TEXT_COL, |composed| composed.caret()),
                 row: 0,
             });
         }
@@ -1635,6 +1648,31 @@ pub(crate) fn render_with(
     if top > 0 {
         surface.sigil = None;
     }
+    // **What is being composed stands over the cells from the caret on**, so
+    // the caret's place is needed before the walk that sends them: the same
+    // layout, walked once more only while something is composed.
+    let composed = (owned && !compose.is_empty())
+        .then(|| {
+            let end = dock_layout(
+                self::stream(state).map(|ch| (ch, ())),
+                shift + state.cursor,
+                cols.input,
+                state.cluster,
+                |_| {},
+                |_| {},
+            );
+            // audit: a row inside the window is `< shown ≤ input_rows`, the
+            // caret's column `< cols`; both came from `u16`.
+            window
+                .contains(&end.caret_row)
+                .then(|| {
+                    let (row, col) = ((end.caret_row - top) as u16, end.caret_col as u16);
+                    compose.place(row, col, TEXT_COL, cols.input)
+                })
+                .flatten()
+        })
+        .flatten();
+    let covered = |cell: &Cell| composed.as_ref().is_some_and(|text| text.covers(cell));
     let arriving = match change {
         Some(&Change::Insert { start, end }) if owned => shift + start..shift + end,
         _ => 0..0,
@@ -1780,7 +1818,9 @@ pub(crate) fn render_with(
             // ink, no ground and no line never reaches the sink. On a row
             // without highlights most blanks are eliminated here and, since the
             // `cells=` token has no dock sibling, this saving's only consumer.
-            if lead.ch.is_some() || lead.bg.is_some() || lead.underline != UnderlineStyle::None {
+            if (lead.ch.is_some() || lead.bg.is_some() || lead.underline != UnderlineStyle::None)
+                && !covered(&lead)
+            {
                 sink(lead);
             }
             if width == 2 {
@@ -1797,7 +1837,9 @@ pub(crate) fn render_with(
                     wide: false,
                     ..lead
                 };
-                if spacer.bg.is_some() || spacer.underline != UnderlineStyle::None {
+                if (spacer.bg.is_some() || spacer.underline != UnderlineStyle::None)
+                    && !covered(&spacer)
+                {
                     sink(spacer);
                 }
             }
@@ -1820,8 +1862,13 @@ pub(crate) fn render_with(
         && state.buffer.is_empty()
         && state.prebuffer.is_empty()
         && state.postdisplay.is_empty()
+        && composed.is_none()
     {
         render_reconnect(state, offer, theme, cols.input, &window, top, &mut sink);
+    }
+
+    if let Some(composed) = &composed {
+        composed.draw(fixed, None, clusters, &mut sink);
     }
 
     // audit: the caret's column is `< cols` ([`layout`]'s caret rule: where
@@ -1916,7 +1963,13 @@ pub(crate) fn render_with(
 
     (
         Dock {
-            caret: (owned && caret_shown).then_some(caret),
+            // Inside or after what is composed; the effects above stay with the
+            // line's own caret, which the composition does not move.
+            caret: (owned && caret_shown).then_some(DockCaret {
+                col: composed.as_ref().map_or(caret.col, |text| text.caret()),
+                ..caret
+            }),
+            composing: composed.as_ref().map(|text| text.start()),
             ..surface
         },
         top,
@@ -1987,6 +2040,7 @@ pub(crate) fn render(
         Some(CONTEXT_ROW),
         None,
         owned,
+        &Compose::default(),
         None,
         None,
         change,
@@ -2755,6 +2809,89 @@ mod tests {
         Some(DockCaret { col, row: 0 })
     }
 
+    /// Drawing with an input method composing `text`, its caret at the end.
+    fn draw_composing(
+        state: &DockState,
+        context: &DockContext,
+        cols: u16,
+        input_rows: u16,
+        text: &str,
+    ) -> (Vec<Cell>, Dock) {
+        let mut cells = Vec::new();
+        let (dock, _, _) = render_with(
+            state,
+            context,
+            None,
+            &THEME,
+            crate::settings::MINIMUM_CONTRAST,
+            same(cols),
+            Some(input_rows),
+            None,
+            true,
+            &Compose::new(text, usize::MAX),
+            None,
+            None,
+            None,
+            &mut Vec::new(),
+            &mut Clusters::default(),
+            &mut String::new(),
+            |cell| cells.push(cell),
+            |_| (),
+        );
+        (cells, dock)
+    }
+
+    #[test]
+    fn composed_text_stands_at_the_caret_and_nothing_moves_for_it() {
+        // At the end, in the middle, and over a suggestion's first letter.
+        for (state, row, start) in [
+            (live("", "ls ", "", 3), "  ls ~", 5),
+            (live("", "echo", "", 2), "  ec~o", 4),
+            (live("", "ls", " -la", 2), "  ls~-la", 4),
+        ] {
+            let (cells, dock) = draw_composing(&state, &DockContext::default(), COLS, 1, "~");
+            assert_eq!(row_text(&cells, 0).trim_end(), row);
+            assert_eq!(dock.composing, Some(start));
+            assert_eq!(dock.caret, caret_at(start + 1));
+            let under: Vec<u16> = cells
+                .iter()
+                .filter(|cell| cell.row == 0 && cell.underline == UnderlineStyle::Single)
+                .map(|cell| cell.col)
+                .collect();
+            assert_eq!(under, [start], "{row}");
+        }
+    }
+
+    #[test]
+    fn composed_text_is_on_the_carets_own_row_and_keeps_out_of_the_mark() {
+        // Eight columns of text: `abcdefgh` fills the first row, the caret is
+        // on the second, under the text's indent.
+        let state = live("", "abcdefghij", "", 10);
+        let (cells, dock) = draw_composing(&state, &DockContext::default(), 10, 2, "¨");
+        assert_eq!(row_text(&cells, 0), "  abcdefgh");
+        assert_eq!(row_text(&cells, 1), "  ij¨");
+        assert_eq!(dock.caret, Some(DockCaret { col: 5, row: 1 }));
+        // Wider than the row: it stops at the indent, the mark's column is not text's.
+        let (cells, dock) = draw_composing(
+            &live("", "", "", 0),
+            &DockContext::default(),
+            6,
+            1,
+            "abcdef",
+        );
+        assert_eq!(row_text(&cells, 0), "  def");
+        assert_eq!((dock.composing, dock.caret), (Some(2), caret_at(5)));
+    }
+
+    #[test]
+    fn composed_text_shows_before_the_line_is_the_docks_to_draw() {
+        // Between two commands the mirror is idle and the caret waits in the dock.
+        let (cells, dock) =
+            draw_composing(&DockState::default(), &DockContext::default(), COLS, 1, "~");
+        assert_eq!(row_text(&cells, 0), "  ~");
+        assert_eq!((dock.composing, dock.caret), (Some(2), caret_at(3)));
+    }
+
     /// Drawing with `input_rows` input rows, with selection: cells, surface,
     /// runs and the vertical window's top (the hit test's trace).
     fn draw_rows(
@@ -2786,6 +2923,7 @@ mod tests {
             Some(input_rows),
             scroll,
             true,
+            &Compose::default(),
             selection,
             None,
             None,
@@ -3114,6 +3252,7 @@ mod tests {
             Some(3),
             None,
             true,
+            &Compose::default(),
             None,
             None,
             None,
@@ -4496,6 +4635,7 @@ mod tests {
                 band,
                 None,
                 true,
+                &Compose::default(),
                 Some((0, 4)),
                 None,
                 Some(&Change::Insert { start: 0, end: 1 }),
@@ -4970,6 +5110,7 @@ mod tests {
             Some(0),
             None,
             false,
+            &Compose::default(),
             None,
             None,
             None,
@@ -6428,6 +6569,7 @@ mod tests {
             Some(rows),
             None,
             owned,
+            &Compose::default(),
             None,
             None,
             change.as_ref(),
@@ -6455,6 +6597,7 @@ mod tests {
             Some(rows),
             Some(scroll),
             false,
+            &Compose::default(),
             None,
             None,
             None,
@@ -7081,6 +7224,7 @@ mod tests {
             Some(CONTEXT_ROW),
             None,
             true,
+            &Compose::default(),
             None,
             None,
             change.as_ref(),

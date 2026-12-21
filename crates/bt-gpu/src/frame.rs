@@ -1439,6 +1439,9 @@ pub(crate) struct Frame {
     /// no real place. Only the insertion point reads it
     /// ([`Frame::insertion_px`]): nothing is painted there.
     hidden_caret: Option<[f32; 2]>,
+    /// Where the text an input method is composing starts
+    /// ([`Frame::set_composing`]); only the insertion point reads it.
+    composing: Option<[f32; 2]>,
     /// The SDF uniform's **test override**; always `None` in production.
     ///
     /// **A half override**: it only flips the fragment
@@ -1728,6 +1731,8 @@ impl Frame {
         // beneath it** in its old place — a ground-coloured letter, i.e. an
         // invisible cell.
         self.clear_caret();
+        // Not in `clear_caret`: a caret gliding over the same frame keeps it.
+        self.composing = None;
         self.cell_px = (f32::from(cell_px.0), f32::from(cell_px.1));
         self.context_cell_px = f32::from(metrics.context_cell_px());
         self.rule_px = f32::from(metrics.rule_px());
@@ -2505,6 +2510,25 @@ impl Frame {
         self.hidden_caret = Some(at);
     }
 
+    /// Records where the text an input method is composing starts, in the
+    /// space of [`Frame::push_caret`]'s `at`, on either surface. The caret is
+    /// drawn inside or after that text; a candidate window belongs at its
+    /// start, and stays there while the text grows.
+    pub(crate) fn set_composing(&mut self, at: [f32; 2]) {
+        self.composing = Some(at);
+    }
+
+    /// The cell at `at`, `[x0, y0, x1, y1]`, placed as [`Frame::push_caret`]
+    /// places a caret: the grid's lowered by the scroll fraction, the dock's
+    /// not.
+    fn cell_px_at(&self, at: [f32; 2]) -> [f32; 4] {
+        let [x, mut y] = self.pos_at(at);
+        if y + self.cell_px.1 <= self.dock_top_px + 0.5 {
+            y += self.frac_px;
+        }
+        [x, y, x + self.cell_px.0, y + self.cell_px.1]
+    }
+
     /// The insertion point the text input system anchors its surfaces to —
     /// the input source indicator, the accent popover, a candidate window —
     /// `[x0, y0, x1, y1]` in window space, physical pixels from the top-left;
@@ -2514,17 +2538,17 @@ impl Frame {
     /// surface stands where the eye sees the caret, in either surface (grid
     /// or dock) and through its glide. A hidden cursor gives its cell, placed
     /// as [`Frame::push_caret`] places a grid caret: lowered by the scroll
-    /// fraction.
+    /// fraction. While text is composed it is the cell that text starts in
+    /// ([`Frame::set_composing`]).
     pub(crate) fn insertion_px(&self) -> Option<[f32; 4]> {
+        if let Some(at) = self.composing {
+            return Some(self.cell_px_at(at));
+        }
         let [x0, y0, x1, y1] = self.caret_core;
         if x1 > x0 && y1 > y0 {
             return Some(self.caret_core);
         }
-        self.hidden_caret.map(|at| {
-            let [x, y] = self.pos_at(at);
-            let y = y + self.frac_px;
-            [x, y, x + self.cell_px.0, y + self.cell_px.1]
-        })
+        self.hidden_caret.map(|at| self.cell_px_at(at))
     }
 
     /// Overrides the SDF uniform — test only; its limit is in the field's doc.
@@ -4819,6 +4843,7 @@ mod tests {
             next_tick: None,
             col,
             row,
+            composing: None,
             visible,
             // This module tests the grid's lists; the handover is `link`'s question.
             caret_in_dock: false,
@@ -5150,6 +5175,21 @@ mod tests {
             frame.insertion_px(),
             None,
             "a hidden cursor outlived its frame"
+        );
+
+        // While text is composed it is where the text starts, not where the
+        // caret after it stands, and it stays through the caret's glide.
+        frame.set_scroll_frac(0.25);
+        frame.set_composing([2.0, 3.0]);
+        frame.push_caret([4.0, 3.0], TEXT, CURSOR, OPAQUE, CaretShape::Block, true);
+        assert_eq!(frame.insertion_px(), Some(drawn.caret_core()));
+        frame.move_caret([5.0, 3.0], TEXT, CURSOR, OPAQUE, true);
+        assert_eq!(frame.insertion_px(), Some(drawn.caret_core()));
+        frame.clear(gutted(), CaretStyle::default());
+        assert_eq!(
+            frame.insertion_px(),
+            None,
+            "a composition outlived its frame"
         );
     }
 
