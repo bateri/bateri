@@ -5435,9 +5435,8 @@ impl TerminalWindow {
         })
     }
 
-    /// A transfer or a program's work of tab `tab` ended as `finish` says
-    /// (`TerminalTab::upload_ended`, `TerminalTab::activity_changed`): the bar plays the end of the
-    /// tab's fill, once, in the layout this starts.
+    /// The transfer of tab `tab` ended as `finish` says (`TerminalTab::upload_ended`): the bar
+    /// plays the end of the tab's fill, once, in the layout this starts.
     pub(crate) fn transfer_ended(&self, tab: u64, finish: Finish) {
         self.bar().transfer_ended(tab, finish);
         self.refresh_bar();
@@ -5471,7 +5470,7 @@ impl TerminalWindow {
         for tab in self.tabs() {
             tab.set_host_marks(settings);
         }
-        // A host's mark is a chip's top line: the bar reads them again.
+        // A host's mark is a colour on its chips: the bar reads them again.
         self.refresh_bar();
     }
 

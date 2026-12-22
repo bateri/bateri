@@ -4090,10 +4090,26 @@ fn the_name_follows_what_the_view_shows(
     assert_eq!(name(), "Pencere Test Keys", "what the view was opened as");
     assert_eq!(header().as_deref(), Some("Keys"));
     assert!(session.pane_title().view);
-    // The program says what it shows, for any terminal: its name and the thing.
-    program.say(&format!("{ESC}]2;Pencere Test · Photos{BEL}"));
+    // A setting of the terminal's writes its options again, and the shell's title with them: that
+    // is no word of the program's.
+    session.set_terminal_options(bt_core::TerminalOptions {
+        scrollback: 500,
+        osc52: bt_core::Osc52::Off,
+        cursor: bt_core::CaretShape::default(),
+        blink: bt_core::CursorBlink::default(),
+    });
+    assert_eq!(name(), "Pencere Test Keys");
+    // The program says what it shows, for any terminal: its name and the thing. It puts the title
+    // that stood away before, and gives it back when it has no more to say.
+    program.say(&format!("{ESC}[22;2t{ESC}]2;Pencere Test · Photos{BEL}"));
     until("the program's title", || name() == "Pencere Test Photos");
     assert_eq!(header().as_deref(), Some("Photos"));
+    program.say(&format!("{ESC}[23;2t"));
+    until("the title given back", || name() == "Pencere Test Keys");
+    program.say(&format!("{ESC}]2;Pencere Test · Photos{BEL}"));
+    until("the program's title again", || {
+        name() == "Pencere Test Photos"
+    });
     // It takes the title back, and the view is what it was opened as.
     program.say(&format!("{ESC}]2;{BEL}"));
     until("the opened name again", || name() == "Pencere Test Keys");

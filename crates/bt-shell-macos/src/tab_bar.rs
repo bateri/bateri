@@ -186,7 +186,7 @@ use crate::split::Rect;
 use crate::tab_drag::{self, Carried, Landed};
 use crate::tabs::{
     self, BUTTON, BUTTON_RADIUS, Bar, CHIP_PAD, Card, CardCommand, CardPane, Clock, Column, Drag,
-    FADE, Finish, Grip, Indicator, ROW_RADIUS, Stir, Strip, Tide, Tone, Turn,
+    FADE, Finish, Grip, Indicator, ROW_RADIUS, Stir, Strip, Tide, Tone, Turn, Work,
 };
 use crate::tint::paint_in;
 use crate::transfer_fill::{FillInks, TransferFill};
@@ -1131,18 +1131,20 @@ fn draw_badge(indicator: Indicator, centre: NSPoint, palette: Palette) {
 /// ring round the badge cut clear of the tile — whatever the tile stands on shows through it —,
 /// the badge's circle and its sign. Drawn at once, with no coming and going: for tiles a view
 /// draws itself (the side column's Activity lines). A running command is no badge, and with no
-/// icons there is no tile to wear one.
+/// icons there is no tile to wear one. `dot` is the server's colour ([`draw_server_dot`]), whose
+/// ring is cut the same way.
 fn draw_badged_tile(
     emblem: Emblem,
     style: IconStyle,
     palette: Palette,
     indicator: Option<Indicator>,
+    dot: Option<u32>,
 ) {
     let badge = indicator.filter(|&indicator| style.icons && tabs::is_badge(indicator));
-    let Some(indicator) = badge else {
+    if badge.is_none() && dot.is_none() {
         draw_tile(emblem, style, palette, None);
         return;
-    };
+    }
     let centre = badge_centre(emblem.edges);
     let context = NSGraphicsContext::currentContext();
     NSGraphicsContext::saveGraphicsState_class();
@@ -1152,16 +1154,20 @@ fn draw_badged_tile(
         // graphics state.
         unsafe { CGContext::begin_transparency_layer(Some(&context.CGContext()), None) };
     }
-    draw_tile(emblem, style, palette, None);
-    if let Some(context) = &context {
-        context.setCompositingOperation(NSCompositingOperation::Clear);
+    draw_tile(emblem, style, palette, dot);
+    if let Some(indicator) = badge {
+        if let Some(context) = &context {
+            context.setCompositingOperation(NSCompositingOperation::Clear);
+        }
+        circle_at(centre, badge_side(indicator) / 2.0 + BADGE_HALO).fill();
     }
-    circle_at(centre, badge_side(indicator) / 2.0 + BADGE_HALO).fill();
     if let Some(context) = &context {
         CGContext::end_transparency_layer(Some(&context.CGContext()));
     }
     NSGraphicsContext::restoreGraphicsState_class();
-    draw_badge(indicator, centre, palette);
+    if let Some(indicator) = badge {
+        draw_badge(indicator, centre, palette);
+    }
 }
 
 /// The ring cut clear round the biggest badge, as a radius: the picture of the hollow is drawn
@@ -3130,9 +3136,9 @@ pub(crate) struct ChipIvars {
     fill: Retained<TransferFill>,
     /// The tab's ground is its transfer's fill now (`Look::glowing`): the title is in full ink.
     glowing: Cell<bool>,
-    /// How much of the title's end is its place (`Look::place_len`) and the colour it says it in
-    /// (`Look::server_tone`), as they were last written.
-    place_len: Cell<(usize, Option<u32>)>,
+    /// How much of the title's end is its place (`Look::place_len`), the colour it says it in
+    /// (`Look::server_tone`) and the whole title's (`Look::title_tone`), as they were last written.
+    place_len: Cell<(usize, Option<u32>, Option<u32>)>,
     /// The indicator, left of the title.
     glyph: Retained<Glyph>,
     title: tab_title::Title,
@@ -3314,7 +3320,7 @@ impl Chip {
             ghost: Cell::new(false),
             fill: fill_view.clone(),
             glowing: Cell::new(false),
-            place_len: Cell::new((0, None)),
+            place_len: Cell::new((0, None, None)),
             glyph: glyph.clone(),
             title,
             hint: hint.clone(),
@@ -3510,6 +3516,7 @@ impl Chip {
             view,
             server_tone,
             server_dot,
+            title_tone,
             server,
         } = look;
         let (style, side) = (*style, *side);
@@ -3525,7 +3532,8 @@ impl Chip {
         let picked = *picked && !single;
         let ghost = *ghost && !single;
         let glowing = *glowing && !single;
-        // The one-tab form is today's title bar: no indicator and no hint — the icon stays, it says what the window runs.
+        // The one-tab form is today's title bar: no indicator and no hint — the icon stays, it
+        // says what the window runs.
         let indicator = indicator.filter(|_| !single);
         let hint = hint.as_deref().filter(|_| !single);
         let iv = self.ivars();
@@ -3639,9 +3647,10 @@ impl Chip {
             // SAFETY: as above.
             (CHIP_TEXT, unsafe { NSFontWeightMedium }, color, CHIP_PAD)
         };
+        let color = title_tone.unwrap_or(color);
         // What a view shows is no server's name.
         let place_tone = server_tone.filter(|_| !*view);
-        let written = (place_len, place_tone);
+        let written = (place_len, place_tone, *title_tone);
         let replaced = iv.place_len.replace(written) != written;
         if changed || replaced || text.stringValue().to_string() != *title {
             let font = NSFont::systemFontOfSize_weight(size_pt, weight);
@@ -3843,6 +3852,8 @@ struct Look<'a> {
     server_tone: Option<u32>,
     /// That colour as a dot on the icon, where the title does not say it ([`Label::server_dot`]).
     server_dot: Option<u32>,
+    /// That colour for the whole title, with no icon to say it ([`Label::colourless`]).
+    title_tone: Option<u32>,
     /// The server the tab stands on (`Label::server`), which a title may not name.
     server: Option<&'a str>,
     /// What the icon before the title is of; `None` while the tab is being named.
@@ -3940,6 +3951,7 @@ impl Seen {
             view: label.view,
             server_tone: label.server.as_ref().map(|_| tone),
             server_dot: label.server_dot(place_len).then_some(tone),
+            title_tone: (!self.style.icons && label.colourless(place_len)).then_some(tone),
             server: label.server.as_deref(),
             emblem: (!naming || side).then_some(label.emblem),
             indicator: label.indicator.filter(|_| !naming || side),
@@ -5354,8 +5366,8 @@ pub(crate) struct Label {
     pub(crate) running: Option<Duration>,
     /// A transfer flowing in it (`TerminalTab::upload`).
     pub(crate) upload: Option<Upload>,
-    /// How far the work of a program in it is, in percent (`TerminalTab::work`).
-    pub(crate) work: Option<u8>,
+    /// The work of a program in it that says how far it is (`TerminalTab::work`).
+    pub(crate) work: Work,
     /// Its focused pane's marked host (`TerminalTab::host_mark`).
     pub(crate) mark: HostMark,
     /// In the side column's Activity, its panes whose programs report themselves, in tree order
@@ -5369,24 +5381,30 @@ impl Label {
     fn fill(&self) -> Option<f64> {
         self.upload
             .map(|upload| upload.fraction)
-            .or_else(|| self.work.map(|percent| f64::from(percent) / 100.0))
+            .or_else(|| self.work.percent.map(|percent| f64::from(percent) / 100.0))
     }
 
     /// Whether its icon wears the server's colour as a dot. A program's icon on a server does: it
     /// says nothing of the server itself. The server's own mark says it is one, so it wears the dot
-    /// only for a marked host whose colour the title does not carry, `place_len` of whose end is
-    /// the server's name: a tab with a name of its own, or one a program titles. A marked host is
-    /// never without its colour.
+    /// only for a marked host whose colour the title does not carry ([`Self::colourless`]).
     fn server_dot(&self, place_len: usize) -> bool {
         let own_mark = self.emblem.kind == ProgramKind::Remote && self.emblem.face.is_none();
+        self.server.is_some() && (!own_mark || self.colourless(place_len))
+    }
+
+    /// A marked host whose colour the title does not carry: a tab with a name of its own, or one a
+    /// program titles (`place_len` of the title's end is the server's name otherwise). The icon
+    /// says it then, and with no icons the title itself is in the colour: a marked host is never
+    /// without it.
+    fn colourless(&self, place_len: usize) -> bool {
         let named = place_len > 0 && !self.view;
-        self.server.is_some() && (!own_mark || (self.mark != HostMark::None && !named))
+        self.server.is_some() && self.mark != HostMark::None && !named
     }
 
     /// The percentage said beside its indicator (`tabs::percent_of`).
     fn percent(&self) -> Option<u8> {
         let upload = self.upload.map(|upload| upload.percent);
-        tabs::percent_of(self.indicator, upload, self.work)
+        tabs::percent_of(self.indicator, upload, self.work.percent)
     }
 }
 
@@ -5431,9 +5449,18 @@ pub(crate) struct AgentLine {
     /// What its pane reports, as a tab's chip says it of the tab (`tabs::indicator`): the badge on
     /// its tile's corner.
     pub(crate) indicator: Option<Indicator>,
+    /// The mark of the server its pane stands on; `None` on this computer.
+    pub(crate) mark: Option<HostMark>,
 }
 
 impl AgentLine {
+    /// The mark whose colour its tile wears as a dot, by the chips' rule ([`Label::server_dot`]):
+    /// the line's title never says the server.
+    pub(crate) fn server_dot(&self) -> Option<HostMark> {
+        self.mark
+            .filter(|&mark| self.kind != ProgramKind::Remote || mark != HostMark::None)
+    }
+
     /// What the row says right under its title, above its status and where it stands: the
     /// question while the agent asks (it is what waits for the user), else its last reply. Never
     /// both: the row does not grow by two texts and the place stays at its foot.
@@ -6512,6 +6539,17 @@ impl TabBar {
         // pane tells the title a moment after the end), and drops it if that does not come: the
         // flow is another pane's and the fill goes on.
         let now = Instant::now();
+        let play = |chip: &Chip, finish| {
+            let lit = chip.fill_end(finish, reduce);
+            if lit > 0.0 {
+                // A moment past the rest, so the fill is no longer the ground when it comes.
+                after(
+                    Duration::from_secs_f64(lit + 0.02),
+                    iv.window,
+                    TabBar::lay_out,
+                );
+            }
+        };
         let mut waiting = Vec::new();
         for (tab, finish, told) in iv.ends.take() {
             let Some(index) = position(tab) else {
@@ -6524,17 +6562,16 @@ impl TabBar {
                 waiting.push((tab, finish, told));
                 continue;
             }
-            let lit = chips[index].fill_end(finish, reduce);
-            if lit > 0.0 {
-                // A moment past the rest, so the fill is no longer the ground when it comes.
-                after(
-                    Duration::from_secs_f64(lit + 0.02),
-                    iv.window,
-                    TabBar::lay_out,
-                );
-            }
+            play(&chips[index], finish);
         }
         iv.ends.replace(waiting);
+        // A program's work is read with the tab, its end too: a ground still filled by it plays
+        // that, and one with nothing flowing in it plays nothing.
+        for (chip, label) in chips.iter().zip(&shown.tabs) {
+            if let Some(finish) = label.work.ended {
+                play(chip, finish);
+            }
+        }
         let glowing: Vec<bool> = chips
             .iter()
             .zip(&shown.tabs)
@@ -8726,6 +8763,7 @@ mod tests {
     use crate::icon;
     use crate::program::identity::{Agent, Kind as ProgramKind};
     use crate::split::Rect;
+    use crate::tabs::Work;
     use crate::tabs::{self, Indicator, Tone};
     use bt_core::{HostMark, IconColors, TabRunning, Theme};
     use objc2_app_kit::NSEventModifierFlags;
@@ -9461,7 +9499,7 @@ mod tests {
             },
             running: None,
             upload: None,
-            work: None,
+            work: Work::default(),
             mark: bt_core::HostMark::None,
             agents: Vec::new(),
         }
@@ -9479,7 +9517,10 @@ mod tests {
         let quiet = row(1);
         assert_eq!((quiet.fill(), quiet.percent()), (None, None));
         let works = Label {
-            work: Some(42),
+            work: Work {
+                percent: Some(42),
+                ended: None,
+            },
             indicator: Some(Indicator::Running),
             ..row(1)
         };
@@ -9527,6 +9568,10 @@ mod tests {
         };
         assert!(view.server_dot(6), "what a view shows is no server's name");
         assert!(!row(1).server_dot(0), "a tab on this computer");
+        // With no icons there is no dot: the title has the colour itself, and only then.
+        assert!(shell.colourless(0) && view.colourless(6));
+        assert!(!shell.colourless(4), "the name has it");
+        assert!(!plain.colourless(0) && !claude.colourless(0), "unmarked");
     }
 
     /// The picks live with the tab on screen they were made from: another tab on screen, a mode

@@ -3372,6 +3372,7 @@ impl ShellLog {
                 // identity-less `D` before ours would count the command twice.
                 if id.is_some() {
                     self.ends.note(exit);
+                    self.program.command_ended(exit);
                 }
                 // The code, and the clock consumed **only by OUR `D`** — the one carrying the
                 // identity ([`BlockTrack::end`]).
@@ -3459,6 +3460,7 @@ impl ShellLog {
             Mark::CommandEnd { exit, .. } => {
                 self.held_dock.clear();
                 self.ends.note(exit);
+                self.program.command_ended(exit);
                 self.remote.end(exit, Some(remote.id));
                 true
             }

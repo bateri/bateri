@@ -2624,7 +2624,8 @@ command line of a program running as root, so a script run with `sudo`
   cannot be parsed or the list is broken, nothing is written.
 - A marked remote host's tab says the host's name in the mark's color. Where
   the title has no host in it (the tab has a name you gave it, or a program
-  titles it) a small dot in that color sits on the tab's icon. A database
+  titles it) a small dot in that color sits on the tab's icon, and with
+  `tab_icons = false` the title itself is in that color. A database
   client's or a context's mark shows in its guide and the dock's top line
   only.
 - It takes effect the moment you save, even while ssh, a database client or

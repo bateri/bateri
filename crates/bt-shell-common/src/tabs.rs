@@ -37,7 +37,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use bt_core::{HostMark, Mods, ProgramActivity, TabRunning};
+use bt_core::{HostMark, Mods, ProgramActivity, TabRunning, Worked};
 
 use crate::program::identity::Kind;
 use crate::split::Rect;
@@ -2129,8 +2129,7 @@ pub fn passage(from: Option<Indicator>, to: Option<Indicator>) -> Passage {
 }
 
 /// A marked host's kind as the bar says it — the summary card's line and VoiceOver; `None` for an
-/// unmarked host, which shows no line either (the top line's rule: an unmarked host must not
-/// water down Production's red).
+/// unmarked host (it must not water down Production's red).
 pub fn host_name(mark: HostMark) -> Option<&'static str> {
     match mark {
         HostMark::Production => Some("Production"),
@@ -2487,19 +2486,6 @@ pub struct Tally {
     pub failed: u64,
 }
 
-impl Tally {
-    /// How what ended since `seen` came out, a failure before a success; `None` when nothing did.
-    pub fn since(self, seen: Self) -> Option<Finish> {
-        if self.failed != seen.failed {
-            Some(Finish::Failed)
-        } else if self.finished != seen.finished {
-            Some(Finish::Done)
-        } else {
-            None
-        }
-    }
-}
-
 /// A tab's commands that ended while the user was not looking at it: the "finished" tick and the
 /// "failed" dot, until the tab is selected ([`Unseen::looked`]) — and the program each of them
 /// ran, so the chip keeps showing what ended rather than the shell it fell back to.
@@ -2604,6 +2590,75 @@ impl Finish {
             End::Done => Self::Done,
             End::Cancelled => Self::Stopped,
             End::DiskFull | End::Closed | End::Failed(_) => Self::Failed,
+        }
+    }
+
+    /// The way a program's work that said its percentage ended.
+    fn of_work(worked: Worked) -> Self {
+        match worked {
+            Worked::Done => Self::Done,
+            Worked::Failed => Self::Failed,
+            Worked::Stopped => Self::Stopped,
+        }
+    }
+}
+
+/// What a program's work gives a tab's ground ([`Filled::read`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Work {
+    /// How far it is, in percent; `None` when none says.
+    pub percent: Option<u8>,
+    /// How it ended, once the work that filled the ground is over; `None` while it goes on, and
+    /// when no program's work filled it.
+    pub ended: Option<Finish>,
+}
+
+/// One pane's side of a tab's [`Work`], read from its session in one turn (`bt_core::Activity`):
+/// a percentage and the end that took it away are never of two moments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaneWork {
+    pub pane: u64,
+    pub percent: Option<u8>,
+    pub worked: Option<Worked>,
+}
+
+/// The pane whose program's work fills its tab's ground, or did last. The end the ground plays is
+/// that pane's: what ends in another pane meanwhile is not the end of this work.
+///
+/// A reading, not an event: the end stays read until something else fills the ground, so it does
+/// not matter who reads the tab first or how often.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Filled(Option<u64>);
+
+impl Filled {
+    /// The tab's work as its panes stand now. `sending`: a transfer of bateri's own flows in the
+    /// tab, and the ground and its end are the transfer's. The percentage is the focused pane's,
+    /// else that of the pane furthest behind.
+    pub fn read(&mut self, panes: &[PaneWork], focused: u64, sending: bool) -> Work {
+        let far = |work: &&PaneWork| work.percent.is_some();
+        let fills = panes
+            .iter()
+            .filter(far)
+            .find(|work| work.pane == focused)
+            .or_else(|| panes.iter().filter(far).min_by_key(|work| work.percent));
+        if sending || fills.is_some() {
+            self.0 = fills.filter(|_| !sending).map(|work| work.pane);
+            return Work {
+                percent: fills.and_then(|work| work.percent),
+                ended: None,
+            };
+        }
+        // A pane that is gone was closed with its work: a stop.
+        let ended = self.0.map(|pane| {
+            panes
+                .iter()
+                .find(|work| work.pane == pane)
+                .and_then(|work| work.worked)
+                .map_or(Finish::Stopped, Finish::of_work)
+        });
+        Work {
+            percent: None,
+            ended,
         }
     }
 }
@@ -4358,15 +4413,45 @@ mod tests {
         }
     }
 
-    /// What ended between two looks, as the fill plays it: a failure is not hidden by a success
-    /// that came with it.
+    /// The ground's end is of the work that filled it, whatever else ends in the tab.
     #[test]
-    fn an_end_between_two_looks_is_a_failure_before_a_success() {
-        let tally = |finished, failed| Tally { finished, failed };
-        assert_eq!(tally(3, 1).since(tally(3, 1)), None);
-        assert_eq!(tally(4, 1).since(tally(3, 1)), Some(Finish::Done));
-        assert_eq!(tally(3, 2).since(tally(3, 1)), Some(Finish::Failed));
-        assert_eq!(tally(5, 2).since(tally(3, 1)), Some(Finish::Failed));
+    fn a_ground_plays_the_end_of_the_work_that_filled_it() {
+        let work = |pane, percent, worked| PaneWork {
+            pane,
+            percent,
+            worked,
+        };
+        let going = |percent| Work {
+            percent: Some(percent),
+            ended: None,
+        };
+        let over = |finish| Work {
+            percent: None,
+            ended: Some(finish),
+        };
+        let mut filled = Filled::default();
+        let quiet = [work(1, None, None), work(2, None, Some(Worked::Failed))];
+        assert_eq!(filled.read(&quiet, 1, false), Work::default());
+        // The focused pane's percentage, else the one furthest behind.
+        let both = [work(1, Some(70), None), work(2, Some(20), None)];
+        assert_eq!(filled.read(&both, 1, false), going(70));
+        assert_eq!(filled.read(&both, 3, false), going(20));
+        // Pane 2's work is over while pane 1's goes on: the ground follows what goes on.
+        let one = [work(1, Some(80), None), work(2, None, Some(Worked::Failed))];
+        assert_eq!(filled.read(&one, 2, false), going(80));
+        // Now that is over too: its own end, not pane 2's, however often it is read.
+        let none = [
+            work(1, None, Some(Worked::Done)),
+            work(2, None, Some(Worked::Failed)),
+        ];
+        assert_eq!(filled.read(&none, 2, false), over(Finish::Done));
+        assert_eq!(filled.read(&none, 2, false), over(Finish::Done));
+        // The pane was closed with its work.
+        filled.read(&both, 1, false);
+        assert_eq!(filled.read(&none[1..], 2, false), over(Finish::Stopped));
+        // A transfer of bateri's own takes the ground, and its end is told by itself.
+        assert_eq!(filled.read(&both, 1, true).ended, None);
+        assert_eq!(filled.read(&none, 1, false), Work::default());
     }
 
     /// A transfer that ends while the tab is in the background leaves a tick (success) or a dot

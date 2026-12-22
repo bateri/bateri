@@ -665,7 +665,8 @@ fn a_running_view_has_a_name_and_a_title_said_before_it_is_not_its_own() {
     let rig = Arc::clone(&pane.rig);
     let desk = rig.desk.as_ref().expect("a desk");
     // The shell names the command it runs, before there is a view: no news of one.
-    assert!(!desk.title_said(true));
+    let line = Some("containers ~/work");
+    assert!(!desk.title_said(None, line));
     assert_eq!(desk.named(), None);
     pane.feed(ALTERNATE_SCREEN);
     open_a_view(&mut pane);
@@ -675,16 +676,23 @@ fn a_running_view_has_a_name_and_a_title_said_before_it_is_not_its_own() {
     };
     assert_eq!(desk.named(), Some((named.clone(), false)));
     // The program's own title is news even in the words the shell had put there, once.
-    assert!(desk.title_said(true));
+    assert!(desk.title_said(line, line));
     assert_eq!(desk.named(), Some((named.clone(), true)));
-    assert!(!desk.title_said(true));
+    assert!(!desk.title_said(line, line));
     // It takes its title back: the view is what it was opened as again.
-    assert!(desk.title_said(false));
+    assert!(desk.title_said(line, None));
+    assert_eq!(desk.named(), Some((named.clone(), false)));
+    // As it does when it gives back the title it had put away: what comes is the shell's.
+    let (web, logs) = (Some("web"), Some("logs"));
+    assert!(desk.title_said(line, web));
+    assert!(!desk.title_said(web, logs));
+    assert_eq!(desk.named(), Some((named.clone(), true)));
+    assert!(desk.title_said(logs, line));
     assert_eq!(desk.named(), Some((named, false)));
-    desk.title_said(true);
+    desk.title_said(line, web);
     desk.apply(|_| {}, |conversation| conversation.close_view());
     assert_eq!(desk.named(), None);
-    assert!(!desk.title_said(false));
+    assert!(!desk.title_said(web, None));
 }
 
 /// A program that says nothing of what it takes is not sent anything, and is not offered as a

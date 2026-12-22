@@ -25,7 +25,9 @@
 //! neutralizes bidirectional and invisible formatting characters on the way out.
 //!
 //! **`progress` is the working record's alone** ([`ProgramActivity::progress`]): a tab fills its
-//! ground by it. A number, so there is nothing to neutralize.
+//! ground by it. A number, so there is nothing to neutralize. How work that said it ended is
+//! decided here too ([`Worked`]), in the order of the bytes: a surface that put it together from
+//! the ends it counts would take another command's end for this work's.
 //!
 //! **An agent's last reply** is one more text beside the records, not in one: it does not come in
 //! an `OSC 7501` report but from the agent's hook through the app channel (`bateri message`), so
@@ -83,10 +85,26 @@ pub struct ProgramActivity {
     pub working: Option<Duration>,
     /// A record waits for the user.
     pub blocked: bool,
-    /// How far the work is, `1..=100` ([`ProgramStatus::activity`]); `None` when nothing works, or
+    /// How far the work is, `1..=100` (`ProgramStatus::progress`); `None` when nothing works, or
     /// when what works does not say.
     pub progress: Option<u8>,
 }
+
+/// How work that said its percentage ended ([`ProgramStatus::worked`]): what a tab whose ground
+/// filled with it plays out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Worked {
+    /// The program said `done`, or left its report working and its command ended with 0.
+    Done,
+    /// The program said `error`, or left its report working and its command failed.
+    Failed,
+    /// It was stopped (⌃C), or the program took its report back or went on without a number:
+    /// nothing came of it that there is to say.
+    Stopped,
+}
+
+/// The exit code a shell gives a command the person stopped with ⌃C: 128 and SIGINT.
+const INTERRUPTED: i32 = 130;
 
 /// What a pane's reporting program says of itself ([`ProgramStatus::report`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,23 +150,72 @@ pub(crate) struct ProgramStatus {
     /// ([`Self::activity`]) — a `done` included, which an agent says at the end of every turn
     /// and then waits for its user.
     prompted_at: u64,
+    /// The records' clock when the work that says its percentage began to say it: a result
+    /// entered after it is that work's.
+    filled_at: u64,
+    /// How the last work that said its percentage ended; `None` before the first.
+    worked: Option<Worked>,
+    /// The code of the command that ended last, until the prompt that follows it takes it: what
+    /// becomes of a report the program left working is what its command says.
+    exit: Option<i32>,
 }
 
 impl ProgramStatus {
     /// Applies a progress report ([`progress`]) unless the terminal has met
     /// `OSC 7501` since; `true` if anything the tab reads may have changed.
     pub(crate) fn apply_progress(&mut self, report: Report, now: Instant) -> bool {
+        let filled = self.progress().is_some();
         let changed = self.records.apply_progress(report);
         self.settle(now);
+        self.follow_work(filled, None);
         changed
     }
 
     /// Applies an `OSC 7501` report; `true` if anything the tab reads may have
     /// changed.
     pub(crate) fn apply(&mut self, report: Report, now: Instant) -> bool {
+        let filled = self.progress().is_some();
         let changed = self.records.apply(report);
         self.settle(now);
+        self.follow_work(filled, None);
         changed
+    }
+
+    /// Notes where work that says its percentage begins and how it ends, after the records
+    /// changed: `filled` is whether a percentage was said before the change, `left` what the
+    /// program's command says of a report it left working (a prompt took it).
+    fn follow_work(&mut self, filled: bool, left: Option<Worked>) {
+        match (filled, self.progress().is_some()) {
+            (false, true) => self.filled_at = self.records.clock(),
+            (true, false) => {
+                let came = |state: State| {
+                    self.records
+                        .iter()
+                        .any(|record| record.state == state && record.entered > self.filled_at)
+                };
+                self.worked = Some(left.unwrap_or_else(|| {
+                    if came(State::Error) {
+                        Worked::Failed
+                    } else if came(State::Done) {
+                        Worked::Done
+                    } else {
+                        Worked::Stopped
+                    }
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    /// How the last work that said its percentage ended; `None` before the first. It stays until
+    /// the next one ends, so a reader that looks late reads the same.
+    pub(crate) fn worked(&self) -> Option<Worked> {
+        self.worked
+    }
+
+    /// The shell said a command ended, with `exit`: kept for the prompt that follows.
+    pub(crate) fn command_ended(&mut self, exit: Option<i32>) {
+        self.exit = exit;
     }
 
     /// Makes the rows agree with the records after the records changed: a row of a record that is
@@ -197,9 +264,16 @@ impl ProgramStatus {
     /// the user has not seen — and from here on they are a command's before
     /// ([`Self::activity`]). `true` if anything went.
     pub(crate) fn prompt(&mut self) -> bool {
+        let filled = self.progress().is_some();
+        let left = match self.exit.take() {
+            Some(0) => Worked::Done,
+            Some(INTERRUPTED) | None => Worked::Stopped,
+            Some(_) => Worked::Failed,
+        };
         let went = self.records.prompt();
         self.prompted_at = self.records.clock();
         self.settle(Instant::now());
+        self.follow_work(filled, Some(left));
         went
     }
 
@@ -269,6 +343,7 @@ impl ProgramStatus {
         // ring, and the program's next report says the rest.
         self.prompted_at = self.records.clock();
         self.settle(now);
+        self.follow_work(false, None);
         for (id, since) in held {
             let Some(row) = self.rows.get_mut(&id) else {
                 continue;
@@ -347,18 +422,11 @@ impl ProgramStatus {
     /// said: working, waiting, blocked, or done or failed with its turn and waiting for its user
     /// (an agent says `done` at the end of every turn and goes on running). Its ring turns only
     /// while it says it works.
-    ///
-    /// How far it is: the root record's own number, which is the program's word for all of its
-    /// work, else that of the piece furthest behind: the work is over when that one is. 0 is no
-    /// number: a program that does not know how far it is says it too (`OSC 9 ; 4 ; 3 ; 0`), and
-    /// the ring says all there is to say of work that has not moved.
     pub(crate) fn activity(&self, now: Instant) -> Option<ProgramActivity> {
         // A live record, or a result reported in the command still open.
         let mut there = false;
         let mut working: Option<Duration> = None;
         let mut blocked = false;
-        let mut whole: Option<u8> = None;
-        let mut behind: Option<u8> = None;
         for record in self.records.iter() {
             there |= record.state.live() || record.updated > self.prompted_at;
             match record.state {
@@ -366,12 +434,6 @@ impl ProgramStatus {
                     let since = self.rows.get(&record.id).map_or(now, |row| row.since);
                     let elapsed = now.saturating_duration_since(since);
                     working = Some(working.map_or(elapsed, |longest| longest.max(elapsed)));
-                    if let Some(progress) = record.progress.filter(|progress| *progress > 0) {
-                        if record.id.is_empty() {
-                            whole = Some(progress);
-                        }
-                        behind = Some(behind.map_or(progress, |least| least.min(progress)));
-                    }
                 }
                 State::Blocked => blocked = true,
                 State::Idle | State::Done | State::Error => {}
@@ -380,8 +442,22 @@ impl ProgramStatus {
         there.then_some(ProgramActivity {
             working,
             blocked,
-            progress: whole.or(behind),
+            progress: self.progress(),
         })
+    }
+
+    /// How far the work is: the root record's own number, which is the program's word for all of
+    /// its work, else that of the piece furthest behind: the work is over when that one is. 0 is
+    /// no number: a program that does not know how far it is says it too (`OSC 9 ; 4 ; 3 ; 0`), and
+    /// the ring says all there is to say of work that has not moved.
+    fn progress(&self) -> Option<u8> {
+        let far = |record: &shared::Record| {
+            record
+                .progress
+                .filter(|&progress| progress > 0 && record.state == State::Working)
+        };
+        let whole = self.records.get("").and_then(far);
+        whole.or_else(|| self.records.iter().filter_map(far).min())
     }
 }
 
@@ -482,6 +558,60 @@ mod tests {
         );
         status.apply(report("state=clear"), later);
         assert_eq!(status.report(later), None);
+    }
+
+    #[test]
+    fn how_work_that_says_its_percentage_ended_is_the_programs_word_or_its_commands() {
+        let now = Instant::now();
+        let after = |bodies: &[&str], exit: Option<Option<i32>>| {
+            let mut status = ProgramStatus::default();
+            for body in bodies {
+                status.apply(read(body).expect("a report"), now);
+            }
+            if let Some(exit) = exit {
+                status.command_ended(exit);
+                status.prompt();
+            }
+            status.worked()
+        };
+        let going = "state=working:progress=42";
+        assert_eq!(after(&[going], None), None, "it goes on");
+        // The program's own word.
+        assert_eq!(after(&[going, "state=done"], None), Some(Worked::Done));
+        assert_eq!(after(&[going, "state=error"], None), Some(Worked::Failed));
+        assert_eq!(after(&[going, "state=clear"], None), Some(Worked::Stopped));
+        assert_eq!(
+            after(&[going, "state=blocked"], None),
+            Some(Worked::Stopped)
+        );
+        // A `done` said, the command's code is not asked.
+        assert_eq!(
+            after(&[going, "state=done"], Some(Some(1))),
+            Some(Worked::Done)
+        );
+        // Left working: the command that ran it says it, and ⌃C is a stop.
+        assert_eq!(after(&[going], Some(Some(0))), Some(Worked::Done));
+        assert_eq!(after(&[going], Some(Some(1))), Some(Worked::Failed));
+        assert_eq!(after(&[going], Some(Some(130))), Some(Worked::Stopped));
+        assert_eq!(after(&[going], Some(None)), Some(Worked::Stopped));
+        // A result from before this work is not its end, and one piece that ended is not the end
+        // of the rest.
+        let retried = ["state=error", going, "state=clear:id=other", "state=idle"];
+        assert_eq!(after(&retried, None), Some(Worked::Stopped));
+        let earlier = [
+            "state=done:id=a",
+            "state=working:id=b:progress=9",
+            "state=clear:id=b",
+        ];
+        assert_eq!(after(&earlier, None), Some(Worked::Stopped));
+        let pieces = [
+            "state=working:id=a:progress=9",
+            "state=working:id=b:progress=5",
+            "state=done:id=a",
+        ];
+        assert_eq!(after(&pieces, None), None);
+        // Work that never said a percentage filled nothing.
+        assert_eq!(after(&["state=working", "state=done"], None), None);
     }
 
     #[test]

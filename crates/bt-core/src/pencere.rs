@@ -800,10 +800,20 @@ pub(crate) struct Desk {
     /// What the running view was opened as, for the pane's name ([`Desk::named`]). A leaf lock:
     /// the name is read for every tab the bar draws, and `inner` can be busy with a file.
     named: Mutex<Option<Named>>,
-    /// The program has set the terminal's title since it asked for its view ([`Desk::title_said`]).
-    titled: AtomicBool,
+    /// Whose word the terminal's title is ([`Desk::title_said`]). A leaf lock, as [`Self::named`].
+    titled: Mutex<Titled>,
     /// The time ([`QUIT_WINDOW`]).
     clock: Clock,
+}
+
+/// Whose word the terminal's title is while a view runs ([`Desk::title_said`]).
+#[derive(Debug, Default)]
+struct Titled {
+    /// The program has set it since it asked for its view.
+    said: bool,
+    /// The title that stood when it first did: the shell's, which comes back when the program
+    /// gives the title back (`CSI 23 t` sends it like any title).
+    stood: Option<String>,
 }
 
 /// What a running view was opened as ([`Desk::named`]).
@@ -965,7 +975,7 @@ impl Desk {
             discard,
             elsewhere: AtomicBool::new(false),
             named: Mutex::new(None),
-            titled: AtomicBool::new(false),
+            titled: Mutex::new(Titled::default()),
             clock,
         }
     }
@@ -1115,14 +1125,27 @@ impl Desk {
     /// word of it since. `None` while no view runs.
     pub(crate) fn named(&self) -> Option<(Named, bool)> {
         let named = lock(&self.named).clone()?;
-        Some((named, self.titled.load(Ordering::Acquire)))
+        Some((named, lock(&self.titled).said))
     }
 
-    /// The terminal's title was set (`true`) or taken back (`false`). Whether that is news of the
-    /// running view's name even where the title reads as it did: the program may say the very words
-    /// the shell had put there. Called under the `Term` lock.
-    pub(crate) fn title_said(&self, set: bool) -> bool {
-        self.titled.swap(set, Ordering::AcqRel) != set && lock(&self.named).is_some()
+    /// The terminal's title was set, from `before` to `now`; none is one taken back, and so is the
+    /// one that stood before the program's first coming again (the title stack gave it back).
+    /// Whether that is news of the running view's name even where the title reads as it did: the
+    /// program may say the very words the shell had put there. Called under the `Term` lock.
+    pub(crate) fn title_said(&self, before: Option<&str>, now: Option<&str>) -> bool {
+        let changed = {
+            let mut titled = lock(&self.titled);
+            let said = match now {
+                None => false,
+                Some(_) if !titled.said => {
+                    titled.stood = before.map(str::to_owned);
+                    true
+                }
+                Some(_) => before == now || titled.stood.as_deref() != now,
+            };
+            mem::replace(&mut titled.said, said) != said
+        };
+        changed && lock(&self.named).is_some()
     }
 
     /// The program of the view that runs and what it takes while it runs; `None` while no view
@@ -1524,7 +1547,7 @@ impl Desk {
         // is from before it (the shell's, that names the command it runs) and one it will read is
         // the program's.
         if lives(state) && !mem::replace(&mut inner.lived, lives(state)) {
-            self.titled.store(false, Ordering::Release);
+            *lock(&self.titled) = Titled::default();
         }
         inner.lived = lives(state);
         let waiting = waits(state);

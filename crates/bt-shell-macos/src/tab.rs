@@ -72,7 +72,10 @@ use crate::sheets;
 use crate::split::{Axis, Direction, Placement, Tree};
 use crate::split_view::SplitView;
 use crate::tab_bar::{AgentLine, AgentTone, Emblem, HeadLook, Upload};
-use crate::tabs::{self, Card, CardCommand, CardPane, Finish, Indicator, Signals, Tally, Unseen};
+use crate::tabs::{
+    self, Card, CardCommand, CardPane, Filled, Finish, Indicator, PaneWork, Signals, Tally, Unseen,
+    Work,
+};
 use crate::upload;
 use crate::uploader;
 use crate::window::{TerminalWindow, initial_rect};
@@ -579,6 +582,8 @@ pub(crate) struct TabIvars {
     /// ([`TerminalTab::activity_changed`], [`TerminalTab::upload_ended`],
     /// [`TerminalTab::look`]).
     unseen: Cell<Unseen>,
+    /// Whose work fills the tab's ground ([`TerminalTab::work`]).
+    filled: Cell<Filled>,
     /// Each pane's ended-command counts as last looked at (pane id, counts):
     /// the difference to `Session::activity`'s is what ended since.
     tallies: RefCell<Vec<(u64, Tally)>>,
@@ -640,6 +645,7 @@ impl TerminalTab {
             back: Cell::new(pane.id()),
             visited: RefCell::new(vec![pane.id()]),
             unseen: Cell::new(Unseen::default()),
+            filled: Cell::new(Filled::default()),
             tallies: RefCell::new(Vec::new()),
             ends: RefCell::new(Vec::new()),
             inside_close: Cell::new(false),
@@ -2245,15 +2251,31 @@ impl TerminalTab {
         })
     }
 
-    /// How far the work of a program in the tab is, in percent, when the program says it
-    /// (`bt_core::ProgramActivity::progress`): the focused pane's, else that of the pane furthest
-    /// behind. The chip fills its ground by it as it does for a transfer.
-    pub(crate) fn work(&self) -> Option<u8> {
-        pane_work(&self.focused_pane())
-            .or_else(|| self.panes().iter().filter_map(|pane| pane_work(pane)).min())
+    /// The work of a program in the tab that says how far it is, and how it ended once it is over
+    /// ([`tabs::Filled`]): the chip fills its ground by it as it does for a transfer. A leaf lock
+    /// for each pane (`Session::activity`).
+    pub(crate) fn work(&self) -> Work {
+        let panes: Vec<PaneWork> = self
+            .panes()
+            .iter()
+            .filter_map(|pane| {
+                let activity = pane.session()?.activity();
+                Some(PaneWork {
+                    pane: pane.id(),
+                    percent: activity.program.and_then(|program| program.progress),
+                    worked: activity.worked,
+                })
+            })
+            .collect();
+        let filled = &self.ivars().filled;
+        let mut now = filled.get();
+        let sending = self.upload().is_some();
+        let work = now.read(&panes, self.focused_pane().id(), sending);
+        filled.set(now);
+        work
     }
 
-    /// The focused pane's marked host, for the chip's top line and the
+    /// The focused pane's marked host, for the server's colour on the chip and the
     /// card; `HostMark::None` locally and for an unmarked host
     /// (`Session::remote_mark`, the dock's mapping).
     pub(crate) fn host_mark(&self) -> HostMark {
@@ -2265,20 +2287,13 @@ impl TerminalTab {
     /// selected marks it ([`Unseen::observe`]), and the bar draws the tab's
     /// indicator again. The selection is the window's
     /// (`TerminalWindow::is_selected`) — a selected tab in a window behind
-    /// another gets no mark. An end is told to the bar as a transfer's is,
-    /// selected or not: a ground that filled with the work ([`Self::work`])
-    /// plays it out, and one that did not has nothing to play. While a
-    /// transfer fills it, the end that counts is the transfer's.
+    /// another gets no mark.
     pub(crate) fn activity_changed(&self) {
         let Some(window) = self.window() else {
             return;
         };
-        match self.observe_ends(window.is_selected(self.id())) {
-            Some(finish) if self.upload().is_none() => {
-                window.transfer_ended(self.id(), finish);
-            }
-            _ => window.refresh_bar(),
-        }
+        self.observe_ends(window.is_selected(self.id()));
+        window.refresh_bar();
     }
 
     /// A transfer queue of pane `pane` ended ([`PaneHost::upload_ended`]): what ended while the
@@ -2357,8 +2372,7 @@ impl TerminalTab {
     /// Reads every pane's ended-command counts against the ones last seen,
     /// marks what ended unseen and keeps the new counts — a closed pane's
     /// entry goes with it.
-    fn observe_ends(&self, selected: bool) -> Option<Finish> {
-        let mut finish = None;
+    fn observe_ends(&self, selected: bool) {
         let mut unseen = self.ivars().unseen.get();
         let mut tallies = self.ivars().tallies.borrow_mut();
         let mut ends = self.ivars().ends.borrow_mut();
@@ -2383,9 +2397,6 @@ impl TerminalTab {
                 pane.ended_kind()
             };
             unseen.observe(seen, now, selected, ended);
-            if finish != Some(Finish::Failed) {
-                finish = now.since(seen).or(finish);
-            }
             let mut mine = ends
                 .iter()
                 .find(|(id, _)| *id == pane.id())
@@ -2397,7 +2408,6 @@ impl TerminalTab {
         *tallies = next;
         *ends = next_ends;
         self.ivars().unseen.set(unseen);
-        finish
     }
 
     /// What the tab's summary card tells, from the focused pane: its title,
@@ -2567,7 +2577,9 @@ impl TerminalTab {
                 let session = pane.session()?;
                 let report = session.program_report()?;
                 // Where it stands: the server's name remotely, else the folder's with the branch.
-                let place = match session.remote_mark() {
+                let remote = session.remote_mark();
+                let mark = remote.as_ref().map(|(_, mark)| *mark);
+                let place = match remote {
                     Some((host, _)) => Some(host),
                     None => {
                         let folder = session.working_directory().and_then(|path| {
@@ -2611,6 +2623,7 @@ impl TerminalTab {
                     asks: report.message,
                     reply,
                     indicator,
+                    mark,
                 })
             })
             .collect();

@@ -35,7 +35,7 @@ of every installed copy. A version without a section is not released.
 - **A program pane can copy or cut files for another pane to paste, and paste what Finder copied.** The newest copy wins, wherever it was made; pasting is the same as dropping: a move on one machine for a cut, a copy otherwise.
 - **Dropping a program's files on a terminal pane types the path only if the file is on that terminal's machine.** A file from another machine is copied into the folder the shell is in, nothing is typed, and the transfer line says where it went. Every path you drop, from Finder or from a program, now has a space after it.
 - **A tab under the pointer shows only its card.** The tooltip that came up beside it is gone, and the card says a long name whole.
-- **A server's color is on its tab once.** The colored line on the tab is gone: the server's name has the color, and a tab you named yourself has it as a dot on its icon.
+- **No colored line on a server's tab.** The server's name has the color, and where a tab does not show the name, the dot on its icon has it.
 
 ### Fixed
 

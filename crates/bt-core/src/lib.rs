@@ -109,7 +109,7 @@ pub use ordinary::{Ended, Ordinary};
 pub use picture::pictured;
 pub use png_out::encode_png;
 pub use pointer::PointerShape;
-pub use program_status::{ProgramActivity, ProgramReport, State as ProgramState};
+pub use program_status::{ProgramActivity, ProgramReport, State as ProgramState, Worked};
 pub use reset::keeping_history as reset_keeping_history;
 pub use reset::modes_only as reset_modes;
 pub use search::{

@@ -42,6 +42,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read as _};
+use std::mem;
 use std::ops::{DerefMut, RangeInclusive};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
@@ -95,7 +96,7 @@ use crate::input::{
 use crate::link;
 use crate::pencere::{self, Desk, ViewOptions};
 use crate::pointer::{PointerShape, PointerShapes};
-use crate::program_status::{self, ProgramActivity, ProgramReport};
+use crate::program_status::{self, ProgramActivity, ProgramReport, Worked};
 use crate::reader::{
     EventLoop, EventLoopSender, Msg, PTY_CHILD_EVENT_TOKEN, PTY_READ_WRITE_TOKEN, State,
 };
@@ -903,6 +904,10 @@ pub struct Activity {
     /// entering `done` or `error` is counted in [`Self::finished`] /
     /// [`Self::failed`] like a command's end.
     pub program: Option<ProgramActivity>,
+    /// How the program's last work that said its percentage ended; `None` before the first. Read
+    /// with [`Self::program`], so a reader that finds the percentage gone finds why in the same
+    /// turn.
+    pub worked: Option<Worked>,
 }
 
 /// The inputs [`TrackMarks::blocks`] was last built from.
@@ -2171,6 +2176,9 @@ struct AdapterInner {
     /// slot keeps a title until the next OSC 0/2, so another host's or the
     /// local prompt's would otherwise pass for this host's.
     title_epoch: AtomicU64,
+    /// The options are being written to `Term`, which sends the title that stands again
+    /// ([`Adapter::store_title`]). Set and read under the `Term` lock.
+    resending: AtomicBool,
     /// [`AdapterInner::title_epoch`] at the last transition to `Running`; the
     /// reader writes it when the scanner sees the `C`, before the read's bytes
     /// reach `Term`.
@@ -2283,6 +2291,7 @@ impl Adapter {
             osc52: Mutex::new(osc52),
             title: Mutex::new(None),
             title_epoch: AtomicU64::new(0),
+            resending: AtomicBool::new(false),
             title_at_command: AtomicU64::new(0),
             captured: Mutex::new(Vec::new()),
             title_at_remote: AtomicU64::new(0),
@@ -2476,17 +2485,20 @@ impl Adapter {
     /// Writes the title slot; **if it changed**, [`Wake::title_changed`] after
     /// the leaf lock is released. Called while the `Term` lock is held.
     fn store_title(&self, title: Option<String>) {
-        let named = (self.0.desk.as_ref()).is_some_and(|desk| desk.title_said(title.is_some()));
-        let changed = {
+        let said = title.clone();
+        let (before, changed) = {
             let mut slot = lock(&self.0.title);
             if *slot == title {
-                false
+                (title, false)
             } else {
-                *slot = title;
                 self.0.title_epoch.fetch_add(1, Ordering::AcqRel);
-                true
+                (mem::replace(&mut *slot, title), true)
             }
         };
+        // The options written again send the title that stands: nobody said it.
+        let named = !self.0.resending.load(Ordering::Acquire)
+            && (self.0.desk.as_ref())
+                .is_some_and(|desk| desk.title_said(before.as_deref(), said.as_deref()));
         if changed || named {
             self.0.wake.title_changed();
         }
@@ -10226,6 +10238,7 @@ impl Session {
             finished: results.ok,
             failed: results.failed,
             program: log.program.activity(Instant::now()),
+            worked: log.program.worked(),
         }
     }
 
@@ -13072,7 +13085,9 @@ impl Session {
         *lock(&self.adapter.0.osc52) = options.osc52;
         {
             let mut term = self.term.lock();
+            self.adapter.0.resending.store(true, Ordering::Release);
             term.set_options(term_config(options));
+            self.adapter.0.resending.store(false, Ordering::Release);
         }
         // The block ledger's ceiling is derived from `scrollback` too and that
         // setting is **applied live**: had it not been carried here the excess of

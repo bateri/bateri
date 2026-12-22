@@ -701,6 +701,9 @@ impl TabBar {
                 lines,
                 AgentLook {
                     hints,
+                    tones: (label.agents.iter())
+                        .map(|line| line.server_dot().map(|mark| seen.theme.mark_rgb(mark)))
+                        .collect(),
                     heights: shape.heights.clone(),
                     whole: agents,
                     details: shown.details,
@@ -1253,6 +1256,8 @@ pub(crate) struct AgentIvars {
     lines: RefCell<Vec<AgentLine>>,
     /// Each line's height ([`tabs::detail_height`]); the lines stand one under the other.
     heights: RefCell<Vec<f64>>,
+    /// The server's colour on each line's tile ([`AgentLook::tones`]).
+    tones: RefCell<Vec<Option<u32>>>,
     /// The lines are the row (Activity): the face, the tile, the name and the status are drawn
     /// here. Otherwise the row is the chip's own and only the details under its band are.
     whole: Cell<bool>,
@@ -1328,6 +1333,7 @@ impl AgentRows {
         let this = Self::alloc(mtm).set_ivars(AgentIvars {
             lines: RefCell::new(Vec::new()),
             heights: RefCell::new(Vec::new()),
+            tones: RefCell::new(Vec::new()),
             whole: Cell::new(true),
             details: Cell::new(false),
             hints: RefCell::new(Vec::new()),
@@ -1406,6 +1412,7 @@ impl AgentRows {
         };
         let AgentLook {
             hints,
+            tones,
             heights,
             whole,
             details,
@@ -1418,6 +1425,7 @@ impl AgentRows {
         // lines left the palette unset and drew nothing until the next layout.
         let changed = (*iv.lines.borrow() != lines)
             | (*iv.hints.borrow() != hints)
+            | (*iv.tones.borrow() != tones)
             | (*iv.heights.borrow() != heights)
             | (iv.whole.replace(whole) != whole)
             | (iv.details.replace(details) != details)
@@ -1427,6 +1435,7 @@ impl AgentRows {
             | (iv.style.replace(Some(style)) != Some(style));
         iv.lines.replace(lines.to_vec());
         iv.hints.replace(hints);
+        iv.tones.replace(tones);
         iv.heights.replace(heights);
         self.setHidden(false);
         if changed {
@@ -1523,6 +1532,7 @@ impl AgentRows {
                 style,
                 palette,
                 line.indicator,
+                iv.tones.borrow().get(index).copied().flatten(),
             );
             NSGraphicsContext::restoreGraphicsState_class();
             // A line of several draws its own key; one agent's is the chip's, which also shows
@@ -1757,6 +1767,8 @@ fn line_type_faded(
 /// The look [`AgentRows::set`] is given: what the column decided for the tab's lines.
 pub(super) struct AgentLook {
     pub(super) hints: Vec<Option<String>>,
+    /// The colour of the server each line stands on, for its tile (`AgentLine::server_dot`).
+    pub(super) tones: Vec<Option<u32>>,
     pub(super) heights: Vec<f64>,
     pub(super) whole: bool,
     pub(super) details: bool,
@@ -1886,6 +1898,7 @@ mod tests {
             asks: asks.map(str::to_owned),
             reply: reply.map(str::to_owned),
             indicator: None,
+            mark: None,
         }
     }
 
@@ -1904,7 +1917,7 @@ mod tests {
             },
             running: None,
             upload: None,
-            work: None,
+            work: tabs::Work::default(),
             mark: bt_core::HostMark::None,
             agents,
         }
