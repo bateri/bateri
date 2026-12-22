@@ -273,6 +273,9 @@ const GHOST_ALPHA: f64 = 0.35;
 /// at once (the prototype's 300 ms "warm" window): moving along the strip
 /// with a card open does not wait again.
 const CARD_DELAY: Duration = Duration::from_millis(450);
+
+/// The most lines the card gives a tab's title: a path or a task's whole name, and not a paragraph.
+const CARD_TITLE_LINES: isize = 3;
 const CARD_WARM: Duration = Duration::from_millis(300);
 /// How long a card with a picture outlives the pointer's leaving its chip, so the pointer can cross
 /// the gap to the card (the design's 0.18 s).
@@ -738,6 +741,17 @@ fn label(mtm: MainThreadMarker) -> Retained<NSTextField> {
     text.setAlignment(NSTextAlignment::Center);
     text.setMaximumNumberOfLines(1);
     text
+}
+
+/// The card's title over as many lines as it needs, up to [`CARD_TITLE_LINES`] in `room`: the card
+/// is where a name the bar had to cut is read whole.
+fn wrap_title(field: &NSTextField, room: f64) {
+    field.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+    field.setMaximumNumberOfLines(CARD_TITLE_LINES);
+    field.setPreferredMaxLayoutWidth(room);
+    if let Some(cell) = field.cell() {
+        cell.setTruncatesLastVisibleLine(true);
+    }
 }
 
 /// How many straight runs a corner of [`shaped`] is cut into: at a tab's radius each is well under a
@@ -3779,12 +3793,16 @@ impl Chip {
             ),
             natural.width,
         );
-        // The fade hides the end of a title that does not fit, and nothing moves to show it: the
-        // tooltip says the whole of it. A title that does not name the server its program runs on
-        // has the server there.
-        let tip = match server.filter(|server| !title.contains(*server)) {
-            Some(server) => Some(format!("{title} · {server}")),
-            None => iv.title.overflows().then(|| title.to_string()),
+        // The fade hides the end of a title that does not fit, and nothing moves to show it. A chip
+        // and a row have a summary card that says the whole of it and the server; the window's
+        // title has none, so there, and nowhere else, a tooltip says both.
+        let tip = if row.is_some() {
+            None
+        } else {
+            match server.filter(|server| !title.contains(*server)) {
+                Some(server) => Some(format!("{title} · {server}")),
+                None => iv.title.overflows().then(|| title.to_string()),
+            }
         };
         if self.toolTip().map(|now| now.to_string()) != tip {
             self.setToolTip(tip.as_deref().map(NSString::from_str).as_deref());
@@ -4352,10 +4370,14 @@ impl SummaryCard {
             field.setFont(Some(&NSFont::systemFontOfSize_weight(size, weight)));
             field.setTextColor(Some(&Tint::of(*rgb, 1.0).color()));
             field.setStringValue(&NSString::from_str(text));
+            let room = width - 2.0 * CARD_PAD_X;
+            if index == 0 {
+                wrap_title(field, room);
+            }
             let height = field.intrinsicContentSize().height;
             field.setFrame(NSRect::new(
                 NSPoint::new(CARD_PAD_X, y),
-                NSSize::new(width - 2.0 * CARD_PAD_X, height),
+                NSSize::new(room, height),
             ));
             y += height + CARD_LINE_GAP;
         }
@@ -8921,6 +8943,21 @@ mod tests {
         assert_eq!(palette.tone(Tone::Accent, mark), Theme::BATERI.accent);
         assert_eq!(palette.tone(Tone::Dim, mark), Theme::BATERI.dim);
         assert_eq!(palette.tone(Tone::Mark, mark), Theme::BATERI.error);
+    }
+
+    /// The card is the one thing that names a tab under the pointer: a chip and a row carry no
+    /// tooltip of their own beside it, the window's title (which has no card) keeps one, and the
+    /// card's title takes the lines a long name needs.
+    #[test]
+    fn a_tab_with_a_card_has_no_tooltip_and_the_card_says_the_whole_name() {
+        let source = include_str!("tab_bar.rs");
+        let source = &source[..source.find("#[cfg(test)]\nmod tests").expect("the tests")];
+        let at = source
+            .find("let tip = if row.is_some() {")
+            .expect("the tip");
+        let tip = &source[at..at + 120];
+        assert!(tip.contains("None\n        } else {"), "{tip}");
+        assert!(source.contains("if index == 0 {\n                wrap_title(field, room);"));
     }
 
     /// The glyph's view is as high as a chip, so the icon's square sits in the middle of it with

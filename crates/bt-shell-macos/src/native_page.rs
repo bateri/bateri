@@ -57,13 +57,13 @@ use objc2_app_kit::{
     NSAccessibilitySortDirection, NSAccessibilityStaticTextRole, NSAccessibilitySubrole,
     NSAccessibilitySwitchSubrole, NSAccessibilityTabButtonSubrole, NSAccessibilityTabGroupRole,
     NSAccessibilityTableRole, NSAccessibilityTextAreaRole, NSAccessibilityValueChangedNotification,
-    NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType, NSColor, NSControl,
-    NSEvent, NSEventModifierFlags, NSEventType, NSFocusRingType, NSFont,
-    NSFontDescriptorSymbolicTraits, NSFontTraitsAttribute, NSFontWeightTrait, NSLayoutManager,
-    NSLayoutManagerDelegate, NSLineBreakMode, NSResponder, NSScrollView, NSScroller,
-    NSScrollerPart, NSScrollerStyle, NSSecureTextField, NSText, NSTextContainer, NSTextField,
-    NSTextStorage, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
-    NSWindowStyleMask,
+    NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSBitmapImageRep, NSBorderType,
+    NSColor, NSControl, NSEvent, NSEventModifierFlags, NSEventType, NSFocusRingType, NSFont,
+    NSFontDescriptorSymbolicTraits, NSFontTraitsAttribute, NSFontWeightTrait, NSImage,
+    NSLayoutManager, NSLayoutManagerDelegate, NSLineBreakMode, NSResponder, NSScrollView,
+    NSScroller, NSScrollerPart, NSScrollerStyle, NSSecureTextField, NSText, NSTextContainer,
+    NSTextField, NSTextStorage, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSWindow, NSWindowStyleMask,
 };
 use objc2_core_foundation::CGFloat;
 use objc2_foundation::{
@@ -219,6 +219,14 @@ fn lines_text_in(view: &NSView) -> Option<Retained<PageLinesText>> {
         .documentView()?
         .downcast::<PageLinesText>()
         .ok()
+}
+
+/// The fields that stand in `host` as AppKit draws them now, over nothing.
+fn fields_drawn(host: &FieldsHost) -> Option<Retained<NSBitmapImageRep>> {
+    let bounds = host.bounds();
+    let rep = host.bitmapImageRepForCachingDisplayInRect(bounds)?;
+    host.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+    Some(rep)
 }
 
 impl FieldsHost {
@@ -659,6 +667,18 @@ impl PageFields {
             .as_ref()
             .map(|outline| outline.commands.clone())
             .unwrap_or_default()
+    }
+
+    /// What the fields show now, over nothing and as large as the pane, for a picture of the page:
+    /// their words, hints and carets are AppKit's, and the page's own drawing has only their boxes.
+    /// `None` for a page with no field, or where AppKit makes no bitmap.
+    pub(crate) fn picture(&self) -> Option<Retained<NSImage>> {
+        if self.fields.borrow().is_empty() {
+            return None;
+        }
+        let image = NSImage::initWithSize(NSImage::alloc(), self.host.bounds().size);
+        image.addRepresentation(&*fields_drawn(&self.host)?);
+        Some(image)
     }
 
     /// What a screen reader is given of the page as its own, in the order it reads it: what nothing
@@ -3309,6 +3329,48 @@ fn line_at_zoom(mtm: MainThreadMarker, family: Option<&str>, zoom: f32) -> f32 {
     line_of(mtm, family, &default_font(zoom)).0 / zoom
 }
 
+/// The picture a motion plays has the words of a field where the field stands (a search field's
+/// hint among them) and nothing anywhere else: `said` is told where it does not.
+fn picture_problems(mtm: MainThreadMarker, host_frame: NSRect, said: &mut impl FnMut(String)) {
+    let host = FieldsHost::with_frame(mtm, host_frame);
+    let view = field_of(
+        mtm,
+        FieldKind::Line,
+        Weak::new(),
+        Some("Monaco"),
+        &terminal(12.5),
+    );
+    let stands = NSRect::new(NSPoint::new(40.0, 60.0), NSSize::new(200.0, 20.0));
+    view.setFrame(stands);
+    if let FieldView::Text(words) = &view {
+        words.setPlaceholderString(Some(ns_string!("Filter this folder")));
+    }
+    host.addSubview(&view);
+    let Some(rep) = fields_drawn(&host) else {
+        return said("the fields have no picture".to_owned());
+    };
+    let across = rep.pixelsWide() as f64 / host_frame.size.width;
+    let (mut on, mut off) = (0, 0);
+    for y in 0..rep.pixelsHigh() {
+        for x in 0..rep.pixelsWide() {
+            let ink = rep
+                .colorAtX_y(x, y)
+                .is_some_and(|color| color.alphaComponent() > 0.05);
+            let at = NSPoint::new(x as f64 / across, y as f64 / across);
+            if ink && inside(stands, at) {
+                on += 1;
+            } else if ink {
+                off += 1;
+            }
+        }
+    }
+    if on == 0 || off > 0 {
+        said(format!(
+            "the picture of a field with a hint has {on} pixels of it in its place and {off} elsewhere"
+        ));
+    }
+}
+
 /// What is wrong with how a page's fields stand in their rooms, as AppKit lays them out (the page
 /// itself is not here: the rooms are what the kit says of a one-line field, a box of lines and the
 /// padding of each): the line of the face the page's fields are set in, in the page's points at a
@@ -3347,6 +3409,7 @@ pub(crate) fn field_problems(mtm: MainThreadMarker) -> Vec<String> {
         }
     }
     let host_frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(400.0, 300.0));
+    picture_problems(mtm, host_frame, &mut said);
     let id = Id::named("a field");
     let field = |kind: FieldKind, room: Rect, text: Rect, covered: bool| Field {
         id,

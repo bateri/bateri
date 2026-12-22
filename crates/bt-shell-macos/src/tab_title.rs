@@ -7,7 +7,7 @@
 //! clips: where the text does not fit, the host's layer carries a mask that runs out over the
 //! last [`tabs::TITLE_FADE`] points, and the label stands at the left end of it. A text that fits
 //! stands where its place says, at the left or in the middle. The title never moves to show the
-//! rest: the owner puts the whole of it in the tooltip.
+//! rest: the tab's summary card says the whole of it, and a tooltip where there is no card.
 //!
 //! **The label stays left-aligned, and centring is its frame's.** AppKit measures a centred label
 //! 4 pt wider than a left-aligned one and draws its text 2 pt further in. A label whose alignment

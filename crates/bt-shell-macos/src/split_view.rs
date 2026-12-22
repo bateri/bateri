@@ -1622,6 +1622,15 @@ impl SplitView {
             BodyPicture::Whole(still) => {
                 NSImage::initWithCGImage_size(NSImage::alloc(), &still, at.size)
             }
+            BodyPicture::Page(page, fields) => {
+                let page = NSImage::initWithCGImage_size(NSImage::alloc(), &page, at.size);
+                let draw = RcBlock::new(move |bounds: NSRect| -> objc2::runtime::Bool {
+                    page.drawInRect(bounds);
+                    fields.drawInRect(NSRect::new(NSPoint::ZERO, fields.size()));
+                    objc2::runtime::Bool::YES
+                });
+                NSImage::imageWithSize_flipped_drawingHandler(at.size, true, &draw)
+            }
             BodyPicture::Pinned(own) => self.pinned_picture(at.size, own)?,
         };
         Some((at, image))
@@ -4977,6 +4986,15 @@ mod tests {
         assert!(picture.contains("view.motion_picture("), "{picture}");
         assert!(!picture.contains("view.snapshot("), "{picture}");
         assert!(picture.contains("BodyPicture::Pinned(own) => self.pinned_picture("));
+        // A page's text fields are AppKit's, so its picture has them drawn over it: a search field
+        // would stand empty for as long as the motion plays.
+        let page = &picture[picture
+            .find("BodyPicture::Page(page, fields)")
+            .expect("the page")..];
+        assert!(
+            page.find("page.drawInRect(") < page.find("fields.drawInRect("),
+            "{page}"
+        );
         // The pane's hold is read where the picture is taken, once, and both plays use it.
         assert!(body_of("fn single_parts(").contains(".body_hold()"));
         let source = include_str!("split_view.rs");

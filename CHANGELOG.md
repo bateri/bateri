@@ -30,10 +30,11 @@ of every installed copy. A version without a section is not released.
 - **A terminal waiting to be started again is listed as `sleeping`** by `bateri ls`.
 - **A program pane can copy or cut files for another pane to paste, and paste what Finder copied.** The newest copy wins, wherever it was made; pasting is the same as dropping: a move on one machine for a cut, a copy otherwise.
 - **Dropping a program's files on a terminal pane types the path only if the file is on that terminal's machine.** A file from another machine is copied into the folder the shell is in, nothing is typed, and the transfer line says where it went. Every path you drop, from Finder or from a program, now has a space after it.
+- **A tab under the pointer shows only its card.** The tooltip that came up beside it is gone, and the card says a long name whole.
 
 ### Fixed
 
-- **A program's view keeps its size while a split opens, closes or zooms.** It was stretched or cut off until the motion ended.
+- **A program's view keeps its size while a split opens, closes or zooms.** It was stretched or cut off until the motion ended, and its text fields went blank.
 - **A copy made in a program pane can be pasted as many times as you like**, as in Finder. The second paste used to fail with "the terminal refused the file".
 - **The pane you drop a program's files on takes the keyboard**, whether the paths were typed or the files copied, and a pane that could not take what you dropped says so.
 - **Quitting after you dragged files out of a program no longer ends bateri half way.** ⌘Q, Dock ▸ Quit, log out and restart skipped saving the session, and the next start said "was open when bateri quit unexpectedly" for every program.

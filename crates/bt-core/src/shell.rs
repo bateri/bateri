@@ -1689,7 +1689,7 @@ pub struct PaneTitle {
     /// the folder's.
     pub place: Option<String>,
     /// The server the pane stands on, as shown; `None` on this computer. A tab's row says
-    /// [`Self::place`] in the server's colour, and a program's title with the server in its tip.
+    /// [`Self::place`] in the server's colour; beside a program's title the summary card has it.
     pub server: Option<String>,
 }
 

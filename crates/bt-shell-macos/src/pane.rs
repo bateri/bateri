@@ -59,8 +59,8 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSAlert, NSApplication, NSAutoresizingMaskOptions, NSBox, NSBoxType, NSButton, NSColor,
     NSControlTextEditingDelegate, NSCursor, NSEventModifierFlags, NSFont, NSFontAttributeName,
-    NSFontWeightRegular, NSForegroundColorAttributeName, NSLineBreakMode, NSMenuItem, NSPasteboard,
-    NSPasteboardNameFind, NSPopoverDelegate, NSSearchFieldDelegate, NSTextField,
+    NSFontWeightRegular, NSForegroundColorAttributeName, NSImage, NSLineBreakMode, NSMenuItem,
+    NSPasteboard, NSPasteboardNameFind, NSPopoverDelegate, NSSearchFieldDelegate, NSTextField,
     NSTextFieldDelegate, NSTitlePosition, NSView, NSViewFrameDidChangeNotification,
     NSWindowOcclusionState, NSWindowOrderingMode,
 };
@@ -909,6 +909,9 @@ fn paint_layer(layer: &CAMetalLayer, theme: &Theme) {
 pub(crate) enum BodyPicture {
     /// The pane drawn in the room asked for: the picture is the room.
     Whole(CFRetained<CGImage>),
+    /// A page of the kit in the room asked for, and what its text fields show, which is AppKit's
+    /// and not in the page's own drawing ([`crate::native_page::PageFields::picture`]).
+    Page(CFRetained<CGImage>, Retained<NSImage>),
     /// A web view: its own picture at the size it had, if one has come, to be drawn as it is at
     /// the top left corner of the room over the ground — the room is not the picture's size.
     Pinned(Option<pencere_view::Own>),
@@ -3981,7 +3984,14 @@ impl TerminalPane {
                 (tile(size.0), tile(size.1)),
                 frames_clock(),
             )?;
-            return crate::snapshot::image(&still).map(BodyPicture::Whole);
+            let page = crate::snapshot::image(&still)?;
+            // Asked for after the page: the fields stand where the layout it was drawn in put them.
+            return Some(
+                match self.page_fields_up().and_then(|fields| fields.picture()) {
+                    Some(fields) => BodyPicture::Page(page, fields),
+                    None => BodyPicture::Whole(page),
+                },
+            );
         }
         self.snapshot(size, scale).map(BodyPicture::Whole)
     }
