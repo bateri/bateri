@@ -34,10 +34,21 @@
 # `BATERI_CLAUDE_PID`, `BATERI_CLAUDE_TTY` and `BATERI_CLAUDE_FLAGS`: the process Claude Code
 # becomes, the terminal it is on, and those of its flags a resumed conversation keeps, one to a
 # line. A `-p` run answers once and ends, so it is not told anything and nothing comes back.
+#
+# A conversation that is brought back names the folder its Claude Code kept things in, when that
+# was not the usual one: `sh wrap/claude CLAUDE_CONFIG_DIR=<folder> claude --resume <id>`. Who
+# starts Claude Code with another account that way typed the variable in front of the command, and
+# no startup file sets it again.
 
 # Every name here starts with `bt_`: a plain `file` or `hook` that the environment carries (it is
 # exported to what this runs) would be written over, and Claude Code would get the new value.
 
+case ${1-} in
+  CLAUDE_CONFIG_DIR=*)
+    export CLAUDE_CONFIG_DIR="${1#*=}"
+    shift
+    ;;
+esac
 bt_program=$1
 shift
 

@@ -53,6 +53,14 @@ encoded() {
 # The wrapper brings the resumed Claude back with the same hooks, and the flags it kept, one to
 # a line, go with it.
 argv=$(encoded sh),$(encoded "$HOME/.local/share/bateri/shell/wrap/claude")
+# Another account's folder goes with it: the conversation is in there, and the resumed Claude would
+# look for it in the usual one. A relative one means another folder from another directory.
+case ${CLAUDE_CONFIG_DIR:-} in
+'') ;;
+*[[:cntrl:]]*) exit 0 ;;
+/*) argv=$argv,$(encoded "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR") ;;
+*) exit 0 ;;
+esac
 argv=$argv,$(encoded claude)
 if [ -z "$transcript" ] || [ -e "$transcript" ]; then
     argv=$argv,$(encoded --resume),$(encoded "$id")

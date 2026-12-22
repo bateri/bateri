@@ -343,6 +343,59 @@ fn the_token_is_on_no_command_line() {
     assert!(!table.contains(TOKEN), "{table}");
 }
 
+#[test]
+#[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+fn a_conversation_of_another_account_comes_back_to_that_account() {
+    let machine = Machine::new("resume-account");
+    machine.program("date", "echo 1700000000\n");
+    machine.program("claude", "printf '%s' \"${CLAUDE_CONFIG_DIR-unset}|$*\"\n");
+    let run = |folder: &str| {
+        let tty = machine.tty();
+        let ran = machine.resume(
+            &[
+                ("OSC7577_TOKEN", TOKEN),
+                ("BATERI_CLAUDE_PID", "7"),
+                ("BATERI_CLAUDE_TTY", &tty.display().to_string()),
+                ("CLAUDE_CONFIG_DIR", folder),
+            ],
+            &hook_input(),
+        );
+        assert_eq!((ran.status, ran.err.as_str()), (Some(0), ""), "{}", ran.out);
+        std::fs::read(&tty).expect("the terminal")
+    };
+    let wrapper = machine.shell.join(CLAUDE_WRAPPER_PATH);
+    let wrapper = wrapper.display().to_string();
+    let words = [
+        "sh",
+        &wrapper,
+        "CLAUDE_CONFIG_DIR=/home/me/.claude work",
+        "claude",
+        "--resume",
+        ID,
+    ];
+    let cwd = encoded(&[&machine.home.display().to_string()]);
+    assert_eq!(
+        run("/home/me/.claude work"),
+        report(&format!(
+            "pid=7:time=1700000000:argv={}:cwd={cwd}",
+            encoded(&words)
+        ))
+    );
+    // Another folder from another directory: better none than the wrong account's.
+    assert_eq!(run("accounts/work"), b"");
+
+    // The wrapper takes the words as they were reported.
+    let path = format!("{}:/usr/bin:/bin", machine.bin.display());
+    let words: Vec<&Path> = words[1..].iter().map(Path::new).collect();
+    let ran = machine.run(&words, &path, &[], "");
+    assert_eq!(
+        (ran.status, ran.out),
+        (Some(0), format!("/home/me/.claude work|--resume {ID}")),
+        "{}",
+        ran.err
+    );
+}
+
 /// What a stand-in `claude` says of what the wrapper told it: the process it is, and the three
 /// names, or that one is not there.
 const SAYS: &str = "printf 'self=%s\\n' \"$$\"\n\
