@@ -1287,15 +1287,27 @@ impl Client {
     /// server's own restart: `spec` is how ([`NewSession`], as a `new` says it; the directory
     /// is not taken, the server knows the one the shell is in). Said before the next attach of
     /// the terminal, again with every one (a connection that broke, a bridge that is new), and
-    /// now if it is attached. A server from before the message skips it.
+    /// now if it is attached; a kept terminal that sleeps is started by the attaches that follow
+    /// ([`Attach::revive`]). One attached without that (a shell that followed a pipe is kept
+    /// only now) is attached once more, from the byte owed: the bridge holds the view of the
+    /// last attach, and starts a terminal only as that view says. A server from before the
+    /// message skips it.
     pub fn keep(&mut self, id: &SessionId, mut spec: NewSession) {
         spec.history = spec.history.map(|rows| rows.min(MAX_HISTORY));
         self.keeps.insert(id.clone(), spec);
-        let attached = self
-            .terminals
-            .get(id)
-            .is_some_and(|t| matches!(t.phase, Phase::Asked | Phase::Attached));
-        if attached && self.link.is_live() {
+        if let Some(terminal) = self.terminals.get_mut(id) {
+            terminal.revive = true;
+        }
+        let Some(terminal) = self.terminals.get(id) else {
+            return;
+        };
+        if !matches!(terminal.phase, Phase::Asked | Phase::Attached) || !self.link.is_live() {
+            return;
+        }
+        if terminal.view.is_some_and(|view| !view.revive) {
+            // The keep goes with it.
+            self.send_attach_again(id);
+        } else {
             self.send_keep(id);
         }
     }
@@ -1614,6 +1626,8 @@ impl Client {
         view.size = terminal.size;
         view.picture = false;
         view.take = false;
+        // Kept since the view was made ([`Client::keep`]): it is now started when it sleeps.
+        view.revive = terminal.revive;
         // The first attach was served, and what it was shown was answered by the owner: a
         // question the server answered since is not shown again (`replay_wanted` is down).
         view.picture_if_answered = !terminal.replay_wanted;

@@ -58,7 +58,7 @@ use bt_core::{Chord, Key, Mods, PaneUuid, Settings, Theme};
 use bt_shell_common::agent::message::{Format, Reply};
 use bt_shell_common::agent::view::{Action, Step, View, Way};
 use bt_shell_common::kablo::SessionId;
-use bt_shell_common::kablo::service::{LocalAsk, PaneLink, Shown};
+use bt_shell_common::kablo::service::{KeptFrom, LocalAsk, PaneLink, Shown};
 use bt_shell_macos::embed::{self, Cover, Host, Identity, Source, TerminalPane};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
@@ -1432,7 +1432,7 @@ impl Host for Born {
         history: u32,
         _program: bool,
         _goes_with_it: bool,
-        _kept: bool,
+        _kept: KeptFrom<'_>,
     ) -> Option<bt_core::Stream> {
         let (spec, size) = bt_shell_common::kablo::local::new_session(launch, history);
         let (stream, ask) = LocalAsk::new(pane, spec, size, launch.clone(), self.found).ok()?;

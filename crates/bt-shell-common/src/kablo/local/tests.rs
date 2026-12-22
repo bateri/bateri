@@ -13,11 +13,14 @@ use std::time::{Duration, Instant};
 use kablo_proto::SessionId;
 
 use super::*;
+use crate::hold::Outcome;
+use crate::hold::wire::Target;
 use crate::kablo::install::{
     self, Bundle, Failure, Root, ensure_here, prune_versions, tidy, unused_versions,
     upgrade_sessions,
 };
 use crate::kablo::ledger::Ledger;
+use crate::kablo::service::tests::Holder;
 use crate::kablo::service::{Backend, PaneFound, PaneInfo, Peer, Refusal, Service};
 use crate::kablo::{Attach, Client, Event, Exit, NewSession, Size};
 use crate::settings::TempRoot;
@@ -972,6 +975,27 @@ struct StandIn {
     /// a moment here ([`Ground::bridge`]), so that a test does not wait for one to go. Set by a
     /// test whose pane comes back for what an ended terminal wrote.
     end_keep: Option<Duration>,
+    /// A second machine that is a server: every `ssh` is a call to it, and the pipe that asks
+    /// for its terminal is in this pane.
+    server: Option<FarMachine>,
+}
+
+/// The stand-in server's kablo, below a home and a socket directory of its own.
+struct FarMachine {
+    home: PathBuf,
+    sockets: PathBuf,
+    pane: bt_core::PaneUuid,
+}
+
+/// The name of the account of the stand-in server.
+fn far_host() -> KabloHost {
+    KabloHost {
+        host: "rasp".to_owned(),
+        port: None,
+        argv: Vec::new(),
+        config: String::new(),
+        key: "u@rasp:22".to_owned(),
+    }
 }
 
 /// A line to kablo that is as long as a network's: what is written reaches `to` after `late`,
@@ -1051,19 +1075,35 @@ impl Write for Gap {
 }
 
 impl RealMac {
-    /// The machine's kablo, pointed at the test's socket directory: the look at it lists the
-    /// test's terminals, never the user's.
-    fn channel(&self) -> EnvChannel {
-        EnvChannel {
-            inner: LocalChannel::new(self.home.clone()),
-            sockets: self.sockets.clone(),
+    /// The home and the socket directory of the machine of `host`.
+    fn machine(&self, host: &KabloHost) -> (&Path, &Path) {
+        match &self.stand_in.server {
+            Some(far) if host.key == far_host().key => (&far.home, &far.sockets),
+            _ => (&self.home, &self.sockets),
         }
+    }
+
+    /// kablo put where the machine of `host` keeps it, unless it is there. The channel is
+    /// pointed at the test's socket directory: the look at the machine lists the test's
+    /// terminals, never the user's.
+    fn installed_on(&self, host: &KabloHost) -> Result<Installed, Failure> {
+        let (home, sockets) = self.machine(host);
+        let channel = EnvChannel {
+            inner: LocalChannel::new(home.to_owned()),
+            sockets: sockets.to_owned(),
+        };
+        ensure_here(&channel, &self.bundle, true)
     }
 }
 
 impl Backend for RealMac {
     fn pane(&self, _: &Peer) -> PaneFound {
-        if self.stand_in.panes {
+        if let Some(far) = &self.stand_in.server {
+            PaneFound::In(PaneInfo {
+                tab: Some(far.pane.clone()),
+                ..PaneInfo::default()
+            })
+        } else if self.stand_in.panes {
             PaneFound::In(PaneInfo::default())
         } else {
             PaneFound::Nowhere
@@ -1071,7 +1111,7 @@ impl Backend for RealMac {
     }
 
     fn route(&self, _: &[String]) -> Option<KabloHost> {
-        None
+        self.stand_in.server.is_some().then(far_host)
     }
 
     fn master(&self, _: &KabloHost) -> Result<Option<Vec<Vec<u8>>>, Refusal> {
@@ -1082,8 +1122,8 @@ impl Backend for RealMac {
         Ok(())
     }
 
-    fn install(&self, _: &KabloHost, _: &[SessionId]) -> Result<Installed, Refusal> {
-        ensure_here(&self.channel(), &self.bundle, true).map_err(|_| Refusal::plain())
+    fn install(&self, server: &KabloHost, _: &[SessionId]) -> Result<Installed, Refusal> {
+        self.installed_on(server).map_err(|_| Refusal::plain())
     }
 
     fn version(&self) -> Option<String> {
@@ -1091,13 +1131,14 @@ impl Backend for RealMac {
     }
 
     /// The same look as the first one: kablo is written where it is not.
-    fn refresh(&self, _: &KabloHost, _: &[SessionId]) -> Option<Installed> {
-        ensure_here(&self.channel(), &self.bundle, true).ok()
+    fn refresh(&self, server: &KabloHost, _: &[SessionId]) -> Option<Installed> {
+        self.installed_on(server).ok()
     }
 
-    fn carry(&self, _: &KabloHost, installed: &Installed) -> io::Result<Carried> {
-        let mut command = bridge_command(&self.home, installed)?;
-        command.env(sockdir_variable(), &self.sockets).env(
+    fn carry(&self, server: &KabloHost, installed: &Installed) -> io::Result<Carried> {
+        let (home, sockets) = self.machine(server);
+        let mut command = bridge_command(home, installed)?;
+        command.env(sockdir_variable(), sockets).env(
             "KABLO_TEST_END_KEEP_MS",
             self.stand_in
                 .end_keep
@@ -1106,7 +1147,7 @@ impl Backend for RealMac {
                 .to_string(),
         );
         // The programs the server runs find the files of this machine in the test's home.
-        command.env("HOME", &self.home);
+        command.env("HOME", home);
         if let Some(shell) = &self.stand_in.shell {
             command.env("SHELL", shell);
         }
@@ -2184,6 +2225,178 @@ fn a_pane_of_this_mac_is_shown_its_terminal_again_after_the_machine_restarts() {
     waits_for("the shell started again", || shows(&session, "three-42"));
     assert!(shows(&session, "in:work"), "with what was on it");
     assert_eq!(ledger.terminals_of(ACCOUNT), [id], "the same number");
+    drop(session);
+    service.stop();
+}
+
+/// A pane born as the pipe to a server's terminal is not kept while it is the pipe: the server
+/// keeps what it shows. Once that terminal ends, the shell that follows in the same terminal of
+/// this Mac is kept as any shell is, and is started again after a restart of the Mac — as that
+/// shell, not as the pipe.
+#[test]
+#[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+fn the_shell_that_follows_a_pipe_is_kept_from_when_the_pipe_is_over() {
+    let (Some(first), Some(second)) = (release(), release()) else {
+        eprintln!("SKIPPED: there is no kablo release to run (../kablo/dist or KABLO_DIST)");
+        return;
+    };
+    let mut ground = Ground::new("after-pipe");
+    let mut far = Ground::new("after-pipe-far");
+    let service_dir = ground.root.join("svc");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&service_dir)
+        .expect("the service's directory");
+    let installed = |home: &Path| {
+        PathBuf::from(
+            kablo_proto::install::install_path_in(&home.to_string_lossy(), first.version())
+                .expect("a path"),
+        )
+    };
+    ground.kept = Some(installed(&ground.home));
+    far.kept = Some(installed(&far.home));
+    let pane = bt_core::PaneUuid::parse("11111111-2222-4333-8444-555555555555").expect("a pane");
+    let ledger = Arc::new(Ledger::memory());
+    let (home, sockets) = (ground.home.clone(), ground.sockets.clone());
+    let (far_home, far_sockets) = (far.home.clone(), far.sockets.clone());
+    let bateri = |bundle: Bundle| {
+        let backend = RealMac {
+            bundle,
+            home: home.clone(),
+            sockets: sockets.clone(),
+            streams: Default::default(),
+            stand_in: StandIn {
+                shell: Some(PathBuf::from("/bin/sh")),
+                server: Some(FarMachine {
+                    home: far_home.clone(),
+                    sockets: far_sockets.clone(),
+                    pane: pane.clone(),
+                }),
+                ..StandIn::default()
+            },
+        };
+        Service::start(&service_dir, Arc::new(backend), Arc::clone(&ledger)).expect("a service")
+    };
+    let options = |script: &str| bt_core::SessionOptions {
+        command: Some((
+            "/bin/sh".to_owned(),
+            vec!["-c".to_owned(), script.to_owned()],
+        )),
+        pane_uuid: Some(pane.clone()),
+        ..plain_options("", &home)
+    };
+    let show = |options: bt_core::SessionOptions, stream: bt_core::Stream| {
+        bt_core::Session::streamed(
+            options,
+            Arc::new(Ends::default()) as Arc<dyn bt_core::Wake>,
+            stream,
+        )
+        .expect("a session over the stream")
+    };
+    // What stands for the pane's pipe: it runs until it is told to be over, and then the shell
+    // takes its place in the same terminal, as `ssh-hold --first` execs it.
+    let over = ground.root.join("over");
+    let pipe = format!(
+        "echo ssh-hold-stands-here; while [ ! -e '{}' ]; do sleep 0.05; done; exec /bin/sh -i",
+        over.display()
+    );
+    let shell = "exec /bin/sh -i";
+
+    let service = bateri(first);
+    let (spec, size) = new_session(&options(&pipe).child_launch(), 100);
+    let (after, _) = new_session(&options(shell).child_launch(), 100);
+    let stream = service
+        .open_local_piped_wait(&pane, spec, size, after, Duration::from_secs(30))
+        .expect("a terminal of this Mac");
+    let session = show(options(&pipe), stream);
+    waits_for("the pipe", || shows(&session, "ssh-hold-stands-here"));
+    let id = ledger.terminals_of(ACCOUNT).remove(0);
+    ground.made.push(id.clone());
+
+    // The server's terminal, shown by the real pipe over the service's socket.
+    let mut holder = Holder::first(
+        service.socket(),
+        "b-1",
+        Target::New {
+            args: vec![b"rasp".to_vec()],
+        },
+    );
+    holder
+        .typed
+        .write_all(b"echo far-$((6*7))\r")
+        .expect("typed");
+    waits_for("the server's shell", || {
+        String::from_utf8_lossy(&holder.shown.bytes()).contains("far-42")
+    });
+    far.made.extend(ledger.terminals_of(&far_host().key));
+    let kept = ground
+        .home
+        .join(".local/share/bateri/kept")
+        .join(id.as_str());
+    assert!(!kept.exists(), "nothing is kept of a pipe");
+
+    // The server's terminal ends, and the pipe gives its place to the shell.
+    holder.typed.write_all(b"exit\r").expect("typed");
+    assert!(matches!(holder.outcome(), Outcome::Shell(_)));
+    std::fs::write(&over, b"").expect("told");
+    waits_for("the record of the shell", || kept.join("request").is_file());
+    let request = std::fs::read(kept.join("request")).expect("the record");
+    let holds = |needle: &[u8]| request.windows(needle.len()).any(|at| at == needle);
+    assert!(holds(b"/bin/sh"), "the shell");
+    assert!(!holds(b"ssh-hold"), "not the pipe");
+    session.write(b"echo local-$((6*7))\r");
+    waits_for("the local shell", || shows(&session, "local-42"));
+    // Theirs by the home their kablo is put below, as `crash` tells them.
+    let relays = |home: &Path| -> Vec<String> {
+        let listing = Command::new("ps")
+            .args(["-axo", "pid=,command="])
+            .output()
+            .expect("the processes");
+        let home = home.to_string_lossy().into_owned();
+        String::from_utf8_lossy(&listing.stdout)
+            .lines()
+            .filter(|line| line.contains(&home) && line.contains("kablo relay "))
+            .filter_map(|line| line.split_whitespace().next().map(str::to_owned))
+            .collect()
+    };
+    // Its relay dies with bateri open: kept from the end of the pipe, and not from the attach the
+    // pane is shown by, it is started again all the same.
+    let old = relays(&ground.home);
+    ground.crash();
+    // Typed only once another relay runs: what is typed into the one that is dying is said to be
+    // lost, and ends the pane, as it does for any pane.
+    waits_for("another relay", || {
+        relays(&ground.home).iter().any(|pid| !old.contains(pid))
+    });
+    let mut typed = Instant::now() - Duration::from_secs(1);
+    waits_for("the shell started again", || {
+        if typed.elapsed() >= Duration::from_millis(200) {
+            session.write(b"echo again-$((6*7))\r");
+            typed = Instant::now();
+        }
+        shows(&session, "again-42")
+    });
+    assert_eq!(
+        ledger.local_terminal_of(&pane),
+        Some(id.clone()),
+        "as it was"
+    );
+    drop(session);
+    service.stop();
+    ground.switch_off();
+
+    // After the restart the pane is what it was when bateri went: a shell of this Mac.
+    let service = bateri(second);
+    let (after, size) = new_session(&options(shell).child_launch(), 100);
+    let stream = service
+        .open_local_kept_wait(&pane, after, size, Duration::from_secs(30))
+        .expect("a terminal of this Mac");
+    let session = show(options(shell), stream);
+    assert_eq!(ledger.local_terminal_of(&pane), Some(id), "the same number");
+    // Not `local-42`: a relay that is killed leaves the screen it wrote last.
+    waits_for("what was on it", || shows(&session, "again-42"));
+    session.write(b"echo back-$((6*7))\r");
+    waits_for("a shell again", || shows(&session, "back-42"));
     drop(session);
     service.stop();
 }

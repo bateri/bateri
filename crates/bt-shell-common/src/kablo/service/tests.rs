@@ -824,12 +824,21 @@ pub(crate) struct Holder {
 
 impl Holder {
     pub(crate) fn start(socket: &Path, terminal: &str, target: Target) -> Holder {
+        Holder::run_as(socket, terminal, target, false)
+    }
+
+    /// The pipe a pane is born as ([`Config::first`]): a shell follows its terminal.
+    pub(crate) fn first(socket: &Path, terminal: &str, target: Target) -> Holder {
+        Holder::run_as(socket, terminal, target, true)
+    }
+
+    fn run_as(socket: &Path, terminal: &str, target: Target, first: bool) -> Holder {
         let (stdin_read, stdin_write) = pipe();
         let (stdout_read, stdout_write) = pipe();
         let config = Config {
             terminal: SessionId::new(terminal).expect("an id"),
             target,
-            first: false,
+            first,
             close_at_end: false,
             sockets: vec![socket.to_path_buf()],
             input: stdin_read.as_raw_fd() as RawFd,
@@ -859,7 +868,7 @@ impl Holder {
         )
     }
 
-    fn outcome(&mut self) -> Outcome {
+    pub(crate) fn outcome(&mut self) -> Outcome {
         until("the holder ends", || {
             self.handle.as_ref().is_some_and(JoinHandle::is_finished)
         });

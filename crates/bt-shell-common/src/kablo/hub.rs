@@ -227,6 +227,9 @@ struct Hold {
     /// the holder is a pane that shows a shell. `None`: it is not kept, and one that sleeps is
     /// one that is not there.
     keep: Option<NewSession>,
+    /// The shell that follows the pipe the terminal runs, which is kept once the pipe is over
+    /// ([`Hub::pipe_over`]).
+    after_pipe: Option<NewSession>,
     /// How many bytes were put in `out` since the holder was made, a raw holder's: the position
     /// of the next in its stream.
     fed: u64,
@@ -253,6 +256,7 @@ impl Hold {
             silence: None,
             forget_past: false,
             keep: None,
+            after_pipe: None,
             fed: 0,
             program: false,
         }
@@ -1061,6 +1065,32 @@ impl Hub {
     pub fn keep(&mut self, hold: HoldId, spec: NewSession) {
         if let Some(entry) = self.holds.get_mut(&hold) {
             entry.keep = Some(spec);
+        }
+    }
+
+    /// The terminal a raw holder shows runs the pipe to a server's terminal, and `shell`
+    /// follows it there ([`Hub::pipe_over`]).
+    pub fn keep_after_pipe(&mut self, hold: HoldId, shell: NewSession) {
+        if let Some(entry) = self.holds.get_mut(&hold) {
+            entry.after_pipe = Some(shell);
+        }
+    }
+
+    /// The pipe in the terminal of a raw holder is over: the shell that follows it runs there,
+    /// and the terminal is kept from now on as a shell's is ([`Hub::keep`]). Nothing for a
+    /// holder with no pipe to be over.
+    pub fn pipe_over(&mut self, hold: HoldId) {
+        let Some(entry) = self.holds.get_mut(&hold) else {
+            return;
+        };
+        let Some(shell) = entry.after_pipe.take() else {
+            return;
+        };
+        entry.keep = Some(shell.clone());
+        if let Some(binding) = &entry.bound
+            && let Some(client) = self.clients.get_mut(&binding.account)
+        {
+            client.keep(&binding.terminal, shell);
         }
     }
 

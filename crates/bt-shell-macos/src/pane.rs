@@ -89,7 +89,7 @@ use bt_shell_common::apps::card::{Card as NoticeCard, Why};
 use bt_shell_common::kablo::StatusRecord;
 use bt_shell_common::kablo::ledger::{ViewMark, WaitCause};
 use bt_shell_common::kablo::roster::Background;
-use bt_shell_common::kablo::service::{Answer, PaneLink, Shown};
+use bt_shell_common::kablo::service::{Answer, KeptFrom, PaneLink, Shown};
 use bt_shell_common::native_view::{
     Bars, CarryOut, CopyFiles, Cursor as PageCursor, Fault as PageFault, Fill as PageFill,
     GesturePhase, Host as PageDriveHost, Id as PageId, Input, Key as PageKey, Keyboard, LookSlot,
@@ -300,9 +300,8 @@ pub trait PaneHost {
     /// ([`bt_shell_common::open_with::CLIENT_WAIT_MS`]). `goes_with_it`: the pane goes when its
     /// terminal does ([`bt_shell_common::child::PaneRuns::ends_with_its_terminal`]), so a terminal
     /// it was to show that is not there any more ends it, and no other is made in its place
-    /// ([`bt_shell_common::kablo::service::LocalAsk::goes_with_its_terminal`]). `kept`: the pane
-    /// shows a shell, and its terminal is kept to be started again
-    /// ([`bt_shell_common::kablo::service::LocalAsk::kept`]).
+    /// ([`bt_shell_common::kablo::service::LocalAsk::goes_with_its_terminal`]). `kept`: whether
+    /// and from when the terminal is kept to be started again ([`KeptFrom`]).
     fn open_local_terminal(
         &self,
         _pane: &PaneUuid,
@@ -310,7 +309,7 @@ pub trait PaneHost {
         _history: u32,
         _program: bool,
         _goes_with_it: bool,
-        _kept: bool,
+        _kept: KeptFrom<'_>,
     ) -> Option<bt_core::Stream> {
         None
     }
@@ -4363,12 +4362,15 @@ impl TerminalPane {
     /// is a child that is a program started in the shell's place: it asks its terminal the
     /// moment it starts, and its questions are kept for this pane. `pipe`: the child is the pipe
     /// to a terminal on a server, which is not kept to be started again — the server's is.
+    /// `after_pipe`: the shell that follows the pipe in the same terminal, kept once the pipe is
+    /// over.
     fn local_terminal(
         &self,
         options: &SessionOptions,
         shell_parent: ShellParent,
         program: bool,
         pipe: bool,
+        after_pipe: Option<&bt_core::ChildLaunch>,
     ) -> Option<bt_core::Stream> {
         // A tool's process is the pane's own and ends with it: no terminal of kablo's, which
         // would keep it past bateri, and no row for it in the ledger.
@@ -4380,8 +4382,13 @@ impl TerminalPane {
         // is not made again as a shell.
         let goes_with_it = self.ivars().runs.borrow().ends_with_its_terminal();
         // What shows a shell is started again after the Mac's restart; a program, and the pipe
-        // to a server's terminal, are not.
-        let kept = !program && !pipe && !goes_with_it;
+        // to a server's terminal, are not — the shell that follows a pipe is, once it is there.
+        let kept = match after_pipe {
+            _ if goes_with_it => KeptFrom::Never,
+            Some(shell) => KeptFrom::AfterPipe(shell),
+            None if program || pipe => KeptFrom::Never,
+            None => KeptFrom::Shell,
+        };
         let stream = self.host().open_local_terminal(
             self.uuid(),
             &options.child_launch(),
@@ -4704,7 +4711,7 @@ impl TerminalPane {
         debug_assert!(local_program.is_none() || says == Some(ShellParent::NoShell));
         // The terminal of a program the pane starts keeps the program's first questions for it.
         let starts_program = local_program.is_some();
-        let (command, shell_parent) = match self.ivars().run {
+        let (command, shell_parent, follows_pipe) = match self.ivars().run {
             None => {
                 let shell = child::shell_command_for(asked_shell, &shell_args);
                 // A terminal a server keeps shown first: the program in front is the
@@ -4715,11 +4722,16 @@ impl TerminalPane {
                     .filter(|_| shell.0.is_some())
                     .and_then(|held| crate::launch::held_command(held, &integration, &shell_args))
                 {
-                    Some(pipe) => (Some(pipe), shell.1),
+                    // The shell follows the pipe in this terminal unless the pane is the server
+                    // terminal's and no more.
+                    Some(pipe) => {
+                        let stays = held.as_ref().is_some_and(|held| !held.close_at_end);
+                        (Some(pipe), shell.1, shell.0.filter(|_| stays))
+                    }
                     // The program a click opened the pane for is started here, in the shell's
                     // place; a terminal a command started is shown, and the shell's command is only
                     // what a terminal made here runs.
-                    None => (local_program.or(shell.0), says.unwrap_or(shell.1)),
+                    None => (local_program.or(shell.0), says.unwrap_or(shell.1), None),
                 }
             }
             Some(run) => (
@@ -4734,6 +4746,7 @@ impl TerminalPane {
                     Workload::Load => load_shell(run.seconds),
                 }),
                 ShellParent::Direct,
+                None,
             ),
         };
         // Whether the wrapper was installed: if the integration's environment
@@ -4810,16 +4823,29 @@ impl TerminalPane {
             // written to it.
             views: self.view_options(shell_parent),
         };
+        let after_pipe = follows_pipe.map(|command| {
+            SessionOptions {
+                command: Some(command),
+                initial_input: None,
+                ..options.clone()
+            }
+            .child_launch()
+        });
         let wake = Arc::clone(&self.ivars().wake) as Arc<dyn Wake>;
         // A terminal window without a shell is an empty box; what to do is the caller's call
         // (first window: the process exits; later ones: that window closes).
-        let (session, shell_parent) =
-            match self.local_terminal(&options, shell_parent, starts_program, held.is_some()) {
-                // The shell runs in a terminal of kablo's on this Mac and the session reads its
-                // bytes; the child's parent there is what it is for a shell started here.
-                Some(stream) => (Session::streamed(options, wake, stream)?, shell_parent),
-                None => (Session::spawn(options, wake)?, shell_parent),
-            };
+        let (session, shell_parent) = match self.local_terminal(
+            &options,
+            shell_parent,
+            starts_program,
+            held.is_some(),
+            after_pipe.as_ref(),
+        ) {
+            // The shell runs in a terminal of kablo's on this Mac and the session reads its
+            // bytes; the child's parent there is what it is for a shell started here.
+            Some(stream) => (Session::streamed(options, wake, stream)?, shell_parent),
+            None => (Session::spawn(options, wake)?, shell_parent),
+        };
         let session = Arc::new(session);
         // A terminal that was running when this bateri came: its screen is being built from its
         // own past, which also says (the ledger) whether a program's view was open over it. The
@@ -12426,7 +12452,9 @@ mod tests {
         let pane = &pane[..pane.find("#[cfg(test)]").unwrap_or(pane.len())];
         // What the pane runs says it, for a program a click started and one a command started.
         assert!(pane.contains(".then(|| runs.shell_parent())"));
-        assert!(pane.contains("None => (local_program.or(shell.0), says.unwrap_or(shell.1)),"));
+        assert!(
+            pane.contains("None => (local_program.or(shell.0), says.unwrap_or(shell.1), None),")
+        );
         let at = pane.find("fn view_options(").expect("view_options");
         let body = &pane[at..at + pane[at..].find("\n    }\n").expect("its end")];
         let branch = body

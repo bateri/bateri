@@ -47,6 +47,7 @@ use std::time::Duration;
 
 use bt_core::{ContentEdge, HostMark, MarkSubject, ProgramState, Settings, Theme};
 use bt_shell_common::floating::{Focus, Gone, Layers};
+use bt_shell_common::kablo::service::KeptFrom;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -252,7 +253,7 @@ impl PaneHost for TabHost {
         history: u32,
         program: bool,
         goes_with_it: bool,
-        kept: bool,
+        kept: KeptFrom<'_>,
     ) -> Option<bt_core::Stream> {
         crate::hold_service::open_local(pane, launch, history, program, goes_with_it, kept)
     }

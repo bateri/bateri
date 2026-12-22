@@ -187,6 +187,19 @@ impl PtyOps for LocalOps {
     }
 }
 
+/// When a pane's terminal of this Mac is kept on disk, to be started again after a restart of
+/// the Mac.
+#[derive(Clone, Copy, Debug)]
+pub enum KeptFrom<'a> {
+    /// The pane shows a shell: from the start ([`LocalAsk::kept`]).
+    Shell,
+    /// The terminal runs the pipe to a server's terminal and this shell follows it there: from
+    /// when the pipe is over ([`LocalAsk::kept_after`]).
+    AfterPipe(&'a bt_core::ChildLaunch),
+    /// A program of the pane's own, or a pipe that nothing follows.
+    Never,
+}
+
 /// A pane's request for a terminal of this Mac. Dropping it without having been answered refuses
 /// it ([`LocalAsk::refuse`]) unless the service is stopping.
 pub struct LocalAsk {
@@ -219,6 +232,8 @@ pub(super) struct Parts {
     pub(super) goes_with_its_terminal: bool,
     /// The pane's terminal is kept on disk and started again if it sleeps ([`LocalAsk::kept`]).
     pub(super) kept: bool,
+    /// The shell that follows the pipe the terminal runs ([`LocalAsk::kept_after`]).
+    pub(super) after_pipe: Option<NewSession>,
 }
 
 impl LocalAsk {
@@ -273,6 +288,7 @@ impl LocalAsk {
             name: None,
             goes_with_its_terminal: false,
             kept: false,
+            after_pipe: None,
         };
         Ok((
             stream,
@@ -334,6 +350,15 @@ impl LocalAsk {
     pub fn kept(&mut self) {
         if let Some(parts) = &mut self.parts {
             parts.kept = true;
+        }
+    }
+
+    /// The terminal runs the pipe to a server's terminal, and `shell` follows it in the same
+    /// terminal once the pipe is over: from then on it is kept as a shell's is
+    /// ([`LocalAsk::kept`]), to be started again as `shell` says — never as the pipe.
+    pub fn kept_after(&mut self, shell: NewSession) {
+        if let Some(parts) = &mut self.parts {
+            parts.after_pipe = Some(shell);
         }
     }
 

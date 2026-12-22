@@ -2442,6 +2442,19 @@ impl Service {
         self.open_local_asked(pane, spec, size, wait, LocalAsk::kept)
     }
 
+    /// [`Service::open_local_wait`] for the pipe to a server's terminal, which `shell` follows.
+    #[cfg(test)]
+    pub(crate) fn open_local_piped_wait(
+        &self,
+        pane: &PaneUuid,
+        spec: NewSession,
+        size: Size,
+        shell: NewSession,
+        wait: Duration,
+    ) -> Result<bt_core::Stream, Refusal> {
+        self.open_local_asked(pane, spec, size, wait, |ask| ask.kept_after(shell))
+    }
+
     #[cfg(test)]
     fn open_local_asked(
         &self,
@@ -3545,7 +3558,9 @@ impl Core {
                         self.ordinaries.remove(&hold);
                         self.conns.remove(&hold);
                         self.pids.remove(&hold);
-                        self.panes.remove(&hold);
+                        if let Some(pane) = self.panes.remove(&hold) {
+                            self.pipe_over(&pane);
+                        }
                         // This Mac was attached to the terminal until now, and what the server
                         // counted of who is attached has it in: not believed until the server
                         // answers again (the question is asked just below).
@@ -4346,6 +4361,20 @@ impl Core {
                 self.roster.entry(account).or_default().attached(&terminal);
                 self.refresh = true;
             }
+        }
+    }
+
+    /// A holder of the pane `pane` went. If it was the pipe the pane was born as, the pane's
+    /// terminal of this Mac runs the shell that follows it now, and is kept from now on
+    /// ([`Hub::pipe_over`]). Not a terminal that is ending with its pane.
+    fn pipe_over(&mut self, pane: &PaneUuid) {
+        let hold = self
+            .shared
+            .ledger
+            .local_terminal_of(pane)
+            .and_then(|terminal| self.hub.hold_of(local::ACCOUNT, &terminal));
+        if let Some(hold) = hold {
+            self.hub.pipe_over(hold);
         }
     }
 
@@ -5559,6 +5588,8 @@ impl Core {
         let account = local::ACCOUNT;
         if awaiting.parts.kept {
             self.hub.keep(hold, kept_local(&awaiting.parts.spec));
+        } else if let Some(shell) = &awaiting.parts.after_pipe {
+            self.hub.keep_after_pipe(hold, kept_local(shell));
         }
         let terminal = match &resume {
             Some(terminal) => {
@@ -6871,8 +6902,8 @@ mod pipes;
 pub use pipes::Streams;
 pub(super) mod waiting;
 
-pub use ask::LocalAsk;
 use ask::Parts;
+pub use ask::{KeptFrom, LocalAsk};
 
 /// The time in seconds since the Unix epoch; `0` when the clock is before it.
 fn unix_now() -> u64 {
