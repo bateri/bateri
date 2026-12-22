@@ -3328,17 +3328,30 @@ mod remote_shells {
             stripes(session).contains(&Theme::BATERI.success_linear()),
             "{name}: no success stripe"
         );
+        // The counter of a command that is over has tenths. It is the time between the pane's
+        // reading of the two marks, so on a busy machine it may say a little less than the
+        // command took (its start was read late) or more, and never more than since it was typed.
+        let typed = std::time::Instant::now();
         session.write(b"sleep 1.5\n");
-        wait_until(&format!("{name}: no counter"), || {
-            crate::child::tests::screen(session, &mut Blocks::default())
+        loop {
+            let waited = typed.elapsed();
+            let rows = crate::child::tests::screen(session, &mut Blocks::default());
+            let counted = rows
                 .iter()
-                .any(|row| {
-                    row.contains("sleep 1.5")
-                        && ["1.5s", "1.6s", "1.7s", "1.8s", "1.9s"]
-                            .iter()
-                            .any(|counter| row.trim_end().ends_with(counter))
-                })
-        });
+                .filter(|row| row.contains("sleep 1.5"))
+                .filter_map(|row| row.split_whitespace().last()?.strip_suffix('s'))
+                .filter(|counter| counter.contains('.'))
+                .filter_map(|counter| counter.parse::<f64>().ok())
+                .any(|counter| (1.0..=waited.as_secs_f64()).contains(&counter));
+            if counted {
+                return;
+            }
+            assert!(
+                waited < std::time::Duration::from_secs(10),
+                "{name}: no counter in {rows:#?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     /// sshd's call: `shell -c '<the wrapped remote command>'`, `HOME` and
