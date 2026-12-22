@@ -7033,3 +7033,72 @@ mod config {
         assert!(file.contains("split_style = \"cards\""), "{file}");
     }
 }
+
+/// The report `agents/claude/resume` makes is one kablo's own validator takes: run in a
+/// terminal of a real kablo, with the token it gave, for a process of that terminal.
+#[test]
+#[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+fn a_real_kablo_takes_the_report_of_the_claude_hook() {
+    let Some(bundle) = release() else {
+        eprintln!("SKIPPED: there is no kablo release to run (../kablo/dist or KABLO_DIST)");
+        return;
+    };
+    let mut ground = Ground::new("resume-hook");
+    let channel = LocalChannel::new(ground.home.clone());
+    let installed = match ensure_here(&channel, &bundle, true) {
+        Ok(installed) => installed,
+        Err(Failure::Impossible(why)) => {
+            eprintln!("SKIPPED: this machine is not one kablo is built for: {why:?}");
+            return;
+        }
+        Err(other) => panic!("kablo was not installed: {other:?}"),
+    };
+    ground.kept = Some(ground.home.join(&installed.path));
+    let script = ground
+        .home
+        .join(".local/share/bateri/shell/agents/claude/resume");
+    std::fs::create_dir_all(script.parent().expect("a folder")).expect("the folder");
+    std::fs::write(&script, crate::ssh_wrap::RESUME_SCRIPT).expect("the script");
+
+    let id = SessionId::new("t1").expect("an id");
+    ground.made.push(id.clone());
+    let mut wire = Wire::open(ground.bridge(&installed, None));
+    wire.until("the link", |w| w.has(|e| matches!(e, Event::Linked)));
+    let mut spec = NewSession::default();
+    // The shell says who it is, as the wrapper does, and becomes another program: the name the
+    // terminal says is the one that process has by then.
+    spec.argv = vec![
+        b"/bin/sh".to_vec(),
+        b"-c".to_vec(),
+        br#"t=$(tty); printf '{"session_id":"0f8b2c1e-1234-4abc-9def-0123456789ab"}' |
+            BATERI_CLAUDE_PID=$$ BATERI_CLAUDE_TTY=$t \
+            sh "$HOME/.local/share/bateri/shell/agents/claude/resume"
+            echo reported; exec sleep 120"#
+            .to_vec(),
+    ];
+    // A terminal's environment starts from the account's, whatever the bridge's home is.
+    spec.env.push((
+        b"HOME".to_vec(),
+        ground.home.as_os_str().as_encoded_bytes().to_vec(),
+    ));
+    wire.client
+        .new_terminal(id.clone(), spec, Attach::new(SIZE))
+        .expect("a request");
+    wire.until("the report", |w| w.says("reported"));
+    // Only a terminal that is kept says what comes back with it.
+    wire.client.keep(&id, NewSession::default());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        wire.pump(Duration::from_millis(50));
+        let (code, listed) = ground.run(&installed, &["list", "--json"]);
+        assert_eq!(code, Some(0), "{listed}");
+        if listed.contains(r#""resume":"sleep""#) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the report was not taken: {listed} {}",
+            String::from_utf8_lossy(&wire.text)
+        );
+    }
+}

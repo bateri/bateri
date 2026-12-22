@@ -28,6 +28,12 @@
 # each start asks it: one call that ends at once, paid only by whoever turned the skill on. The
 # flag does not depend on the user's `--settings` (it can be given more than once), and it is not
 # added when `CLAUDECODE` is set, for the reason above.
+#
+# The hook also says how the conversation can be brought back after a restart
+# (`agents/claude/resume`, OSC 7577), and for that it is told what only this knows, in
+# `BATERI_CLAUDE_PID`, `BATERI_CLAUDE_TTY` and `BATERI_CLAUDE_FLAGS`: the process Claude Code
+# becomes, the terminal it is on, and those of its flags a resumed conversation keeps, one to a
+# line. A `-p` run answers once and ends, so it is not told anything and nothing comes back.
 
 # Every name here starts with `bt_`: a plain `file` or `hook` that the environment carries (it is
 # exported to what this runs) would be written over, and Claude Code would get the new value.
@@ -62,6 +68,43 @@ if [ -z "${CLAUDECODE-}" ]; then
   if [ -r "$bt_folder/skills/bateri/SKILL.md" ] \
     && "$bt_program" --help 2>/dev/null < /dev/null | grep -q -E '^ {1,6}(-[A-Za-z], )?--plugin-dir([ =<[,]|$)'; then
     bt_plugin=$bt_folder
+  fi
+fi
+
+unset BATERI_CLAUDE_PID BATERI_CLAUDE_TTY BATERI_CLAUDE_FLAGS
+if [ -n "$bt_hook" ] && bt_tty=$(tty 2>/dev/null); then
+  bt_nl='
+'
+  bt_kept=
+  bt_take=
+  bt_once=
+  for bt_arg in "$@"; do
+    if [ -n "$bt_take" ]; then
+      case $bt_arg in
+        '' | *"$bt_nl"*) ;;
+        *) bt_kept=$bt_kept$bt_take$bt_nl$bt_arg$bt_nl ;;
+      esac
+      bt_take=
+      continue
+    fi
+    case $bt_arg in
+      --) break ;;
+      -p | --print) bt_once=1 ;;
+      --model | --permission-mode | --agent) bt_take=$bt_arg ;;
+      --model=?* | --permission-mode=?* | --agent=?*)
+        case $bt_arg in
+          *"$bt_nl"*) ;;
+          *) bt_kept=$bt_kept$bt_arg$bt_nl ;;
+        esac
+        ;;
+      --dangerously-skip-permissions | --allow-dangerously-skip-permissions)
+        bt_kept=$bt_kept$bt_arg$bt_nl
+        ;;
+    esac
+  done
+  if [ -z "$bt_once" ]; then
+    # `exec` keeps this shell's pid, so it is Claude Code's.
+    export BATERI_CLAUDE_PID="$$" BATERI_CLAUDE_TTY="$bt_tty" BATERI_CLAUDE_FLAGS="$bt_kept"
   fi
 fi
 

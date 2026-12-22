@@ -789,9 +789,23 @@ pub(crate) const CLAUDE_WRAPPER: &str = include_str!("../../../assets/shell/wrap
 /// Where it lives under the shell directory.
 const CLAUDE_WRAPPER_PATH: &str = "wrap/claude";
 
+/// What Claude Code's hook runs to say how its conversation is brought back after a restart
+/// (`assets/shell/agents/claude/resume`, OSC 7577). `wrap/claude` tells it what it needs.
+pub(crate) const RESUME_SCRIPT: &str = include_str!("../../../assets/shell/agents/claude/resume");
+/// Where it lives under the shell directory; the hook names it there.
+const RESUME_PATH: &str = "agents/claude/resume";
+/// The folder [`RESUME_PATH`] is in, which goes away with the file.
+const RESUME_DIR: &str = "agents/claude";
+
 /// The files that are there only with the `bateri` command (`[commands] level` is not `off`):
-/// the command, and the two files a program the command starts is started through.
-const AGENT_FILES: [&str; 3] = [AGENT_COMMAND_PATH, START_PATH, CLAUDE_WRAPPER_PATH];
+/// the command, the two files a program the command starts is started through, and the one
+/// Claude Code's hook runs.
+const AGENT_FILES: [&str; 4] = [
+    AGENT_COMMAND_PATH,
+    START_PATH,
+    CLAUDE_WRAPPER_PATH,
+    RESUME_PATH,
+];
 
 /// The word in [`AGENT_COMMAND`] that [`files_script`] replaces with kablo's place.
 /// Left as it is when the place is not known (or not one [`is_kablo_path`]
@@ -815,7 +829,7 @@ const MAGIC: &str = "bateri_boot=1";
 /// `wrap/claude` reads (`agents/claude.json`) and the skill it hands to the agent
 /// (`agents/claude-plugin/`) are not here: they are the settings' and are written by
 /// [`files_script_of`] ([`Wants`]).
-const REMOTE_FILES: [(&str, &str); 21] = [
+const REMOTE_FILES: [(&str, &str); 22] = [
     (
         "zsh/.zshenv",
         include_str!("../../../assets/shell/zsh/.zshenv"),
@@ -887,6 +901,7 @@ const REMOTE_FILES: [(&str, &str); 21] = [
     (AGENT_COMMAND_PATH, AGENT_COMMAND),
     (START_PATH, START_SCRIPT),
     (CLAUDE_WRAPPER_PATH, CLAUDE_WRAPPER),
+    (RESUME_PATH, RESUME_SCRIPT),
     // The bootstrap itself, for the terminals an agent opens without a
     // program: `kablo bateri` runs this file where the one-liner's text ran.
     ("boot.sh", BOOT_SCRIPT),
@@ -896,7 +911,7 @@ const REMOTE_FILES: [(&str, &str); 21] = [
 /// started through ([`files_script_here`]): kablo looks for `start` here, and the application's
 /// own shells call `wrap/claude` from here. The agents' function files are not among them: a
 /// terminal here starts from the application's own shells, which read theirs from the package.
-const HERE_FILES: [&str; 3] = AGENT_FILES;
+const HERE_FILES: [&str; 4] = AGENT_FILES;
 
 /// What the files of a server, or of this Mac, hold beside those that are always there: whether
 /// the `bateri` command is wanted (`agent`, `[commands] level` is not `off`), and the hook and the
@@ -1100,6 +1115,15 @@ fn files_script_of(kablo: Option<&str>, wants: Wants, here: bool) -> String {
                     dir = above;
                 }
                 dropped.push(path);
+            }
+        }
+    }
+    // Without the command the resume script goes, and its folders with it: nothing else is kept
+    // under `agents/` then.
+    if !agent {
+        for dir in [RESUME_DIR, HOOKS_DIR] {
+            if !emptied.iter().any(|known| known == dir) {
+                emptied.push(dir.to_owned());
             }
         }
     }
@@ -1878,6 +1902,8 @@ pub fn take_off(path: &Path, key: &str, at: u64) -> io::Result<()> {
     })
 }
 
+#[cfg(test)]
+mod resume_tests;
 #[cfg(test)]
 mod start_tests;
 

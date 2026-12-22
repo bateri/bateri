@@ -1024,7 +1024,7 @@ LINUX_IMAGE = bateri-linux:$(LINUX_RUST)
 # checkout it is `.git` itself and nothing more is mounted.
 LINUX_GIT_COMMON = $(shell git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
 LINUX_GIT_MOUNT = $(if $(filter-out $(CURDIR)/.git,$(LINUX_GIT_COMMON)),-v "$(LINUX_GIT_COMMON)":"$(LINUX_GIT_COMMON)":ro)
-SERVER_TESTS = agent::relay:: ssh_wrap::remote_shells:: kablo::install:: apps::upload:: paste_folder:: upload::tests::paste
+SERVER_TESTS = agent::relay:: ssh_wrap::remote_shells:: ssh_wrap::resume_tests:: kablo::install:: apps::upload:: paste_folder:: upload::tests::paste
 
 LINUX_TEST = docker run --rm -v "$(CURDIR)":/w $(LINUX_GIT_MOUNT) -v bateri-linux-cargo:/usr/local/cargo/registry \
 		-v bateri-linux-cargo-git:/usr/local/cargo/git \

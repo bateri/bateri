@@ -1,0 +1,69 @@
+#!/bin/sh
+# Tells the terminal how to bring this Claude Code conversation back after a restart, with an
+# OSC 7577 report (the Program Resume Protocol). Claude Code itself does not report, so the hooks
+# the `claude` wrapper gives it run this when a session starts and after every answer.
+#
+# It says nothing unless all of it is there: the terminal's token (`OSC7577_TOKEN`), the pid and
+# the device of the Claude the wrapper started (`BATERI_CLAUDE_PID`, `BATERI_CLAUDE_TTY`) and the
+# session id in the hook's input. Claude runs hooks without a controlling terminal, so the report
+# is written to the device by its path. Standard output stays empty: what a SessionStart hook
+# prints becomes part of the conversation. The token reaches no command line: it goes to the
+# hash on standard input, and `printf` is the shell's own.
+
+# The hook's input is read before anything can end this, so that the one who writes it is never
+# cut off.
+input=$(cat)
+
+[ -n "${OSC7577_TOKEN:-}" ] || exit 0
+pid=${BATERI_CLAUDE_PID:-}
+tty=${BATERI_CLAUDE_TTY:-}
+case $pid in '' | *[!0-9]*) exit 0 ;; esac
+[ -n "$tty" ] && [ -w "$tty" ] || exit 0
+command -v base64 >/dev/null 2>&1 || exit 0
+if command -v shasum >/dev/null 2>&1; then
+    digest() { shasum -a 256; }
+elif command -v sha256sum >/dev/null 2>&1; then
+    digest() { sha256sum; }
+else
+    exit 0
+fi
+
+# The id is a UUID; any other value is not one Claude can be asked to resume.
+hex='[0-9a-fA-F]'
+four="$hex$hex$hex$hex"
+id=$(printf '%s' "$input" |
+    grep -o "\"session_id\"[[:space:]]*:[[:space:]]*\"$four$four-$four-$four-$four-$four$four$four\"" |
+    head -n 1)
+id=${id%\"}
+id=${id##*\"}
+[ -n "$id" ] || exit 0
+
+encoded() {
+    printf '%s' "$1" | base64 | tr -d '\n'
+}
+
+# The wrapper brings the resumed Claude back with the same hooks, and the flags it kept, one to
+# a line, go with it.
+argv=$(encoded sh),$(encoded "$HOME/.local/share/bateri/shell/wrap/claude")
+argv=$argv,$(encoded claude),$(encoded --resume),$(encoded "$id")
+if [ -n "${BATERI_CLAUDE_FLAGS:-}" ]; then
+    while IFS= read -r flag; do
+        [ -z "$flag" ] || argv=$argv,$(encoded "$flag")
+    done <<EOF
+$BATERI_CLAUDE_FLAGS
+EOF
+fi
+
+body="pid=$pid:time=$(date +%s):argv=$argv"
+# The project directory is where the conversation is filed; without one the terminal takes the
+# directory of the process.
+cwd=${CLAUDE_PROJECT_DIR:-$PWD}
+case $cwd in
+*[[:cntrl:]]*) ;;
+/*) body=$body:cwd=$(encoded "$cwd") ;;
+esac
+
+mac=$(printf '%s:%s' "$body" "$OSC7577_TOKEN" | digest)
+mac=${mac%% *}
+{ printf '\033]7577;%s:mac=%s\033\\' "$body" "$mac" >"$tty"; } 2>/dev/null
+exit 0

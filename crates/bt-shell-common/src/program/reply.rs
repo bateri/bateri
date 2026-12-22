@@ -43,8 +43,10 @@ pub struct Replier {
     pub skill_wanted: fn(&Settings) -> bool,
 }
 
-/// Claude Code's `Stop` hook: `last_assistant_message` is the answer of the turn that ended.
-const CLAUDE_HOOK: &str = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"bateri message --json-field last_assistant_message || true","async":true}]}]}}"#;
+/// Claude Code's hooks. On `Stop`, `last_assistant_message` is the answer of the turn that
+/// ended. On `SessionStart` and after every turn, `agents/claude/resume` tells the terminal how
+/// to bring this conversation back after a restart: the id changes on `/clear` and `--resume`.
+const CLAUDE_HOOK: &str = r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"sh \"$HOME/.local/share/bateri/shell/agents/claude/resume\" || true","async":true}]}],"Stop":[{"hooks":[{"type":"command","command":"bateri message --json-field last_assistant_message || true","async":true},{"type":"command","command":"sh \"$HOME/.local/share/bateri/shell/agents/claude/resume\" || true","async":true}]}]}}"#;
 
 /// Claude Code's plugin: the manifest and the one skill (`bateri:bateri`) that teaches the
 /// `bateri` command. The text is the app's, so it is the version of the `bateri` command that is
@@ -183,6 +185,12 @@ mod tests {
                 row.hook
             );
             assert!(row.hook.contains("|| true"), "{}", row.hook);
+            // The report of how to bring the conversation back runs when a session starts and
+            // after every turn, from the files the app writes there.
+            let report = r#"sh \"$HOME/.local/share/bateri/shell/agents/claude/resume\" || true"#;
+            assert_eq!(row.hook.matches(report).count(), 2, "{}", row.hook);
+            assert!(row.hook.contains(r#""SessionStart":"#), "{}", row.hook);
+            assert!(row.hook.contains(r#""Stop":"#), "{}", row.hook);
             assert!(row.hook.len() < 4096, "an item of the files script");
         }
     }
