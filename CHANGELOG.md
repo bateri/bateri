@@ -22,6 +22,7 @@ of every installed copy. A version without a section is not released.
 - **Files copied in a program pane can be pasted in Finder.** Files from another machine are fetched first, and the program's line shows it with Stop.
 - **A dead key shows the moment you press it.** `~`, `^` or `¨` on a Turkish keyboard, and a word an input method is still composing, stand underlined at the cursor until the next key settles them.
 - **Tab shows its matches in a list at the cursor.** Type to narrow it, Enter or Tab puts one on the line, and Esc closes it. In zsh, fish and bash, on this Mac and on servers; `[shell] completion_list = false` turns it off.
+- **For pen authors: a page names what it shows and says what it is doing.** `pencere.title` and `pencere.status` put the name in the tab, and tell bateri when the program works, waits for an answer or is done.
 
 ### Changed
 
@@ -43,6 +44,7 @@ of every installed copy. A version without a section is not released.
 - **A view that could not open again is not offered again.** A program whose view was refused, failed or was not taken up after a restart was offered it once more at every launch, and whatever ran in the pane by then got the offer, a shell at its prompt too. bateri now offers it once it knows what runs in the terminal, never to a shell, and forgets a view that did not come back. The log says why.
 - **A program is recognized after bateri restarts.** A terminal that came back could show a shell's icon, or the prompt bar under a running program such as Claude Code, for as long as the program ran. It happened most beside a terminal that was slow to answer, and a terminal that did not answer at all now waits for it.
 - **No empty rows above a program after bateri restarts.** A terminal with a long history came back with a blank strip above Claude Code and other programs that read the keyboard themselves. Its earlier lines are there again.
+- **A program's view asks for what it needs as soon as it is laid out.** Small pictures in a view could stay missing until you pressed a key.
 
 ## [0.36.0] - 2026-12-14
 
