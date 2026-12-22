@@ -69,7 +69,7 @@ use alacritty_terminal::term::{Config, Osc52 as TermOsc52, RenderableContent, Te
 // `EventedReadWrite` is brought in by name because the `io::Read` body calls
 // `Pty::reader()`, i.e. from outside its own impl block; `EventedPty` and
 // `io::Read` are not brought in, their only call site is their own impl blocks.
-use alacritty_terminal::tty::{self, EventedReadWrite as _, Pty, Shell};
+use alacritty_terminal::tty::{self, EventedReadWrite as _, Shell};
 use alacritty_terminal::vte::ansi::{self, ClearMode, CursorShape, CursorStyle, Handler};
 // The name `Event` belongs to alacritty's event in this module; since
 // `polling`'s never appears outside `TappedPty`, that one is aliased.
@@ -111,6 +111,7 @@ use crate::shell::{
     Scanner, ShellLog, ShellState, Stripe, Transfer, TtyModes,
 };
 use crate::snapshot;
+use crate::terminal::Terminal;
 use crate::wake::Wake;
 
 /// Underline kind — the five are **mutually exclusive**.
@@ -3086,7 +3087,7 @@ impl OnResize for TappedPty {
 /// The PTY behind [`TappedPty`].
 enum PtyKind {
     /// Opened here; its `Drop` sends `SIGHUP` and **waits** for the child.
-    Spawned(Pty),
+    Spawned(Terminal),
     /// A terminal that runs elsewhere (a kablo terminal on this Mac): the bytes of a stream the
     /// owner feeds and drains, no PTY at all ([`Session::streamed`]).
     Stream(StreamPty),

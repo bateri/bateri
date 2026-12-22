@@ -18,9 +18,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{OnResize, WindowSize};
-use alacritty_terminal::tty::{self, EventedPty as _, Pty, Shell};
+use alacritty_terminal::tty::{self, EventedPty as _, Shell};
 
 use crate::session::{ChildLaunch, PtySize};
+use crate::terminal::Terminal;
 
 /// How a shell of [`Ordinary`] ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +41,7 @@ const REAP: Duration = Duration::from_secs(2);
 pub struct Ordinary {
     pid: u32,
     input: Option<Sender<Vec<u8>>>,
-    pty: Option<Arc<Mutex<Pty>>>,
+    pty: Option<Arc<Mutex<Terminal>>>,
 }
 
 impl Ordinary {
@@ -69,7 +70,7 @@ impl Ordinary {
         let mut reading = pty.file().try_clone()?;
         let mut writing = pty.file().try_clone()?;
         let pty = Arc::new(Mutex::new(pty));
-        let weak: Weak<Mutex<Pty>> = Arc::downgrade(&pty);
+        let weak: Weak<Mutex<Terminal>> = Arc::downgrade(&pty);
         thread::Builder::new()
             .name("an ordinary shell reads".into())
             .spawn(move || {
