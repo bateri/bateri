@@ -1790,6 +1790,7 @@ mod tests {
             place: Some(place.to_owned()),
             activity: Some("running 2m 00s".to_owned()),
             running: true,
+            sleeping: false,
             by: None,
         }
     }

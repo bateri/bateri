@@ -101,6 +101,8 @@ pub struct Entry {
     pub activity: Option<String>,
     /// A program other than the shell is in front.
     pub running: bool,
+    /// The server restarted since: nothing runs in it until it is opened.
+    pub sleeping: bool,
     /// The Macs that have the terminal open, by the names they gave themselves, joined: `None`
     /// for a terminal nobody has open.
     pub by: Option<String>,
@@ -129,6 +131,7 @@ pub fn entry_of(background: &Background, now: u64, local: &dyn Fn(u64) -> Local)
         place: facts.place,
         activity: activity_text(activity, now, local),
         running: matches!(activity, Activity::Running(_)),
+        sleeping: activity == Activity::Sleeping,
         by: Some(background.elsewhere().join(", ")).filter(|by| !by.is_empty()),
     }
 }
@@ -214,6 +217,7 @@ pub fn activity_text(activity: Activity, now: u64, local: &dyn Fn(u64) -> Local)
             })
         }
         Activity::Idle { since: None } | Activity::Unknown => None,
+        Activity::Sleeping => Some("sleeping".to_owned()),
     }
 }
 
@@ -347,7 +351,9 @@ fn fraction(used: u64, total: u64) -> f64 {
 /// The question before a terminal is ended from the card, in the words of the one that closing a
 /// pane asks: `(title, message)`. The confirm button is [`END`].
 pub fn end_text(host: &str, entry: &Entry) -> (String, String) {
-    let message = if entry.running || entry.activity.is_none() {
+    let message = if entry.sleeping {
+        format!("The terminal on {host} is kept from before a restart. Ending it deletes it.")
+    } else if entry.running || entry.activity.is_none() {
         format!(
             "\u{201c}{}\u{201d} on {host} is still running. Ending it stops it.",
             entry.title

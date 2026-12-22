@@ -6,6 +6,7 @@ const DAY: u64 = 86_400;
 
 fn terminal(name: &str, program: &str, output_at: u64, running: bool) -> Background {
     Background {
+        sleeping: false,
         account: ACCOUNT.to_owned(),
         host: "rasp".to_owned(),
         argv: Vec::new(),
@@ -222,6 +223,7 @@ fn ending_asks_in_the_words_closing_a_pane_does() {
         place: None,
         activity: Some("running 12m 00s".to_owned()),
         running: true,
+        sleeping: false,
         by: None,
     };
     let (title, message) = end_text("rasp", &running);

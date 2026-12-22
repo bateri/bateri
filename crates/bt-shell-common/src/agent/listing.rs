@@ -427,6 +427,7 @@ enum Doing {
     Password,
     Exited(Option<Exit>),
     Broken,
+    Sleeping,
     Unknown,
 }
 
@@ -435,6 +436,7 @@ impl Doing {
         match status.state {
             State::ENDED => Doing::Exited(status.exit),
             State::BROKEN => Doing::Broken,
+            State::SLEEPING => Doing::Sleeping,
             State::RUNNING if status.secret => Doing::Password,
             State::RUNNING => {
                 let shell = status
@@ -459,6 +461,7 @@ impl Doing {
                     ),
                     Activity::Running(time) => Doing::Running(time),
                     Activity::Unknown => Doing::Running(None),
+                    Activity::Sleeping => Doing::Sleeping,
                 }
             }
             State(_) => Doing::Unknown,
@@ -474,6 +477,7 @@ impl Doing {
             Doing::Exited(Some(Exit::Signal(signal))) => format!("signal {signal}"),
             Doing::Exited(None) => "exited".to_owned(),
             Doing::Broken => "broken".to_owned(),
+            Doing::Sleeping => "sleeping".to_owned(),
             Doing::Unknown => "unknown".to_owned(),
         }
     }
@@ -486,6 +490,7 @@ impl Doing {
             Doing::Password => "password_prompt",
             Doing::Exited(_) => "exited",
             Doing::Broken => "broken",
+            Doing::Sleeping => "sleeping",
             Doing::Unknown => "unknown",
         }
     }
@@ -497,6 +502,7 @@ pub(super) fn state_name(state: State) -> String {
         State::RUNNING => "running".to_owned(),
         State::ENDED => "ended".to_owned(),
         State::BROKEN => "broken".to_owned(),
+        State::SLEEPING => "sleeping".to_owned(),
         State(other) => format!("unknown({other})"),
     }
 }

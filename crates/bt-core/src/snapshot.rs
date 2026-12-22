@@ -1,48 +1,33 @@
-//! The scrollback's snapshot as VT bytes: what a pane leaves behind
-//! when bateri quits, so the next launch can replay it into a fresh `Term`
-//! ([`crate::SessionOptions::replay`]).
+//! What a terminal's bytes are read back by: the sequence a read stopped in ([`Tail`]), the
+//! block anchor a kept history carries ([`saved_key`]), and, for the tests only, a whole
+//! terminal as VT bytes (`encode_live`, the reset's oracle: both screens, links as they are,
+//! the cursors, the modes and what only a destructive probe reads).
 //!
-//! **Two kinds, one row walk.** [`encode`] is session restore's: the primary history, a
-//! finished block's anchor saved, nothing else — byte for byte as it was.
-//! `encode_live` (tests only) is the whole-terminal kind, the reset's oracle: both
-//! screens, links as they are, the cursors, the modes and what only a
-//! destructive probe reads. [`Tail`] keeps the sequence a read stopped in. The
-//! paragraphs below describe the restore kind.
+//! **The saved block anchor** (`bateri://sblock/<k>.<role>`) stands in a history that was kept
+//! and is replayed into a new terminal: that terminal numbers its blocks from one, so a
+//! replayed `block/N` would take the colour of the new session's block `N`. The saved anchor
+//! carries the colour's **role** (`success`/`error`, resolved when it was written) and the live
+//! theme paints it; `k` only keeps two blocks apart, so a multi-row command's continuation
+//! rows stay one block.
 //!
-//! **Bytes, not a grid dump**: the replay goes through the same parser and the same
-//! [`crate::handler::ClusterHandler`] as the shell's output, so colour, style,
-//! the underline colour and emoji clusters come back by the path the parser
-//! already knows, and a wrapped row — which carries no line break — rewraps
-//! by itself at a new width. alacritty's types do not reach the file and the
-//! format does not follow alacritty's internal layout.
-//!
-//! What is written: text, SGR (foreground and background — named, 256 and
-//! truecolour kept apart —, bold, dim, italic, inverse, hidden, the five
-//! underline styles and the `58` colour, strikeout) and a cell's zero-width
-//! characters behind its base character, and a **finished** block's anchor
-//! rewritten into our saved namespace (`bateri://sblock/<k>.<role>`, below).
-//! What is **not**: other OSC 8 links (their text stays), modes, the cursor,
-//! the alternate screen.
-//!
-//! **The block anchor is rewritten, not copied** (user decision 2026-10-03): the new shell numbers its blocks from one, so a replayed
-//! `block/N` would take the colour of the new session's block `N`. The
-//! saved anchor carries the colour's **role** (`success`/`error`, resolved
-//! from the ledger at quit) and the live theme paints it; `k` only keeps two
-//! blocks apart, so a multi-row command's continuation rows stay one block.
-//! A block running, pending or with an unreadable code at quit gets no
-//! anchor — unknown is not drawn. No duration counter comes back.
-//!
-//! Only the **difference** of the pen is written between two cells; at the
-//! end of an unwrapped row the pen goes back to the default before `\r\n`,
-//! because alacritty fills the rows a line feed opens with the cursor's
-//! template (bce) and a background left set would paint the next row.
+//! **The row walk** (tests only) writes text, SGR (foreground and background — named, 256 and
+//! truecolour kept apart —, bold, dim, italic, inverse, hidden, the five underline styles and
+//! the `58` colour, strikeout) and a cell's zero-width characters behind its base character.
+//! Only the **difference** of the pen is written between two cells; at the end of an unwrapped
+//! row the pen goes back to the default before `\r\n`, because alacritty fills the rows a line
+//! feed opens with the cursor's template (bce) and a background left set would paint the next
+//! row.
 
+#[cfg(test)]
 use alacritty_terminal::grid::Dimensions;
+#[cfg(test)]
 use alacritty_terminal::index::Line;
+#[cfg(test)]
 use alacritty_terminal::term::Term;
+#[cfg(test)]
 use alacritty_terminal::term::cell::{Cell as TermCell, Flags};
+#[cfg(test)]
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
-use std::collections::HashMap;
 
 use crate::shell::{BlockKey, Stripe};
 use crate::skim;
@@ -62,20 +47,8 @@ use {
     },
 };
 
-/// The saved block anchor's prefix — written by [`encode`], read by
-/// [`saved_key`].
+/// The saved block anchor's prefix, as a kept history writes it.
 const SAVED_PREFIX: &str = "bateri://sblock/";
-
-/// The URI of saved block `id` with `stripe`'s role; `None` for a running
-/// block, which is never saved.
-fn saved_anchor(id: u32, stripe: Stripe) -> Option<String> {
-    let role = match stripe {
-        Stripe::Success => "success",
-        Stripe::Error => "error",
-        Stripe::Running => return None,
-    };
-    Some(format!("{SAVED_PREFIX}{id}.{role}"))
-}
 
 /// The key of a saved block anchor (`bateri://sblock/<k>.<role>`); `None`
 /// for any other URI or an unknown role.
@@ -93,6 +66,7 @@ pub(crate) fn saved_key(uri: &str) -> Option<BlockKey> {
 }
 
 /// The flags the pen carries; the rest (wrap, wide, spacer) are geometry.
+#[cfg(test)]
 const STYLE: Flags = Flags::BOLD
     .union(Flags::DIM)
     .union(Flags::ITALIC)
@@ -103,11 +77,13 @@ const STYLE: Flags = Flags::BOLD
 
 /// The flags that make a blank cell visible; a trailing blank without them
 /// (and on the default background) is dropped.
+#[cfg(test)]
 const VISIBLE_BLANK: Flags = Flags::INVERSE
     .union(Flags::STRIKEOUT)
     .union(Flags::ALL_UNDERLINES);
 
 /// The cell attributes SGR can carry.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Pen {
     fg: Color,
@@ -116,6 +92,7 @@ struct Pen {
     flags: Flags,
 }
 
+#[cfg(test)]
 impl Pen {
     const DEFAULT: Self = Self {
         fg: Color::Named(NamedColor::Foreground),
@@ -134,83 +111,12 @@ impl Pen {
     }
 }
 
-/// The rows from the top of the scrollback down to `end` (exclusive, a
-/// screen line — `Line(0)` is the screen's top row) as VT bytes.
-///
-/// Trailing empty rows are dropped and the stream ends with a line break
-/// the new shell's first
-/// prompt starts on a fresh row, without zsh's `PROMPT_SP` mark. An empty
-/// history gives an empty vector.
-///
-/// `stripe` answers a cell link's URI: `Some` → a finished block of that
-/// colour, written as a saved anchor; `None` → the link is dropped.
-pub(crate) fn encode<T>(
-    term: &Term<T>,
-    end: i32,
-    mut stripe: impl FnMut(&str) -> Option<Stripe>,
-) -> Vec<u8> {
-    let grid = term.grid();
-    let top = grid.topmost_line().0;
-    let end = end.min(grid.bottommost_line().0 + 1);
-    let rows: Vec<Vec<&TermCell>> = (top..end)
-        .map(|line| grid[Line(line)].into_iter().collect())
-        .collect();
-    let last = rows
-        .iter()
-        .rposition(|cells| wrapped(cells) || content_end(cells) > 0);
-    let Some(last) = last else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    // URI → saved anchor; `k` counts the saved blocks in order.
-    let mut anchors: HashMap<String, Option<String>> = HashMap::new();
-    let mut saved_blocks: u32 = 0;
-    let mut link_of = |cell: &TermCell| {
-        cell.hyperlink()
-            .and_then(|link| {
-                let uri = link.uri();
-                if let Some(saved) = anchors.get(uri) {
-                    return saved.clone();
-                }
-                let saved = stripe(uri)
-                    .filter(|stripe| *stripe != Stripe::Running)
-                    .and_then(|stripe| {
-                        saved_blocks = saved_blocks.saturating_add(1);
-                        saved_anchor(saved_blocks, stripe)
-                    });
-                anchors.insert(uri.to_owned(), saved.clone());
-                saved
-            })
-            // No parameters: the saved anchor carries no `id`.
-            .map(|anchor| format!(";{anchor}"))
-    };
-    write_rows(
-        &mut out,
-        &rows[..=last],
-        &mut link_of,
-        true,
-        Width::Any,
-        &|| (),
-    );
-    out
-}
-
 /// How many rows [`write_rows`] writes between two calls of its `step`.
+#[cfg(test)]
 const ROW_STEP: usize = 1024;
 
-/// The replay a row walk writes for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Width {
-    /// A fresh `Term` of the same size ([`encode_live`]): every cell comes
-    /// back in its column, so the walk may name columns.
-    Same,
-    /// The next launch's window, at whatever width ([`encode`]): rows
-    /// rewrap, so nothing may name a column or lean on where a row ends.
-    Any,
-}
-
-/// Writes `rows` as VT bytes — the one row walk of both kinds ([`encode`],
-/// [`encode_live`]).
+/// Writes `rows` as VT bytes for a fresh `Term` of the same size: every cell comes back in
+/// its column, so the walk may name columns.
 ///
 /// `link_of` answers a cell's OSC 8 body (what follows `8;`: the parameters,
 /// `;` and the URI); `None` → no link. Every row that does not wrap into the
@@ -218,24 +124,14 @@ enum Width {
 /// except the last one when `break_last` is `false`: a live screen's last row
 /// must not scroll the screen one row into the history. `step` is called every
 /// [`ROW_STEP`] rows — a long walk's sign of life.
-///
-/// A tab in a cell (alacritty keeps one where a tab started) comes back as
-/// that tab at [`Width::Same`] and as a blank at [`Width::Any`]: replayed,
-/// a tab moves by the stops in force, and only a known column can put the
-/// cursor back. **Known limit** at [`Width::Any`]: a row a wide character
-/// wrapped (it did not fit and left its spacer) whose continuation was
-/// erased comes back joined to the row after it at the same width — the
-/// wrap only a wide character makes is gone with it, and rewrapping forbids
-/// making it by position.
+#[cfg(test)]
 fn write_rows(
     out: &mut Vec<u8>,
     rows: &[Vec<&TermCell>],
     link_of: &mut dyn FnMut(&TermCell) -> Option<String>,
     break_last: bool,
-    width_of_replay: Width,
     step: &dyn Fn(),
 ) {
-    let same = width_of_replay == Width::Same;
     let last = rows.len().saturating_sub(1);
     let mut pen = Pen::DEFAULT;
     let mut open: Option<String> = None;
@@ -260,7 +156,7 @@ fn write_rows(
             // The wrap would come from this row's wide first character, and
             // it is not one (erased or overwritten since): a wide placeholder
             // makes it, and the row it lands on is erased again.
-            Some(true) if same && !starts_wide => {
+            Some(true) if !starts_wide => {
                 if pen != Pen::DEFAULT {
                     out.extend_from_slice(b"\x1b[0m");
                     pen = Pen::DEFAULT;
@@ -297,9 +193,7 @@ fn write_rows(
             let next = Pen::of(cell);
             transition(out, pen, next);
             pen = next;
-            if cell.c == '\t' && !same {
-                push_char(out, ' ');
-            } else if cell.c == '\t' && wrap && column + 1 == width {
+            if cell.c == '\t' && wrap && column + 1 == width {
                 // A tab in a wrapping row's last cell: a tab there stays put
                 // and would clear the pending wrap. A blank makes the wrap
                 // pending, a tab past the last column is the wrap, and the
@@ -336,6 +230,7 @@ fn write_rows(
 }
 
 /// A cell's base character and its zero-width characters behind it.
+#[cfg(test)]
 fn push_cell_text(out: &mut Vec<u8>, cell: &TermCell) {
     push_char(out, cell.c);
     for &extra in cell.zerowidth().unwrap_or_default() {
@@ -345,6 +240,7 @@ fn push_cell_text(out: &mut Vec<u8>, cell: &TermCell) {
 
 /// Whether the row continues on the next one (alacritty puts the flag on the
 /// row's last cell).
+#[cfg(test)]
 fn wrapped(cells: &[&TermCell]) -> bool {
     cells
         .last()
@@ -352,6 +248,7 @@ fn wrapped(cells: &[&TermCell]) -> bool {
 }
 
 /// The number of cells up to the last one that is not a default blank.
+#[cfg(test)]
 fn content_end(cells: &[&TermCell]) -> usize {
     cells
         .iter()
@@ -362,6 +259,7 @@ fn content_end(cells: &[&TermCell]) -> usize {
 /// A blank a line break can stand in for: a space (or a spacer) on the
 /// default background, with nothing drawn over it. The foreground is
 /// invisible on a space.
+#[cfg(test)]
 fn default_blank(cell: &TermCell) -> bool {
     (cell.c == ' ' || cell.c == '\0')
         && cell.bg == Color::Named(NamedColor::Background)
@@ -369,6 +267,7 @@ fn default_blank(cell: &TermCell) -> bool {
         && cell.zerowidth().is_none_or(<[char]>::is_empty)
 }
 
+#[cfg(test)]
 fn push_char(out: &mut Vec<u8>, ch: char) {
     // A NUL cell is an untouched cell; it reads as a space.
     let ch = if ch == '\0' { ' ' } else { ch };
@@ -381,6 +280,7 @@ fn push_char(out: &mut Vec<u8>, ch: char) {
 /// `22` cancels bold **and** dim, so when one of the two goes the survivor is
 /// set again. The underline styles exclude one another (alacritty clears all
 /// five before setting one), so a change is a single `4:n` or `24`.
+#[cfg(test)]
 fn transition(out: &mut Vec<u8>, from: Pen, to: Pen) {
     if from == to {
         return;
@@ -435,6 +335,7 @@ fn transition(out: &mut Vec<u8>, from: Pen, to: Pen) {
     out.push(b'm');
 }
 
+#[cfg(test)]
 fn underline_code(underline: Flags) -> &'static str {
     if underline.contains(Flags::DOUBLE_UNDERLINE) {
         "4:2"
@@ -453,6 +354,7 @@ fn underline_code(underline: Flags) -> &'static str {
 
 /// Which colour an SGR sets.
 #[derive(Clone, Copy)]
+#[cfg(test)]
 enum Layer {
     Foreground,
     Background,
@@ -463,6 +365,7 @@ enum Layer {
 /// because the parser keeps the two apart and the theme draws them apart.
 /// The named colours SGR cannot produce (the cursor's, the dim and bright
 /// foregrounds) fall to the default — they never come out of the parser.
+#[cfg(test)]
 fn color_code(color: Color, layer: Layer) -> String {
     let (base, bright, default, extended) = match layer {
         Layer::Foreground => (30, 90, "39", "38"),
@@ -713,7 +616,7 @@ fn live_rows(grid: &Grid<TermCell>, top: i32, step: &dyn Fn()) -> Vec<u8> {
         .collect();
     let mut out = Vec::new();
     let mut link_of = |cell: &TermCell| cell.hyperlink().as_ref().map(live_link);
-    write_rows(&mut out, &rows, &mut link_of, false, Width::Same, step);
+    write_rows(&mut out, &rows, &mut link_of, false, step);
     out
 }
 
@@ -918,8 +821,7 @@ impl ScreenShot {
 /// read, by driving `Term` itself — on the alternate screen the primary is
 /// reached with `swap_alt`, the keyboard and title stacks are popped empty,
 /// tabs and the active set write cells, the config is replaced. The `Term`
-/// must not be drawn or fed again; quit-only, like
-/// [`crate::Session::final_history`].
+/// must not be drawn or fed again.
 ///
 /// `title` reads the listener's title (`Title`/`ResetTitle`); `step` is
 /// called through the walk — every [`ROW_STEP`] rows and between the
@@ -1654,35 +1556,13 @@ pub(crate) mod tests {
         parser.advance(&mut ClusterHandler::new(term, true, &mut last_input), bytes);
     }
 
-    /// Everything up to and including the cursor's row, no block resolved.
+    /// Every row of the history and the screen, as the row walk writes them.
     fn snapshot(term: &Term<VoidListener>) -> Vec<u8> {
-        snapshot_with(term, |_| None)
-    }
-
-    fn snapshot_with(
-        term: &Term<VoidListener>,
-        stripe: impl FnMut(&str) -> Option<Stripe>,
-    ) -> Vec<u8> {
-        encode(term, term.grid().cursor.point.line.0 + 1, stripe)
-    }
-
-    /// The saved block key of every cell of `line`.
-    fn keys(term: &Term<VoidListener>, line: i32) -> Vec<Option<BlockKey>> {
-        (0..term.grid().columns())
-            .map(|col| {
-                term.grid()[Line(line)][Column(col)]
-                    .hyperlink()
-                    .and_then(|link| saved_key(link.uri()))
-            })
-            .collect()
-    }
-
-    fn saved(id: u32, stripe: Stripe) -> Option<BlockKey> {
-        Some(BlockKey::Saved { id, stripe })
+        live_rows(term.grid(), term.grid().topmost_line().0, &|| ())
     }
 
     /// Every cell from the top of the history to the last non-empty row, as
-    /// the fields the snapshot promises to keep.
+    /// the fields the row walk promises to keep.
     fn cells(term: &Term<VoidListener>) -> Vec<Vec<String>> {
         let grid = term.grid();
         let mut rows: Vec<Vec<String>> = (grid.topmost_line().0..=grid.bottommost_line().0)
@@ -1692,11 +1572,6 @@ pub(crate) mod tests {
                     .map(|col| {
                         let cell = &row[Column(col)];
                         let link = cell.hyperlink().map(|link| link.uri().to_owned());
-                        assert!(
-                            link.as_deref()
-                                .is_none_or(|uri| uri.starts_with(SAVED_PREFIX)),
-                            "a link survived: {link:?}"
-                        );
                         format!(
                             "{:?}{:?}|{:?}|{:?}|{:?}|{:?}|{link:?}",
                             cell.c,
@@ -1783,7 +1658,11 @@ pub(crate) mod tests {
     #[test]
     fn an_unchanged_pen_writes_no_sgr() {
         let (_, _, snap) = round_trip(40, 40, b"\x1b[31mone two three\x1b[0m\r\n");
-        assert_eq!(snap, b"\x1b[31mone two three\x1b[0m\r\n");
+        assert!(
+            snap.starts_with(b"\x1b[31mone two three\x1b[0m\r\n"),
+            "{:?}",
+            String::from_utf8_lossy(&snap)
+        );
     }
 
     #[test]
@@ -1797,30 +1676,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_wrapped_row_rewraps_at_the_new_width() {
-        let long = format!("{}\r\nnext\r\n", "abcdefghij".repeat(3));
-        // Narrow → wide: the two wrapped rows join into one.
-        let (_, wide, snap) = round_trip(10, 40, long.as_bytes());
-        assert!(!snap.windows(2).take(30).any(|w| w == b"\r\n"));
-        let first: String = (0..30).map(|c| wide.grid()[Line(0)][Column(c)].c).collect();
-        assert_eq!(first, "abcdefghij".repeat(3));
-        assert_eq!(wide.grid()[Line(1)][Column(0)].c, 'n');
-        // Wide → narrow: an unwrapped long row wraps again.
-        let (_, narrow, _) = round_trip(40, 10, long.as_bytes());
-        let grid = narrow.grid();
-        let text: String = (grid.topmost_line().0..=grid.bottommost_line().0)
-            .flat_map(|line| (0..10).map(move |c| (line, c)))
-            .map(|(line, c)| grid[Line(line)][Column(c)].c)
-            .collect();
-        assert!(text.starts_with(&"abcdefghij".repeat(3)), "{text}");
-        assert!(
-            grid[Line(grid.topmost_line().0)][Column(9)]
-                .flags
-                .contains(Flags::WRAPLINE)
-        );
-    }
-
-    #[test]
     fn a_wide_character_pushed_to_the_next_row_comes_back_whole() {
         // 9 columns of text, then a wide character that does not fit.
         let (original, replayed, _) = round_trip(10, 10, "123456789漢\r\n".as_bytes());
@@ -1828,124 +1683,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn links_are_dropped_and_their_text_kept() {
-        let bytes = b"\x1b]8;;bateri://block/3\x07$ ls\x1b]8;;\x07 \x1b]8;;https://x.dev\x07x\x1b]8;;\x07\r\n";
-        let (_, replayed, snap) = round_trip(20, 20, bytes);
-        assert!(!snap.windows(2).any(|w| w == b"\x1b]"));
-        let text: String = (0..6)
-            .map(|c| replayed.grid()[Line(0)][Column(c)].c)
-            .collect();
-        assert_eq!(text, "$ ls x");
-        // `cells` asserts there is no link left.
-        cells(&replayed);
-    }
-
-    /// The ledger of the block-anchor tests: 3 succeeded, 4 failed, 5 runs.
-    fn ledger(uri: &str) -> Option<Stripe> {
-        match uri {
-            "bateri://block/3" => Some(Stripe::Success),
-            "bateri://block/4" => Some(Stripe::Error),
-            "bateri://block/5" => Some(Stripe::Running),
-            _ => saved_key(uri).and_then(|key| match key {
-                BlockKey::Saved { stripe, .. } => Some(stripe),
-                _ => None,
-            }),
-        }
-    }
-
-    #[test]
-    fn a_finished_blocks_anchor_comes_back_saved_with_its_role() {
-        // Seen in the real window: the restored commands had no chevron.
-        let bytes = b"\x1b]8;;bateri://block/3\x07$ ls\x1b]8;;\x07\r\nout\r\n\
-                      \x1b]8;;bateri://block/4\x07$ false\x1b]8;;\x07 \
-                      \x1b]8;;https://x.dev\x07x\x1b]8;;\x07\r\n\
-                      \x1b]8;;bateri://block/5\x07$ run\x1b]8;;\x07\r\n";
-        let mut original = term(40, 6);
-        feed(&mut original, bytes);
-        let snap = snapshot_with(&original, ledger);
-        let text = String::from_utf8(snap.clone()).unwrap();
-        assert!(
-            text.starts_with("\x1b]8;;bateri://sblock/1.success\x07$ ls\x1b]8;;\x07\r\nout\r\n")
-        );
-        assert!(text.contains("\x1b]8;;bateri://sblock/2.error\x07$ false\x1b]8;;\x07 x\r\n"));
-        // The running block and the foreign link leave only their text.
-        assert!(
-            !text.contains("block/5") && !text.contains("x.dev"),
-            "{text:?}"
-        );
-        let mut replayed = term(40, 6);
-        feed(&mut replayed, &snap);
-        let success = saved(1, Stripe::Success);
-        let error = saved(2, Stripe::Error);
+    fn a_saved_anchor_names_its_block_and_role() {
+        let saved = |id, stripe| Some(BlockKey::Saved { id, stripe });
         assert_eq!(
-            keys(&replayed, 0)[..5],
-            [success, success, success, success, None]
+            saved_key("bateri://sblock/1.success"),
+            saved(1, Stripe::Success)
         );
-        assert_eq!(keys(&replayed, 1)[0], None);
-        let row = keys(&replayed, 2);
-        assert!(row[..7].iter().all(|key| *key == error), "{row:?}");
-        assert_eq!(row[7], None);
-        assert!(keys(&replayed, 3).iter().all(Option::is_none));
-        // The text and the pen are what they were.
-        let text_of = |term: &Term<VoidListener>| -> Vec<String> {
-            (0..4)
-                .map(|line| {
-                    (0..40)
-                        .map(|col| {
-                            let cell = &term.grid()[Line(line)][Column(col)];
-                            format!("{:?}{:?}{:?}", cell.c, cell.fg, cell.flags)
-                        })
-                        .collect()
-                })
-                .collect()
-        };
-        assert_eq!(text_of(&replayed), text_of(&original));
-    }
-
-    #[test]
-    fn a_multi_row_command_stays_one_saved_block() {
-        // The continuation rule (`block_row_continues`) needs every row of
-        // the command to carry the **same** key: the wrapped row and the
-        // `PS2` row after a line break alike, at the old and a new width.
-        let bytes = b"\x1b]8;;bateri://block/3\x07$ abcdefghijkl\r\n> done\x1b]8;;\x07\r\n";
-        let mut original = term(10, 6);
-        feed(&mut original, bytes);
-        let snap = snapshot_with(&original, ledger);
-        let success = saved(1, Stripe::Success);
-        for width in [10, 40] {
-            let mut replayed = term(width, 6);
-            feed(&mut replayed, &snap);
-            let rows = if width == 10 { 3 } else { 2 };
-            for line in 0..rows {
-                assert_eq!(
-                    keys(&replayed, line)[0],
-                    success,
-                    "width {width}, row {line}"
-                );
-            }
+        assert_eq!(
+            saved_key("bateri://sblock/27.error"),
+            saved(27, Stripe::Error)
+        );
+        for other in [
+            "bateri://block/1",
+            "bateri://sblock/1.running",
+            "bateri://sblock/x.success",
+            "bateri://sblock/1",
+            "https://x.dev",
+        ] {
+            assert_eq!(saved_key(other), None, "{other}");
         }
-    }
-
-    #[test]
-    fn a_second_save_writes_the_same_bytes() {
-        // A restored pane quit again: its anchors are already saved ones and
-        // no ledger knows them — the key carries the colour.
-        let bytes = b"\x1b]8;;bateri://block/4\x07$ false\x1b]8;;\x07\r\nout\r\n\
-                      \x1b]8;;bateri://block/3\x07$ ls\x1b]8;;\x07\r\n";
-        let mut original = term(40, 6);
-        feed(&mut original, bytes);
-        let first = snapshot_with(&original, ledger);
-        let mut replayed = term(40, 6);
-        feed(&mut replayed, &first);
-        assert_eq!(snapshot_with(&replayed, ledger), first);
-    }
-
-    #[test]
-    fn trailing_empty_rows_are_dropped_and_the_stream_ends_with_a_line_break() {
-        let (_, _, snap) = round_trip(20, 20, b"one\r\n\r\ntwo\r\n\r\n\r\n");
-        assert_eq!(snap, b"one\r\n\r\ntwo\r\n");
-        let (_, _, empty) = round_trip(20, 20, b"\r\n\r\n");
-        assert!(empty.is_empty());
     }
 
     #[test]
@@ -2246,14 +2002,6 @@ pub(crate) mod tests {
         // the default ones, then custom ones.
         live_trip(20, 6, b"\tx\tu\r\nab\tc");
         live_trip(20, 6, b"\x1b[3g\x1b[5G\x1bH\x1b[12G\x1bH\r\n\tT\tU\r\n\tx");
-        // The restore kind writes the tab cell as a blank: replayed at
-        // another width, no column can be named.
-        let (_, _, snap) = round_trip(20, 6, b"\x1b[3g\x1b[4G\x1bH\r\n\tz");
-        assert!(
-            snap.ends_with(b"   z\r\n"),
-            "{:?}",
-            String::from_utf8_lossy(&snap)
-        );
     }
 
     #[test]
@@ -2268,51 +2016,6 @@ pub(crate) mod tests {
     #[test]
     fn a_tab_in_a_wrapping_rows_last_cell_keeps_the_wrap() {
         live_trip(10, 6, b"abcdefghi KL\x1b[1;10H\t\x1b[3;1Hz");
-    }
-
-    /// The restore kind's rows at another width: the text of each logical
-    /// line, in order, joined by `|`.
-    fn rewrapped(term: &Term<VoidListener>) -> String {
-        let grid = term.grid();
-        let mut lines = Vec::new();
-        let mut line = String::new();
-        for row in grid.topmost_line().0..=grid.bottommost_line().0 {
-            let row = &grid[Line(row)];
-            line.extend(
-                (0..grid.columns())
-                    .filter(|&c| {
-                        !row[Column(c)]
-                            .flags
-                            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                    })
-                    .map(|c| row[Column(c)].c),
-            );
-            if !row[Column(grid.columns() - 1)]
-                .flags
-                .contains(Flags::WRAPLINE)
-            {
-                lines.push(std::mem::take(&mut line).trim_end().to_owned());
-            }
-        }
-        while lines.last().is_some_and(String::is_empty) {
-            lines.pop();
-        }
-        lines.join("|")
-    }
-
-    #[test]
-    fn the_restore_kind_names_no_column_at_another_width() {
-        // A wide character's wrap with its continuation erased, and a tab in
-        // a wrapping row's last cell: wider and narrower, the next row
-        // survives and the text rewraps.
-        for cols in [6, 14, 40] {
-            let (_, replayed, _) = round_trip(10, cols, "abcdefghi漢\x1b[2K\r\nnext".as_bytes());
-            assert_eq!(rewrapped(&replayed), "abcdefghi|next", "{cols} columns");
-            let (_, replayed, _) = round_trip(10, cols, b"abcdefghi KL\x1b[1;10H\t\x1b[3;1Hz");
-            assert_eq!(rewrapped(&replayed), "abcdefghi KL|z", "{cols} columns");
-            let (_, replayed, _) = round_trip(10, cols, b"ab\tcd\r\nnext");
-            assert_eq!(rewrapped(&replayed), "ab      cd|next", "{cols} columns");
-        }
     }
 
     #[test]
@@ -2358,14 +2061,6 @@ pub(crate) mod tests {
     fn origin_mode_keeps_the_cursor_inside_the_region() {
         let trip = live_trip(20, 8, b"\x1b[3;6r\x1b[?6h\x1b[2;4Hz");
         assert_eq!(trip.probed.region, (2, 5));
-    }
-
-    #[test]
-    fn the_053_kind_is_untouched_by_the_live_kind() {
-        // The same scrollback, the saved kind: no `id`, no live link, no mode.
-        let bytes = b"\x1b]8;id=k;https://x.dev\x07x\x1b]8;;\x07\r\n\x1b[?2004h";
-        let (_, _, snap) = round_trip(20, 20, bytes);
-        assert_eq!(snap, b"x\r\n");
     }
 
     // ─── the cut sequence ───────────────────────────────────────────────

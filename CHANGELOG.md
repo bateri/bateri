@@ -14,6 +14,7 @@ of every installed copy. A version without a section is not released.
 
 ### Added
 
+- **Your terminals survive a restart of the Mac.** Each pane comes back with its screen and history, its shell started again in the same directory. Programs that were running are not started again.
 - **For pen authors: lists, bars and dialogs can move.** A list moves its rows as they come and go (`motion`), a progress bar follows its value, and a dialog, modal or palette now fades out as it fades in; `truncate("fade", points)` says how far from the end a cut name starts to thin out. Each is a page option, and `pencere.has` tells whether this bateri has it.
 - **Drag files from one program pane to another.** A pane whose program takes files takes what you drag out of another: on one machine it moves them (⌥ copies), and across machines it copies, a large file arriving while it is still being sent. Dropping on the pane you dragged from does nothing, and the pane you dropped on takes the keyboard.
 - **Drag a folder from one program pane to another, across machines too.** It arrives as a folder from Finder does: the first files are there while the rest is still being sent, files the source could not read are named at the end, and stopping it leaves nothing behind.
@@ -26,6 +27,7 @@ of every installed copy. A version without a section is not released.
 
 - **Quitting keeps your programs running.** ⌘Q closes the windows without asking, and the next launch shows the same programs again. Quit and End Programs (⌥⌘Q), now always in the menu, is the quit that ends them and forgets the windows.
 - **The settings for reopening and for keeping programs running are gone.** `restore_windows` and `keep_running` are no longer read; windows always come back.
+- **A terminal waiting to be started again is listed as `sleeping`** by `bateri ls`.
 - **A program pane can copy or cut files for another pane to paste, and paste what Finder copied.** The newest copy wins, wherever it was made; pasting is the same as dropping: a move on one machine for a cut, a copy otherwise.
 - **Dropping a program's files on a terminal pane types the path only if the file is on that terminal's machine.** A file from another machine is copied into the folder the shell is in, nothing is typed, and the transfer line says where it went. Every path you drop, from Finder or from a program, now has a space after it.
 

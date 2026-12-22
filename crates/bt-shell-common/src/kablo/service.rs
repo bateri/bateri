@@ -122,9 +122,9 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bt_core::{PaneUuid, RemoteTarget, StreamExit};
+use bt_core::{ChildPid, PaneUuid, RemoteTarget, StreamExit};
 use kablo_proto::v1::stream::Command;
-use kablo_proto::v1::{NewSession, Status, StatusRecord};
+use kablo_proto::v1::{NewSession, State, Status, StatusRecord};
 
 use super::hub::{Declined, HoldId, Hub, HubEvent};
 use super::install::{Installed, Root, Watch};
@@ -165,6 +165,9 @@ pub struct PaneInfo {
     /// starts in. The pane says it, never the holder: it is made by the app when the pane is, and
     /// it is no part of what the holder asks for.
     pub program: Option<Vec<String>>,
+    /// Nothing follows the program the pane is for (one a program on the server asked for
+    /// without `--keep-open`): the server does not keep its terminal to be started again.
+    pub program_only: bool,
     /// The pane has a dock to put the first connection's row in. A pane opened for a program
     /// reserves none: a person is not asked there, and nothing of it is shown.
     pub rows: bool,
@@ -1047,6 +1050,11 @@ struct Awaiting {
     end_asked: bool,
     /// The person chose an ordinary shell instead ([`Core::choose_ordinary`]).
     chosen: bool,
+    /// The server has what it kept of the terminal and could not start it again: why.
+    revive_failed: Option<String>,
+    /// The server answered that it does not have the terminal that was to be shown again, and the
+    /// ledger dropped its row then.
+    not_there: bool,
 }
 
 /// How long a refused account of this Mac stays refused: the next pane does not repeat a step
@@ -1916,6 +1924,7 @@ impl Service {
             }),
             hub: Hub::new(),
             conns: BTreeMap::new(),
+            pids: BTreeMap::new(),
             accounts: BTreeMap::new(),
             waiting: BTreeMap::new(),
             asking: BTreeMap::new(),
@@ -2417,6 +2426,31 @@ impl Service {
         size: Size,
         wait: Duration,
     ) -> Result<bt_core::Stream, Refusal> {
+        self.open_local_asked(pane, spec, size, wait, |_| ())
+    }
+
+    /// [`Service::open_local_wait`] for a pane that shows a shell: its terminal is kept to be
+    /// started again ([`LocalAsk::kept`]).
+    #[cfg(test)]
+    pub(crate) fn open_local_kept_wait(
+        &self,
+        pane: &PaneUuid,
+        spec: NewSession,
+        size: Size,
+        wait: Duration,
+    ) -> Result<bt_core::Stream, Refusal> {
+        self.open_local_asked(pane, spec, size, wait, LocalAsk::kept)
+    }
+
+    #[cfg(test)]
+    fn open_local_asked(
+        &self,
+        pane: &PaneUuid,
+        spec: NewSession,
+        size: Size,
+        wait: Duration,
+        asked: impl FnOnce(&mut LocalAsk),
+    ) -> Result<bt_core::Stream, Refusal> {
         let launch = bt_core::ChildLaunch {
             argv: vec!["/usr/bin/true".to_owned()],
             env: Vec::new(),
@@ -2428,8 +2462,9 @@ impl Service {
                 cell_height: 16,
             },
         };
-        let (stream, ask) = LocalAsk::new(pane, spec, size, launch, self.found_again(pane))
+        let (stream, mut ask) = LocalAsk::new(pane, spec, size, launch, self.found_again(pane))
             .map_err(|_| Refusal::plain())?;
+        asked(&mut ask);
         self.submit_local(ask);
         let until = Instant::now() + wait;
         loop {
@@ -2648,6 +2683,9 @@ struct Core {
     shared: Arc<Shared>,
     hub: Hub,
     conns: BTreeMap<HoldId, Conn>,
+    /// The process id each pane of this Mac was given, by its holder: a terminal started again
+    /// has a new one.
+    pids: BTreeMap<HoldId, ChildPid>,
     accounts: BTreeMap<String, Account>,
     /// A preparation waits for the holder to run a program.
     waiting: BTreeMap<HoldId, Sender<u8>>,
@@ -3165,7 +3203,7 @@ impl Core {
                 for (account, terminal) in self.terminals_of(&pane) {
                     self.say_to_terminal(&account, &terminal, |hub| {
                         if let Some(client) = hub.client_mut(&account) {
-                            client.forget_past(&terminal);
+                            client.forget_past(&terminal, false);
                         }
                     });
                 }
@@ -3473,6 +3511,12 @@ impl Core {
                 moved = true;
                 match event {
                     HubEvent::Wants { hold, open } => self.wants(hold, open),
+                    HubEvent::Unrevived {
+                        hold,
+                        terminal,
+                        why,
+                        size,
+                    } => self.shell_in_place(hold, &terminal, &why, size),
                     HubEvent::Collided {
                         hold,
                         account,
@@ -3500,6 +3544,7 @@ impl Core {
                         self.collisions.remove(&hold);
                         self.ordinaries.remove(&hold);
                         self.conns.remove(&hold);
+                        self.pids.remove(&hold);
                         self.panes.remove(&hold);
                         // This Mac was attached to the terminal until now, and what the server
                         // counted of who is attached has it in: not believed until the server
@@ -3530,7 +3575,20 @@ impl Core {
                                 self.found(&account, list);
                                 self.listed_for_surveys(&account, list);
                             }
-                            Event::Status(status) => self.told_by_itself(&account, status),
+                            Event::Status(status) => {
+                                self.told_by_itself(&account, status);
+                                self.started_again_has(&account, status);
+                            }
+                            Event::Attached {
+                                terminal,
+                                revived: true,
+                                ..
+                            } => self.started_again(&account, terminal),
+                            Event::Failed {
+                                terminal: Some(terminal),
+                                code: ErrorCode::REVIVE_FAILED,
+                                text,
+                            } => self.not_started_again(&account, terminal, text),
                             Event::Lost { cause } => {
                                 self.lost_for_surveys(&account);
                                 self.answer_pictures(&account, None, None);
@@ -3590,6 +3648,7 @@ impl Core {
                                 self.ending
                                     .retain(|e| !(e.account == account && e.terminal == terminal));
                                 self.finished(&account, &terminal);
+                                self.not_there(&account, &terminal);
                             }
                             Event::Created(status) => self.created(&account, &status, now),
                             Event::Ticket { ticket, from } => self.ticketed(&account, ticket, from),
@@ -5029,6 +5088,12 @@ impl Core {
         if let Some(tab) = &pane.tab {
             self.panes.insert(hold, tab.clone());
         }
+        // A pane that shows a shell has its terminal kept on the server, to be started again
+        // after the server's own restart.
+        if pane.program.is_none() && !pane.program_only {
+            let spec = kept_session(&self.shared, &pane);
+            self.hub.keep(hold, spec);
+        }
         if pane.program.is_some() {
             // Whatever refuses it from here on, the pane ends: it was made for the program.
             self.hub.for_a_program(hold);
@@ -5157,6 +5222,8 @@ impl Core {
                 terminal: None,
                 end_asked: false,
                 chosen: false,
+                revive_failed: None,
+                not_there: false,
             },
         );
         // Chosen before the request reached the loop (the service was not up).
@@ -5490,6 +5557,9 @@ impl Core {
         }
         let size = said.unwrap_or(awaiting.parts.size);
         let account = local::ACCOUNT;
+        if awaiting.parts.kept {
+            self.hub.keep(hold, kept_local(&awaiting.parts.spec));
+        }
         let terminal = match &resume {
             Some(terminal) => {
                 let silence = awaiting
@@ -5591,6 +5661,7 @@ impl Core {
             return;
         };
         let peer = Peer { uid: 0, pid: 0 };
+        self.pids.insert(hold, parts.pid.clone());
         self.carry_hold(
             hold,
             held,
@@ -5697,8 +5768,10 @@ impl Core {
             })
             .collect();
         for (hold, terminal) in waiting {
-            let status = list.iter().find(|status| status.id == terminal);
-            self.heard_of_found(hold, status);
+            // A list without the terminal says nothing of it ([`Core::heard_of_found`]).
+            if let Some(status) = list.iter().find(|status| status.id == terminal) {
+                self.heard_of_found(hold, status);
+            }
         }
         self.open_gates();
     }
@@ -5713,7 +5786,7 @@ impl Core {
             (awaiting.resumed.as_ref() == Some(&status.id)).then_some(*hold)
         });
         if let Some(hold) = hold {
-            self.heard_of_found(hold, Some(status));
+            self.heard_of_found(hold, status);
             self.open_gates();
         }
     }
@@ -5730,19 +5803,22 @@ impl Core {
     }
 
     /// What the server said of the terminal the pane `hold` waits to be shown again: its row in
-    /// the list (`None` for a list without one) or its own word. A terminal the server does not
-    /// have, or whose program ended while the bateri was away, is no terminal to show: the pane is
-    /// given a new one, as it is when the server's word of the end comes first (the ending is the
-    /// same either way, and the old terminal is marked to end, which tells the server it was
-    /// seen). One that names no process is no answer: kablo lists a terminal whose relay did not
-    /// answer it in time as broken, with nothing of its program, and the pane would be settled
-    /// with no pid and never know what runs in it. It waits for the terminal's own word, which
-    /// comes when its relay answers. Else the pane has the process id of its program.
-    fn heard_of_found(&mut self, hold: HoldId, status: Option<&Status>) {
-        let Some(status) = status.filter(|status| status.exit.is_none()) else {
+    /// the list or its own word. A list without a row says nothing: kablo reads the sockets first
+    /// and the sleeping terminals after, and one started again while it is read is in neither half
+    /// of the answer. A terminal the server does not have refuses the attach and the pane is
+    /// given a new one then ([`Core::resumed_gone`]). One whose program ended while the bateri was
+    /// away is no terminal to show either: the pane is given a new one, as it is when the server's
+    /// word of the end comes first (the ending is the same either way, and the old terminal is
+    /// marked to end, which tells the server it was seen). One that names no process is no
+    /// answer: kablo lists a terminal whose relay did not answer it in time as broken, with
+    /// nothing of its program, and the pane would be settled with no pid and never know what runs
+    /// in it. It waits for the terminal's own word, which comes when its relay answers. Else the
+    /// pane has the process id of its program.
+    fn heard_of_found(&mut self, hold: HoldId, status: &Status) {
+        if status.exit.is_some() {
             self.resumed_gone(hold);
             return;
-        };
+        }
         if status.pid == 0 {
             return;
         }
@@ -5760,11 +5836,109 @@ impl Core {
         awaiting.parts.pid.set(status.pid);
     }
 
-    /// The terminal a pane was to be shown again is not there (the server does not list it, or
-    /// refused it): it is marked to end, and the pane is given a new one on the stream it has,
-    /// as if it had asked for none — with what the earlier run left above it, if the pane has it
-    /// ([`bt_core::Stream::silence`]). A program's pane is given none: it goes with the terminal
-    /// ([`Core::program_gone`]).
+    /// A terminal that slept was started again: its program is a new one, so what was known of it
+    /// is old. The server is asked what it is now (the roster and the pane's process id), and a
+    /// view its program had open is gone with the program.
+    fn started_again(&mut self, account: &str, terminal: &SessionId) {
+        if let Some(client) = self.hub.client_mut(account) {
+            client.status(terminal);
+        }
+        if local::is_account(account) {
+            self.views.remove(terminal);
+            self.shared.ledger.set_view(account, terminal, false, None);
+        }
+    }
+
+    /// The process id of a terminal of this Mac that a pane shows and no longer waits for: a
+    /// terminal that was started again has a new one.
+    fn started_again_has(&mut self, account: &str, status: &Status) {
+        if !local::is_account(account) || status.state != State::RUNNING || status.pid == 0 {
+            return;
+        }
+        let Some(hold) = self.hub.hold_of(account, &status.id) else {
+            return;
+        };
+        if self.awaiting.get(&hold).is_some() {
+            return;
+        }
+        if let Some(pid) = self.pids.get(&hold)
+            && pid.get() != Some(status.pid)
+        {
+            pid.set(status.pid);
+        }
+    }
+
+    /// The server has no terminal of this name: the pane that waits to be shown it again knows
+    /// that there is nothing left of it to mark to end ([`Core::resumed_gone`]).
+    fn not_there(&mut self, account: &str, terminal: &SessionId) {
+        if !local::is_account(account) {
+            return;
+        }
+        for awaiting in self.awaiting.values_mut() {
+            if awaiting.resumed.as_ref() == Some(terminal) {
+                awaiting.not_there = true;
+            }
+        }
+    }
+
+    /// The server could not start the terminal of a pane of this Mac again: the pane that waits
+    /// for it is given a new one, and says why ([`Core::resumed_gone`]).
+    fn not_started_again(&mut self, account: &str, terminal: &SessionId, why: &str) {
+        if !local::is_account(account) {
+            return;
+        }
+        for awaiting in self.awaiting.values_mut() {
+            if awaiting.resumed.as_ref() == Some(terminal) {
+                awaiting.revive_failed = Some(why.to_owned());
+            }
+        }
+    }
+
+    /// kablo could not start again the terminal the pane `hold` had been shown (its kablo died
+    /// under a running bateri): the pane keeps its stream and is given a new shell on it, under
+    /// the line that says why, and what was kept of the terminal stays ([`Ledger::unbind`]). A
+    /// pane still waiting for it is given one as at a launch ([`Core::resumed_gone`]).
+    fn shell_in_place(&mut self, hold: HoldId, terminal: &SessionId, why: &str, size: Size) {
+        if let Some(awaiting) = self.awaiting.get_mut(&hold)
+            && awaiting.resumed.as_ref() == Some(terminal)
+        {
+            awaiting.revive_failed = Some(why.to_owned());
+            return self.resumed_gone(hold);
+        }
+        self.shared.ledger.unbind(local::ACCOUNT, terminal);
+        self.views.remove(terminal);
+        self.hub.show(hold, &not_revived_line(why));
+        let (Some(pane), Some(spec), Ok(name)) = (
+            self.panes.get(&hold).cloned(),
+            self.hub.kept_of(hold),
+            crate::hold::new_terminal_name(),
+        ) else {
+            return;
+        };
+        if self
+            .hub
+            .start_raw(hold, local::ACCOUNT, name.clone(), spec, size)
+            .is_err()
+        {
+            return;
+        }
+        self.shared.ledger.shown(local::ACCOUNT, &name, Some(&pane));
+        if let Some(conn) = self.conns.get_mut(&hold) {
+            conn.waits_for_input = true;
+            conn.throttle.0.shut();
+        }
+        // The pane's process id is the new program's ([`Core::started_again_has`]).
+        if let Some(client) = self.hub.client_mut(local::ACCOUNT) {
+            client.status(&name);
+        }
+        self.refresh = true;
+    }
+
+    /// The terminal a pane was to be shown again is not there (the server refused it, or its
+    /// program ended): it is marked to end if the server still has it, and the pane is given a
+    /// new one on the stream it has, as if it had asked for none — with what the earlier run left
+    /// above it, if the pane has it ([`bt_core::Stream::silence`]). A program's pane is given
+    /// none: it goes with the terminal ([`Core::program_gone`]).
     fn resumed_gone(&mut self, hold: HoldId) {
         let Some(awaiting) = self.awaiting.get_mut(&hold) else {
             return;
@@ -5777,13 +5951,24 @@ impl Core {
         if let Some(silence) = &awaiting.parts.silence {
             silence.close();
         }
-        self.shared.ledger.end(local::ACCOUNT, &terminal);
+        // One that could not be started again is kept, and is no pane's until it is shown again:
+        // nothing that went wrong deletes it.
+        let why = awaiting.revive_failed.take();
+        let awaiting_not_there = std::mem::take(&mut awaiting.not_there);
+        match &why {
+            Some(_) => self.shared.ledger.unbind(local::ACCOUNT, &terminal),
+            None if awaiting_not_there => {}
+            None => self.shared.ledger.end(local::ACCOUNT, &terminal),
+        }
         // What the ledger had of a view in it is not the new terminal's.
         self.views.remove(&terminal);
         if goes {
             return self.program_gone(hold);
         }
         self.hub.let_go_raw(hold);
+        if let Some(why) = why {
+            self.hub.show(hold, &not_revived_line(&why));
+        }
         if let Some(conn) = self.conns.get_mut(&hold) {
             conn.waits_for_input = true;
             conn.throttle.0.shut();
@@ -6265,6 +6450,27 @@ fn new_session(shared: &Shared, pane: &PaneInfo) -> NewSession {
     spec
 }
 
+/// How a server's shell terminal is to be started again: the request of a new one without the
+/// directory, which the server knows better than the pane did when it was born (the bootstrap
+/// would go back to the one it names).
+fn kept_session(shared: &Shared, pane: &PaneInfo) -> NewSession {
+    new_session(
+        shared,
+        &PaneInfo {
+            directory: None,
+            ..pane.clone()
+        },
+    )
+}
+
+/// The same for a pane of this Mac: its own request, without the directory it was born in.
+fn kept_local(spec: &NewSession) -> NewSession {
+    let mut spec = spec.clone();
+    spec.cwd = None;
+    spec.env.retain(|(name, _)| name != b"PWD");
+    spec
+}
+
 /// The request for a terminal that runs `program` in `directory` (the server's home when there is
 /// none): the words as the command, and the terminal's questions kept for the pane that asked
 /// for it ([`crate::open_with::CLIENT_WAIT_MS`]): the program asks the moment it starts, before
@@ -6301,6 +6507,14 @@ fn forget_gone(
         census: None,
         ..installed
     }
+}
+
+/// The dim line a pane is told in when the terminal it was to show could not be started again:
+/// a new shell follows it.
+fn not_revived_line(why: &str) -> Vec<u8> {
+    let why: String = why.chars().filter(|c| !c.is_control()).collect();
+    format!("\x1b[2mbateri: the saved terminal could not be started again ({why})\x1b[22m\r\n")
+        .into_bytes()
 }
 
 /// The slow steps of a first terminal, on a thread of its own: whether the server may be set up

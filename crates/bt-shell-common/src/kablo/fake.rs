@@ -20,7 +20,7 @@
 //! client.push(..)        ◄── Bridge::take_output (the bridge's bytes)
 //! ```
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use kablo_proto::hello::{Protocol, negotiate};
 use kablo_proto::v1::stream::{self, Command, FailCode, Incoming, IncomingDecoder, MAX_DATA, Side};
@@ -97,10 +97,16 @@ pub struct Session {
     views: Vec<(u64, Option<View>)>,
     /// The `attach`es to refuse with `UNAVAILABLE` before serving one.
     unavailable: u32,
+    /// It cannot be started again ([`Bridge::fails_to_revive`]).
+    unrevivable: bool,
     /// `terminate` was asked (`Some(force)`).
     terminated: Option<bool>,
     /// How many times a client asked the terminal to forget its past.
     forgotten: u32,
+    /// Whether the last of those left what is kept of it on disk alone.
+    forgot_memory_only: Option<bool>,
+    /// What the client last said the terminal is started again with.
+    kept: Option<NewSession>,
     /// Every time a client asked the terminal to drop the input its program had not read: how
     /// many bytes the client had typed by then.
     input_dropped: Vec<usize>,
@@ -135,8 +141,11 @@ impl Session {
             typed: Vec::new(),
             views: Vec::new(),
             unavailable: 0,
+            unrevivable: false,
             terminated: None,
             forgotten: 0,
+            forgot_memory_only: None,
+            kept: None,
             input_dropped: Vec::new(),
             pictures_read: 0,
             argv: Vec::new(),
@@ -244,6 +253,8 @@ pub struct Bridge {
     /// The terminals whose relay does not answer ([`Bridge::unanswering`]), with how many requests
     /// for their status wait.
     unanswering: BTreeMap<SessionId, u32>,
+    /// The terminals the list says nothing of ([`Bridge::unlisted`]).
+    unlisted: BTreeSet<SessionId>,
     /// The server answers a request for one terminal's status only when told to
     /// ([`Bridge::hold_statuses`]): the terminals asked about, in order.
     statuses_held: Option<Vec<SessionId>>,
@@ -287,6 +298,7 @@ impl Bridge {
             created_held: None,
             lists_held: None,
             unanswering: BTreeMap::new(),
+            unlisted: BTreeSet::new(),
             statuses_held: None,
             held: VecDeque::new(),
             connections: 0,
@@ -364,6 +376,13 @@ impl Bridge {
         }
     }
 
+    /// The list says nothing of `id` from now on, though it is there: kablo reads its sockets
+    /// before its sleeping terminals, and one that is started again in between is in neither
+    /// half of the answer.
+    pub fn unlisted(&mut self, id: &SessionId) {
+        self.unlisted.insert(id.clone());
+    }
+
     /// How many requests for the status of `id` wait for its relay ([`Bridge::unanswering`]).
     pub fn unanswered(&self, id: &SessionId) -> u32 {
         self.unanswering.get(id).copied().unwrap_or(0)
@@ -373,6 +392,7 @@ impl Bridge {
         let all: Vec<Status> = self
             .sessions
             .keys()
+            .filter(|id| !self.unlisted.contains(id))
             .filter_map(|id| {
                 if self.unanswering.contains_key(id) {
                     let mut broken = Status::new(id.clone());
@@ -590,6 +610,14 @@ impl Bridge {
     pub fn refuse_attaches(&mut self, id: &SessionId, n: u32) {
         if let Some(session) = self.sessions.get_mut(id) {
             session.unavailable = n;
+        }
+    }
+
+    /// An attach that asks for `id` to be started again is answered that it cannot be, from now
+    /// on: it sleeps and its program does not run.
+    pub fn fails_to_revive(&mut self, id: &SessionId) {
+        if let Some(session) = self.sessions.get_mut(id) {
+            session.unrevivable = true;
         }
     }
 
@@ -866,6 +894,16 @@ impl Bridge {
     /// How many times the terminal was asked to forget its past.
     pub fn forgotten(&self, id: &SessionId) -> u32 {
         self.sessions.get(id).map_or(0, |s| s.forgotten)
+    }
+
+    /// Whether the last forgetting of `id` left what is kept of it on disk alone.
+    pub fn forgot_memory_only(&self, id: &SessionId) -> Option<bool> {
+        self.sessions.get(id).and_then(|s| s.forgot_memory_only)
+    }
+
+    /// What the client last said `id` is started again with.
+    pub fn kept(&self, id: &SessionId) -> Option<&NewSession> {
+        self.sessions.get(id).and_then(|s| s.kept.as_ref())
     }
 
     /// How many times a connection that is not attached read the terminal's screen as a picture.
@@ -1172,6 +1210,11 @@ impl Bridge {
     fn about(&mut self, id: SessionId, message: Message) {
         match message {
             Message::Attach { offset, view } => self.attach(id, offset, view),
+            Message::Keep(spec) => {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    session.kept = Some(spec);
+                }
+            }
             Message::Detach => {
                 if let Some(session) = self.sessions.get_mut(&id) {
                     session.attached = false;
@@ -1247,13 +1290,14 @@ impl Bridge {
                 }
             }
             // The past goes: the journal and, with it, the offsets before the present.
-            Message::Forget { .. } => {
+            Message::Forget { memory_only } => {
                 let attached = self.sessions.get(&id).is_some_and(|s| s.attached);
                 if attached {
                     if let Some(session) = self.sessions.get_mut(&id) {
                         session.retained_from = session.end();
                         session.journal.clear();
                         session.forgotten += 1;
+                        session.forgot_memory_only = Some(memory_only);
                     }
                 } else {
                     self.error(Some(&id), ErrorCode::NOT_ATTACHED, "not attached");
@@ -1280,6 +1324,10 @@ impl Bridge {
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
+        if session.unrevivable && view.as_ref().is_some_and(|view| view.revive) {
+            self.error(Some(&id), ErrorCode::REVIVE_FAILED, "no such program");
+            return;
+        }
         session.views.push((offset, view));
         if session.unavailable > 0 {
             session.unavailable -= 1;

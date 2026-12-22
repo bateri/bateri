@@ -3851,6 +3851,15 @@ fn a_restarted_bateri_shows_the_terminal_the_one_before_made() {
     let terminal = first.terminals(1).remove(0);
     world.bridge().write(&terminal, b"abc");
     until("shown", || holder.shown.bytes() == b"abc");
+    // The server is told how to start it again, without a directory: it knows its own.
+    let kept_and_revived = |terminal: &SessionId| {
+        let bridge = world.bridge();
+        let spec = bridge.kept(terminal).expect("told how to keep it");
+        assert!(spec.cwd.is_none() && !spec.argv.is_empty(), "{spec:?}");
+        let (_, view) = bridge.attaches(terminal).pop().expect("an attach");
+        assert!(view.expect("a view").revive, "one that sleeps is started");
+    };
+    kept_and_revived(&terminal);
 
     // Written down from the request: the account with the way to reach it, the terminal
     // with the pane.
@@ -3885,6 +3894,8 @@ fn a_restarted_bateri_shows_the_terminal_the_one_before_made() {
     until("shown again, from where it was", || {
         again.shown.bytes() == b"def"
     });
+    // Told and asked again, and it is the one terminal: no second one was made.
+    kept_and_revived(&terminal);
     assert_eq!(
         world.log()[before..],
         ["pane", "refresh", "carry"],
@@ -7304,6 +7315,8 @@ fn a_pane_that_is_let_go_of_still_types_sizes_and_asks_of_its_terminal() {
     // Clearing its history, and what its program left unread.
     rig.service.forget_past(&pane);
     until("the past forgotten", || world.bridge().forgotten(&id) == 1);
+    // What the person cleared goes from what is kept on disk too.
+    assert_eq!(world.bridge().forgot_memory_only(&id), Some(false));
     let_go_of_again(&rig, &id);
     stuck.ops.drop_input(false);
     until("the input dropped", || {
@@ -7865,6 +7878,8 @@ fn after_a_launch_that_did_not_settle_a_pane_is_shown_a_picture_that_is_all_past
     until("the past forgotten", || {
         back.world.bridge().forgotten(&id) == 1
     });
+    // Only the running terminal's: what is kept of it on disk stays.
+    assert_eq!(back.world.bridge().forgot_memory_only(&id), Some(true));
     drop(mac);
     second.stop();
 
@@ -7920,6 +7935,65 @@ fn a_terminal_the_server_does_not_have_is_made_again_for_the_pane_and_the_old_on
         !ledger.terminals_of(local::ACCOUNT).contains(&lost)
     });
     assert!(!ledger.ending(local::ACCOUNT).contains(&lost));
+}
+
+/// A list without a terminal is no word that it is gone: kablo reads its sockets before its
+/// sleeping terminals, so one started again as the list is read is in neither half. The pane has
+/// its terminal all the same, and the ledger keeps it as it was.
+#[test]
+fn a_list_without_a_terminal_that_is_there_does_not_end_it() {
+    let back = Comeback::leaves("local-back-unlisted", b"x\r\n");
+    back.world.bridge().unlisted(&back.terminal);
+    let second = back.arrives();
+    let stream = second
+        .open_local_wait(&back.pane, a_shell(), MAC, Duration::from_secs(15))
+        .expect("a terminal");
+    assert_eq!(
+        back.ledger.local_terminal_of(&back.pane),
+        Some(back.terminal.clone())
+    );
+    assert!(!back.ledger.ending(local::ACCOUNT).contains(&back.terminal));
+    drop(stream);
+    second.stop();
+}
+
+/// kablo dies under a running bateri and the program cannot be started again: the pane keeps its
+/// stream and is given a new shell on it, under a line that says why, and the terminal it was
+/// showing keeps its row, for a later launch to try.
+#[test]
+fn a_shown_terminal_that_cannot_be_started_again_leaves_the_pane_a_new_shell() {
+    let ledger = Arc::new(Ledger::memory());
+    let world = Fake::new(Bridge::new(Age::Current));
+    let rig = Rig::kept("local-unrevived", world.clone(), ledger.clone(), END_GRACE);
+    let pane = a_pane();
+    let mut mac = Pane::of(
+        rig.service
+            .open_local_kept_wait(&pane, a_shell(), MAC, Duration::from_secs(15))
+            .expect("a terminal"),
+    );
+    let first = ledger.terminals_of(local::ACCOUNT).remove(0);
+    world.bridge().write(&first, b"x\r\n");
+    mac.reads(b"x\r\n");
+
+    world.bridge().fails_to_revive(&first);
+    world.break_connection();
+    mac.reads(b"could not be started again (no such program)");
+    until("the pane's new terminal", || {
+        ledger
+            .local_terminal_of(&pane)
+            .is_some_and(|terminal| terminal != first)
+    });
+    let second = ledger.local_terminal_of(&pane).expect("a terminal");
+    world.bridge().write(&second, b"back\r\n");
+    mac.reads(b"back\r\n");
+    mac.master.write_all(b"ls\r").expect("typed");
+    until("what is typed reaching the new terminal", || {
+        world.bridge().typed(&second) == b"ls\r"
+    });
+    assert!(ledger.terminals_of(local::ACCOUNT).contains(&first));
+    assert!(!ledger.ending(local::ACCOUNT).contains(&first));
+    assert!(rig.service.unshown_local(&[]).iter().all(|id| *id != first));
+    rig.service.stop();
 }
 
 #[test]

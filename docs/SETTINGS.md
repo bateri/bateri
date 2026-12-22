@@ -1187,7 +1187,7 @@ same processes again with their screens. Nothing is asked.
   “npm” keep running in the background…"); clicking it opens bateri, which
   brings them back. The permission to notify is asked at the first such quit;
   without it there is no reminder. There is no notification when the Mac logs
-  out or restarts — the programs end with it.
+  out or restarts.
 - **Quit and End Programs** (⌥⌘Q; hold ⌥ in the bateri menu) is the other
   quit: it ends every terminal of this bateri with its history and forgets the
   windows, so the next launch opens one empty window. It always asks, whatever
@@ -1200,10 +1200,16 @@ same processes again with their screens. Nothing is asked.
 - Closing a pane, a tab or a window (⌘W, the red button) and typing `exit` end
   the programs — except a program on a server that you answer *Leave Running*
   to, and a terminal on a server that another of your Macs took.
-- **Restarting the Mac or logging out** ends the programs: the windows come
-  back with their history and new shells. After a crash kept programs come back
-  with their screens, their history and the blocks of their commands as they
-  were; after a power cut the windows come back with new shells.
+- **Restarting the Mac or logging out** ends the programs; their terminals are
+  kept. The next bateri shows the same windows, and each pane starts its shell
+  again: in the directory the old one was in, with the screen and history it
+  showed above the new prompt and the success/error marks of finished
+  commands. Programs that were running are not started again, and neither is a
+  full-screen program's screen, a picture or a line you were typing. A power
+  cut comes back the same way but can lose the last seconds. After a crash of
+  bateri alone nothing ends: kept programs come back as they were.
+- **A terminal that cannot be started again** says why in a dim line; its pane
+  gets a new shell, and what was kept of the old one stays on disk.
 - **A pane in ssh whose terminal did not survive** (the terminal ended while
   bateri was closed, or kablo could not be had for the tab) comes back with a
   local shell in its old local directory, and the connection's line (such as
@@ -1218,12 +1224,19 @@ same processes again with their screens. Nothing is asked.
   proceed).
 - The saved state is under
   `~/Library/Application Support/bateri/session/dev.bateri.bateri/` (the
-  directory is yours only, the files are `0600`). The history is written there
-  on a clean quit as **plain text** — including a token or a password printed
-  on screen — and is deleted as soon as it is read at launch; the directory is
-  in a place Time Machine backs up, so a copy backed up while bateri was closed
-  stays there. The layout is also kept up to date while bateri runs, without
-  the history.
+  directory is yours only, the files are `0600`). It holds the layout and no
+  history, and is kept up to date while bateri runs.
+- **What is kept of each terminal** is written by kablo under
+  `~/.local/share/bateri/kept/` (for a terminal on a server, in your home
+  there), readable by you only: how its shell was started (with the
+  environment variables bateri added), its directory, and its screen and
+  history as **plain text** with colors — including a token or a password
+  printed on screen. It is written a few seconds after output, and Time Machine
+  backs it up with the rest of your home. A terminal takes at most 8 MiB and
+  `scrollback` lines; all of them together are kept to about 64 MiB. It is
+  removed when the terminal ends (⌘W, `exit`, Quit and End Programs), and
+  thirty days after its last write if it is never started again. Clearing
+  (⌘K, ⌥⌘K) clears it too.
 - If two copies of bateri are open at the same time, only the first one saves
   and restores.
 - Holding **⇧** while bateri opens skips all of this: one empty window opens
@@ -1233,7 +1246,8 @@ same processes again with their screens. Nothing is asked.
 - If a launch crashes while it brings terminals back, hold ⇧ at the next one to
   get one empty window; the terminals are left as they are for a later launch.
 - If bateri is not opened again, kept programs run until they finish, or until
-  you log out or restart the Mac. While bateri is closed their output is still
+  you log out or restart the Mac (what is kept of their terminals then waits as
+  above). While bateri is closed their output is still
   read, so a server that logs does not stall — a program that prints without
   end keeps using the CPU, and past a limit the oldest output is dropped (the
   screen then comes back from the terminal's own picture of it, with
@@ -2681,7 +2695,9 @@ such a terminal shows it again, wherever it was kept: the pane connects the
 way a lost connection is mended (a key, an agent or a saved password logs in by
 itself, otherwise the line says `Needs your password · ⏎ log in`). A pane whose
 terminal was ended, or is gone from the server, comes back as a shell with the
-`ssh` line ready and a dim line saying so. bateri remembers which terminals it
+`ssh` line ready and a dim line saying so. A terminal on a server that
+restarted is started again there, with its history, as one on this Mac is.
+bateri remembers which terminals it
 keeps, and where, in `~/Library/Application Support/bateri/session/` beside the
 saved windows; nothing secret is in it (no password, no key).
 

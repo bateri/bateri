@@ -210,6 +210,7 @@ fn a_new_terminal_is_made_attached_and_its_bytes_come_in_order() {
         offset: 0,
         truncated: false,
         answered: 0,
+        revived: false,
     }));
 
     rig.bridge.write(&terminal, b"hello ");
@@ -336,6 +337,7 @@ fn bytes_the_journal_dropped_come_as_a_picture_and_the_stream_goes_on_from_it() 
         offset: 12,
         truncated: true,
         answered: 0,
+        revived: false,
     }));
     // In two pieces: reset before the first, and the last says where the stream resumes.
     let pieces = pictures(&events);
@@ -373,6 +375,7 @@ fn a_question_already_answered_is_shown_as_a_picture_not_replayed() {
         offset: 6,
         truncated: true,
         answered: 6,
+        revived: false,
     }));
     assert_eq!(picture_bytes(&events), Bridge::picture_of(6));
     assert!(
@@ -665,6 +668,7 @@ fn a_previous_relay_is_served_the_same_way() {
         offset: 12,
         truncated: true,
         answered: 0,
+        revived: false,
     }));
     assert!(pictures(&events).is_empty());
     assert_eq!(rig.client.offset_of(&terminal), Some(16));

@@ -821,6 +821,21 @@ fn the_terminals_of_this_mac_no_pane_shows_are_the_live_ones_without_a_shown_pan
     );
 }
 
+/// One this process could not start again is no pane's and is not offered to it again — a tab for
+/// it would only fail once more — while the next bateri, which reads the file, tries it.
+#[test]
+fn a_terminal_that_could_not_be_started_is_left_for_the_next_launch() {
+    let dir = crate::settings::TempRoot::new("ledger-unstarted");
+    let path = dir.0.join("kablo");
+    let ledger = Ledger::open(path.clone());
+    ledger.remember(&local::host(), &installed());
+    ledger.shown(local::ACCOUNT, &id("p1"), Some(&pane()));
+    ledger.unbind(local::ACCOUNT, &id("p1"));
+
+    assert!(ledger.unshown_local(&[]).is_empty());
+    assert_eq!(Ledger::open(path).unshown_local(&[]), vec![id("p1")]);
+}
+
 /// A pane that did not come back hands what it carried to the tab its terminal of this Mac comes
 /// back in: that terminal and the server's one its pipe shows, written to the file, and nothing of
 /// another pane's.

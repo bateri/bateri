@@ -1119,6 +1119,7 @@ mod tests {
             place: None,
             activity: None,
             running: false,
+            sleeping: false,
             by: None,
         }
     }

@@ -114,6 +114,14 @@ pub enum HubEvent {
         /// who has the terminal (this Mac was among those attached a moment ago).
         showed: Option<(String, SessionId)>,
     },
+    /// kablo could not start again the terminal a kept pane had been shown (it died under a
+    /// running bateri): the pane keeps its stream, for the owner to start it another in.
+    Unrevived {
+        hold: HoldId,
+        terminal: SessionId,
+        why: String,
+        size: Size,
+    },
     /// The terminal the application numbered for a holder (`t7`) is there already — one a person
     /// made by hand with that name — and the holder was not shown anything: its request is
     /// waiting again, and the owner starts it under the next number ([`Hub::start`] with `spec`).
@@ -215,6 +223,10 @@ struct Hold {
     /// The server is asked to forget the terminal's past once it has attached it: a raw holder
     /// shown again without its past ([`Hub::resume_raw`]).
     forget_past: bool,
+    /// How the terminal the holder shows is to be started again if it sleeps ([`Hub::keep`]):
+    /// the holder is a pane that shows a shell. `None`: it is not kept, and one that sleeps is
+    /// one that is not there.
+    keep: Option<NewSession>,
     /// How many bytes were put in `out` since the holder was made, a raw holder's: the position
     /// of the next in its stream.
     fed: u64,
@@ -240,6 +252,7 @@ impl Hold {
             finished: false,
             silence: None,
             forget_past: false,
+            keep: None,
             fed: 0,
             program: false,
         }
@@ -427,6 +440,7 @@ impl Hub {
                 offset,
                 truncated,
                 answered,
+                revived,
             } => {
                 let mut forget = false;
                 if let Some(hold) = hold_of(self, terminal)
@@ -448,6 +462,11 @@ impl Hub {
                     // complete before it starts; with a picture coming, the picture is the
                     // past and what follows it is judged by the picture's end.
                     if let Some(silence) = entry.silence.clone() {
+                        // The past of a terminal that was started again is a history, not the
+                        // screen of a program that runs: what was held back for a new shell goes.
+                        if *revived {
+                            silence.revived();
+                        }
                         binding.answered = Some(*answered);
                         if !truncated && !asked && *answered <= *offset {
                             silence.close();
@@ -458,9 +477,14 @@ impl Hub {
                 // Attached now, so the request reaches the terminal: the picture it is given was
                 // made of the screen, which forgetting leaves.
                 if forget && let Some(client) = self.clients.get_mut(account) {
-                    client.forget_past(terminal);
+                    // Only what the server holds in memory: what is kept on disk is not given
+                    // up for a launch that went wrong once.
+                    client.forget_past(terminal, true);
                 }
-                return;
+                // One that was started again is the owner's to know of: its program is new.
+                if !*revived {
+                    return;
+                }
             }
             Event::Created(status) => {
                 if let Some(hold) = hold_of(self, &status.id)
@@ -530,7 +554,27 @@ impl Hub {
                         return;
                     }
                     self.release(hold, false);
-                    if let Some(hold) = self.holds.get_mut(&hold) {
+                    let size = self
+                        .clients
+                        .get(account)
+                        .and_then(|client| client.size_of(terminal));
+                    // A kept pane that was shown its terminal is not ended for one kablo cannot
+                    // start again: the owner gives it another on the same stream.
+                    if shown
+                        && *code == ErrorCode::REVIVE_FAILED
+                        && self
+                            .holds
+                            .get(&hold)
+                            .is_some_and(|h| h.raw && h.keep.is_some())
+                        && let Some(size) = size
+                    {
+                        self.events.push_back(HubEvent::Unrevived {
+                            hold,
+                            terminal: terminal.clone(),
+                            why: text.clone(),
+                            size,
+                        });
+                    } else if let Some(hold) = self.holds.get_mut(&hold) {
                         if shown {
                             // A terminal asked for again that the server no longer has
                             // (it ended while bateri was closed) is a line the user reads
@@ -538,6 +582,10 @@ impl Hub {
                             let note = if *code == ErrorCode::UNKNOWN_SESSION {
                                 "bateri: the terminal that ran here is no longer on the server"
                                     .to_owned()
+                            } else if *code == ErrorCode::REVIVE_FAILED {
+                                format!(
+                                    "bateri: the saved terminal could not be started again: {text}"
+                                )
                             } else {
                                 format!("bateri: {text}")
                             };
@@ -986,8 +1034,14 @@ impl Hub {
             renumber = Some((spec.clone(), open.clone()));
             open.terminal = name;
         }
+        let attach = kept(
+            client,
+            &open.terminal,
+            self.holds.get(&hold),
+            Attach::new(open.size),
+        );
         if client
-            .new_terminal(open.terminal.clone(), spec, Attach::new(open.size))
+            .new_terminal(open.terminal.clone(), spec, attach)
             .is_err()
         {
             open.terminal = asked;
@@ -998,6 +1052,33 @@ impl Hub {
             entry.renumber = renumber;
         }
         Ok(())
+    }
+
+    /// The holder is a pane that shows a shell: the server keeps its terminal, to be started again
+    /// as `spec` says after the server's own restart ([`Client::keep`]), and the terminal is
+    /// attached so that one that sleeps is started ([`Attach::revive`]). Said before the holder
+    /// is bound; it stays for every terminal the holder is given.
+    pub fn keep(&mut self, hold: HoldId, spec: NewSession) {
+        if let Some(entry) = self.holds.get_mut(&hold) {
+            entry.keep = Some(spec);
+        }
+    }
+
+    /// How the terminal a holder shows is to be started again ([`Hub::keep`]).
+    pub fn kept_of(&self, hold: HoldId) -> Option<NewSession> {
+        self.holds.get(&hold).and_then(|entry| entry.keep.clone())
+    }
+
+    /// Writes `bytes` into the stream of a raw holder, in front of what its terminal writes from
+    /// here on: a line of the application's own.
+    pub fn show(&mut self, hold: HoldId, bytes: &[u8]) {
+        if let Some(entry) = self.holds.get_mut(&hold)
+            && entry.raw
+            && !entry.finished
+        {
+            entry.out.extend_from_slice(bytes);
+            entry.fed += bytes.len() as u64;
+        }
     }
 
     /// Starts a terminal of `account` named `terminal` for a raw holder, which is bound to it at
@@ -1021,10 +1102,13 @@ impl Hub {
         let Some(client) = self.clients.get_mut(account) else {
             return Err(Declined::NoClient);
         };
-        if client
-            .new_terminal(terminal.clone(), spec, Attach::new(size).every_byte())
-            .is_err()
-        {
+        let attach = kept(
+            client,
+            &terminal,
+            self.holds.get(&hold),
+            Attach::new(size).every_byte(),
+        );
+        if client.new_terminal(terminal.clone(), spec, attach).is_err() {
             return Err(Declined::Refused);
         }
         self.bind(hold, account, terminal, 0, false, false);
@@ -1066,6 +1150,7 @@ impl Hub {
         } else {
             Attach::new(size).from_now().with_picture().every_byte()
         };
+        let attach = kept(client, &terminal, self.holds.get(&hold), attach);
         client.attach(terminal.clone(), attach);
         if let Some(entry) = self.holds.get_mut(&hold) {
             entry.silence = Some(silence);
@@ -1142,6 +1227,7 @@ impl Hub {
             Some(offset) => Attach::new(open.size).from(offset).checking(),
             None => Attach::new(open.size).from_now().with_picture(),
         };
+        let attach = kept(client, &open.terminal, self.holds.get(&hold), attach);
         client.attach(
             open.terminal.clone(),
             if take { attach.taking() } else { attach },
@@ -1488,6 +1574,16 @@ impl Hub {
     pub fn next_event(&mut self) -> Option<HubEvent> {
         self.events.pop_front()
     }
+}
+
+/// `attach` for the terminal `terminal` of the holder `hold`: one that is kept ([`Hub::keep`])
+/// is said to the server with it and started again if it sleeps.
+fn kept(client: &mut Client, terminal: &SessionId, hold: Option<&Hold>, attach: Attach) -> Attach {
+    let Some(spec) = hold.and_then(|hold| hold.keep.clone()) else {
+        return attach;
+    };
+    client.keep(terminal, spec);
+    attach.reviving()
 }
 
 #[cfg(test)]

@@ -3,7 +3,8 @@
 //!
 //! **The model** is what comes back after a quit: windows (frame, selected tab,
 //! key, the side column's width, its tab groups), tabs (the split tree's shape, focus, zoom) and panes (the persistent `PaneUuid`, the local
-//! directory, the point-size step, the remote target's line, whether a history file was written).
+//! directory, the point-size step, the remote target's line). What was on a pane's screen is not
+//! here: the program that keeps the terminals has it.
 //! The tree's leaves are **indices** into the tab's pane list ([`Shape`]): the in-process `u64`
 //! pane identity means nothing in the next process, so it never reaches the disk —
 //! [`Shape::from_tree`] turns identities into indices when saving, [`Shape::to_tree`] indices into
@@ -61,24 +62,22 @@
 //!
 //! **The directory** is given by the caller ([`directory`] names the production
 //! one), created `0700`, its files `0600`. A [`Lock`] owns it: a second instance of the same
-//! bundle neither reads nor writes. [`save`] writes the histories first and the layout **last**,
-//! each through a temporary name and a `rename` — the layout's rename is the commit, so a save cut
-//! halfway leaves the previous layout readable. [`take`] reads the layout and leaves it where it
-//! is until the launch settles and writes its own ([`save_layout`]): a launch that crashes is read
-//! again by the next one, which is how that one shows the terminals kablo keeps again; [`history`]
-//! reads and deletes one pane's history; [`clear`] removes everything.
-//! Histories no layout names, and leftover temporaries, are swept — the palette's Recent
-//! ([`read_recent`], [`write_recent`]) is application state that lives in the
-//! directory without being part of the layout, so the sweep and the layout's clears leave it.
-//! [`save_layout`] writes the
-//! layout alone, without histories, while bateri runs — the way back after a crash that
-//! left no saved session.
+//! bundle neither reads nor writes. [`save`] writes the layout through a temporary name and a
+//! `rename` — the rename is the commit, so a save cut halfway leaves the previous layout
+//! readable. [`take`] reads the layout and leaves it where it is until the launch settles and
+//! writes its own ([`save_layout`]): a launch that crashes is read again by the next one, which is
+//! how that one shows the terminals kablo keeps again; [`clear`] removes everything.
+//! What no layout names and leftover temporaries are swept (an earlier bateri's history files
+//! among them) — the palette's Recent ([`read_recent`], [`write_recent`]) is application state
+//! that lives in the directory without being part of the layout, so the sweep and the layout's
+//! clears leave it. [`save_layout`] writes the layout alone and sweeps nothing, while bateri runs
+//! — the way back after a crash that left no saved session.
 //!
 //! **The attempt marker** ([`begin_launch`], [`attempt_mode`]) counts the launches that read the
 //! session and never settled — a restore that crashes the launch would otherwise crash every
 //! launch after it, since the layout stays. The second attempt reads what went through a parser
-//! in the launch before again from nothing — no history, and the terminals kablo keeps come back
-//! with a picture of their screen, their past forgotten; the third reads no session, as a launch
+//! in the launch before again from nothing — the terminals kablo keeps come back with a picture
+//! of their screen, their past forgotten; the third reads no session, as a launch
 //! with ⇧ held does, and the terminals wait for a later one. The marker is application state like
 //! the Recent: the sweep and the clears leave it. It also says that a launch **is running**
 //! ([`begin_launch`]): settling resets the count and leaves that word, and only a clean quit
@@ -88,7 +87,6 @@
 //! Pure except the file bodies, which are thin; it sees no AppKit (the `split`/`zoom`
 //! precedent).
 
-use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::fd::AsRawFd;
@@ -166,9 +164,6 @@ const LOCK: &str = "lock";
 /// lives beside the layout without being part of it, so the layout's sweeps and clears leave it
 /// — a cleared layout is no reason to forget which terminals are still to be ended.
 const LEDGER: &str = "kablo";
-/// A history file's extension: `{PaneUuid}.vt`.
-const HISTORY_EXT: &str = "vt";
-
 /// The palette's Recent: what the user chose last in the command palette. Application state
 /// that lives beside the layout without being part of it, so the layout's saves and sweeps leave
 /// it alone and only [`clear_recent`] removes it.
@@ -305,8 +300,7 @@ fn valid_area(area: [f64; 4]) -> bool {
 /// A pane.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedPane {
-    /// The persistent identity (`TERM_SESSION_ID`, `bateri://tab/<id>`); also the history
-    /// file's name.
+    /// The persistent identity (`TERM_SESSION_ID`, `bateri://tab/<id>`).
     pub uuid: PaneUuid,
     /// The local working directory (OSC 7). A path that is not UTF-8 is saved as absent.
     pub dir: Option<PathBuf>,
@@ -317,7 +311,9 @@ pub struct SavedPane {
     /// The terminal a server keeps that the pane showed: restored, the pane's first program is
     /// the pipe to it again (`bateri ssh-hold --terminal … --account …`), not the line above.
     pub kept: Option<SavedKept>,
-    /// Whether a history file was written for this pane.
+    /// A bit the format carries from when a pane's scrollback was saved beside the layout.
+    /// Nothing reads or writes such a file now, and no layout bateri writes sets it; it is kept
+    /// so that a layout an earlier bateri wrote is rendered as it was.
     pub history: bool,
     /// What the pane runs.
     pub runs: PaneRuns,
@@ -1467,10 +1463,6 @@ fn ledger_temporary() -> String {
     format!("{LEDGER}{TEMP_SUFFIX}")
 }
 
-fn history_path(dir: &Path, uuid: &PaneUuid) -> PathBuf {
-    dir.join(format!("{}.{HISTORY_EXT}", uuid.as_str()))
-}
-
 /// Writes `bytes` to `path` through a temporary name (`0600`) and a `rename`; the temporary is
 /// removed on failure.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1495,41 +1487,20 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
-/// Saves the layout and the histories (`(tab id, bytes)` pairs). Histories first, the layout
-/// last — its rename is the commit — then whatever the new layout does not name is swept. A
-/// layout without windows is [`clear`]: there is nothing to restore.
-pub fn save(lock: &Lock, saved: &Saved, histories: &[(PaneUuid, Vec<u8>)]) -> io::Result<()> {
+/// Saves the layout, then sweeps whatever the directory holds beside it. A layout without windows
+/// is [`clear`]: there is nothing to restore.
+pub fn save(lock: &Lock, saved: &Saved) -> io::Result<()> {
     if saved.windows.is_empty() {
         return clear(lock);
     }
-    write_histories(lock, histories)?;
     write_atomic(&lock.dir.join(LAYOUT), saved.render().as_bytes())?;
-    sweep(lock, &kept_histories(saved));
+    sweep(lock);
     Ok(())
 }
 
-fn write_histories(lock: &Lock, histories: &[(PaneUuid, Vec<u8>)]) -> io::Result<()> {
-    for (uuid, bytes) in histories {
-        write_atomic(&history_path(&lock.dir, uuid), bytes)?;
-    }
-    Ok(())
-}
-
-/// The history file names a layout refers to.
-fn kept_histories(saved: &Saved) -> HashSet<String> {
-    saved
-        .windows
-        .iter()
-        .flat_map(|window| &window.tabs)
-        .flat_map(|tab| &tab.panes)
-        .filter(|pane| pane.history)
-        .map(|pane| format!("{}.{HISTORY_EXT}", pane.uuid.as_str()))
-        .collect()
-}
-
-/// Removes every file in the directory except the lock, the layout and the named histories.
-/// Best effort: a file that cannot be removed is left for the next sweep.
-fn sweep(lock: &Lock, keep: &HashSet<String>) {
+/// Removes every file in the directory except the lock, the layout and the application state that
+/// lives there. Best effort: a file that cannot be removed is left for the next sweep.
+fn sweep(lock: &Lock) {
     let Ok(entries) = fs::read_dir(&lock.dir) else {
         return;
     };
@@ -1546,7 +1517,6 @@ fn sweep(lock: &Lock, keep: &HashSet<String>) {
             || name == crate::ids::FILE
             || name == LEDGER
             || name == ledger_temporary()
-            || keep.contains(name)
         {
             continue;
         }
@@ -1558,16 +1528,12 @@ fn sweep(lock: &Lock, keep: &HashSet<String>) {
 
 /// Reads the layout and leaves it until the launch writes its own (module doc). A missing or
 /// unreadable layout is `None`; one that does not parse is `None`, set aside as
-/// [`UNREADABLE`] with a line to standard error, and takes its histories with it. Histories the
-/// layout does not name are swept.
-///
-/// Without `histories` (a launch after one that did not settle) every history is swept
-/// **unread** and no returned pane claims one: the histories went through a parser in the launch
-/// that did not settle.
-pub fn take(lock: &Lock, histories: bool) -> Option<Saved> {
+/// [`UNREADABLE`] with a line to standard error. What else the directory holds is swept, the
+/// history files of an earlier bateri among them.
+pub fn take(lock: &Lock) -> Option<Saved> {
     let path = lock.dir.join(LAYOUT);
     let text = fs::read_to_string(&path).ok();
-    let mut saved = text.as_deref().and_then(Saved::parse);
+    let saved = text.as_deref().and_then(Saved::parse);
     if saved.is_none() && text.is_some() {
         let aside = lock.dir.join(UNREADABLE);
         eprintln!(
@@ -1578,34 +1544,13 @@ pub fn take(lock: &Lock, histories: bool) -> Option<Saved> {
             let _ = fs::remove_file(&path);
         }
     }
-    if !histories {
-        for pane in saved
-            .iter_mut()
-            .flat_map(|saved| &mut saved.windows)
-            .flat_map(|window| &mut window.tabs)
-            .flat_map(|tab| &mut tab.panes)
-        {
-            pane.history = false;
-        }
-    }
-    let keep = saved.as_ref().map(kept_histories).unwrap_or_default();
-    sweep(lock, &keep);
+    sweep(lock);
     saved
 }
 
-/// Reads one pane's history and deletes it; missing or unreadable is `None` (that pane starts
-/// empty, the others are not affected).
-pub fn history(lock: &Lock, uuid: &PaneUuid) -> Option<Vec<u8>> {
-    let path = history_path(&lock.dir, uuid);
-    let bytes = fs::read(&path);
-    let _ = fs::remove_file(&path);
-    bytes.ok()
-}
-
-/// Writes the layout alone, every pane's `history` flag low — while bateri runs, so that a
-/// crash nobody held the programs through still brings the windows back. No history is written,
-/// read or swept: the clean quit's [`save`] overwrites this with the whole save. A layout without
-/// windows removes the layout file only.
+/// Writes the layout alone and sweeps nothing — while bateri runs, so that a crash nobody held the
+/// programs through still brings the windows back. A layout without windows removes the layout
+/// file only.
 pub fn save_layout(lock: &Lock, saved: &Saved) -> io::Result<()> {
     let path = lock.dir.join(LAYOUT);
     if saved.windows.is_empty() {
@@ -1614,16 +1559,7 @@ pub fn save_layout(lock: &Lock, saved: &Saved) -> io::Result<()> {
             _ => Ok(()),
         };
     }
-    let mut layout = saved.clone();
-    for pane in layout
-        .windows
-        .iter_mut()
-        .flat_map(|window| &mut window.tabs)
-        .flat_map(|tab| &mut tab.panes)
-    {
-        pane.history = false;
-    }
-    write_atomic(&path, layout.render().as_bytes())
+    write_atomic(&path, saved.render().as_bytes())
 }
 
 /// The palette's Recent text; missing or unreadable is `None`.
@@ -1636,13 +1572,13 @@ pub fn write_recent(lock: &Lock, text: &str) -> io::Result<()> {
     write_atomic(&lock.dir.join(RECENT), text.as_bytes())
 }
 
-/// Removes the layout and every history (Quit and End Programs).
+/// Removes the layout and whatever else the sweep takes (Quit and End Programs).
 pub fn clear(lock: &Lock) -> io::Result<()> {
     match fs::remove_file(lock.dir.join(LAYOUT)) {
         Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
         _ => {}
     }
-    sweep(lock, &HashSet::new());
+    sweep(lock);
     Ok(())
 }
 
@@ -3327,40 +3263,21 @@ mod tests {
         // A second owner (another instance) is refused while the first holds it.
         assert!(super::lock(&dir).is_none());
 
-        // An orphan from an earlier session and a leftover temporary.
-        fs::write(history_path(&dir, &id(B)), b"old").expect("orphan");
+        // A history file an earlier bateri left and a leftover temporary.
+        fs::write(dir.join(format!("{B}.vt")), b"old").expect("orphan");
         fs::write(dir.join("layout.tmp"), b"half").expect("temporary");
 
         let saved = rich();
-        let histories = vec![(id(A), b"\x1b[1mhello\r\n".to_vec()), (id(C), Vec::new())];
-        save(&lock, &saved, &histories).expect("save");
-        assert_eq!(
-            names(&dir),
-            vec![
-                format!("{A}.vt"),
-                format!("{C}.vt"),
-                "layout".into(),
-                "lock".into()
-            ]
-        );
-        for name in [format!("{A}.vt"), "layout".to_owned()] {
-            assert_eq!(mode(&dir.join(name)), 0o600);
-        }
+        save(&lock, &saved).expect("save");
+        assert_eq!(names(&dir), vec!["layout".to_owned(), "lock".to_owned()]);
+        assert_eq!(mode(&dir.join(LAYOUT)), 0o600);
 
-        // `take` returns the layout and leaves it for the launch to write over; the histories wait
-        // for `history`.
-        assert_eq!(take(&lock, true), Some(saved.clone()));
-        assert!(dir.join(LAYOUT).exists());
-        assert_eq!(
-            history(&lock, &id(A)).as_deref(),
-            Some(&b"\x1b[1mhello\r\n"[..])
-        );
-        assert_eq!(history(&lock, &id(A)), None, "read once");
-        assert_eq!(history(&lock, &id(B)), None);
-        // A launch that did not settle is read again by the next, without what it read.
-        assert_eq!(take(&lock, true), Some(saved));
-        assert_eq!(history(&lock, &id(A)), None);
-        // Without a layout, the histories nobody read are orphans and go with the next take.
+        // `take` returns the layout and leaves it for the launch to write over; a launch that did
+        // not settle is read again by the next.
+        fs::write(dir.join(format!("{A}.vt")), b"old").expect("orphan");
+        assert_eq!(take(&lock), Some(saved.clone()));
+        assert_eq!(names(&dir), vec!["layout".to_owned(), "lock".to_owned()]);
+        assert_eq!(take(&lock), Some(saved));
         save_layout(
             &lock,
             &Saved {
@@ -3368,11 +3285,11 @@ mod tests {
             },
         )
         .expect("no windows");
-        assert_eq!(take(&lock, true), None);
+        assert_eq!(take(&lock), None);
         assert_eq!(names(&dir), vec!["lock".to_owned()]);
 
         // `clear` leaves only the lock.
-        save(&lock, &rich(), &histories).expect("save again");
+        save(&lock, &rich()).expect("save again");
         clear(&lock).expect("clear");
         assert_eq!(names(&dir), vec!["lock".to_owned()]);
 
@@ -3394,22 +3311,20 @@ mod tests {
         let root = TempRoot::new("restore-interrupted");
         let lock = lock(&root.0.join("s")).expect("lock");
         let first = rich();
-        save(&lock, &first, &[(id(A), b"first".to_vec())]).expect("save");
-        // The next save wrote its histories and died before the layout's rename.
-        write_histories(&lock, &[(id(A), b"second".to_vec())]).expect("histories");
+        save(&lock, &first).expect("save");
+        // The next save died before the layout's rename.
         fs::write(lock.dir().join("layout.tmp"), b"bateri-session 1\nW").expect("temporary");
-        assert_eq!(take(&lock, true), Some(first));
+        assert_eq!(take(&lock), Some(first));
         assert!(!lock.dir().join("layout.tmp").exists(), "temporary swept");
-        assert_eq!(history(&lock, &id(A)).as_deref(), Some(&b"second"[..]));
     }
 
     #[test]
-    fn a_broken_layout_takes_its_histories_with_it() {
+    fn a_broken_layout_is_set_aside() {
         let root = TempRoot::new("restore-broken");
         let lock = lock(&root.0.join("s")).expect("lock");
-        save(&lock, &rich(), &[(id(A), b"x".to_vec())]).expect("save");
+        save(&lock, &rich()).expect("save");
         fs::write(lock.dir().join(LAYOUT), b"bateri-session 9\n").expect("overwrite");
-        assert_eq!(take(&lock, true), None);
+        assert_eq!(take(&lock), None);
         // What it said is kept beside the lock, to be read; the next take leaves it.
         assert_eq!(
             names(lock.dir()),
@@ -3419,50 +3334,8 @@ mod tests {
             fs::read(lock.dir().join(UNREADABLE)).expect("set aside"),
             b"bateri-session 9\n"
         );
-        assert_eq!(take(&lock, true), None);
+        assert_eq!(take(&lock), None);
         assert!(lock.dir().join(UNREADABLE).exists());
-    }
-
-    #[test]
-    fn a_layout_only_take_deletes_the_histories_unread() {
-        let root = TempRoot::new("restore-layout-only");
-        let lock = lock(&root.0.join("s")).expect("lock");
-        let saved = rich();
-        assert!(
-            saved
-                .windows
-                .iter()
-                .flat_map(|window| &window.tabs)
-                .flat_map(|tab| &tab.panes)
-                .any(|pane| pane.history),
-            "the fixture claims a history"
-        );
-        save(&lock, &saved, &[(id(A), b"secret".to_vec())]).expect("save");
-        let taken = take(&lock, false).expect("the layout still comes back");
-        assert_eq!(
-            names(lock.dir()),
-            vec!["layout".to_owned(), "lock".to_owned()]
-        );
-        assert!(
-            taken
-                .windows
-                .iter()
-                .flat_map(|window| &window.tabs)
-                .flat_map(|tab| &tab.panes)
-                .all(|pane| !pane.history)
-        );
-        assert_eq!(history(&lock, &id(A)), None);
-        // Everything but the history bit is the save's.
-        let mut expected = saved;
-        for pane in expected
-            .windows
-            .iter_mut()
-            .flat_map(|window| &mut window.tabs)
-            .flat_map(|tab| &mut tab.panes)
-        {
-            pane.history = false;
-        }
-        assert_eq!(taken, expected);
     }
 
     #[test]
@@ -3533,7 +3406,7 @@ mod tests {
         let root = TempRoot::new("restore-give-up");
         let dir = root.0.join("s");
         let first = lock(&dir).expect("lock");
-        save(&first, &rich(), &[]).expect("the layout the launches before left");
+        save(&first, &rich()).expect("the layout the launches before left");
         assert_eq!(begin_launch(&first, true).count, 0);
         // Two launches that did not settle say the third gives up: it reads nothing, settles at
         // once (the count is none) and lets go of the lock.
@@ -3550,11 +3423,11 @@ mod tests {
         let before = begin_launch(&again, true);
         assert_eq!(before.count, 0);
         assert_eq!(attempt_mode(before.count), AttemptMode::Normal);
-        let saved = take(&again, false).expect("the layout was kept");
+        let saved = take(&again).expect("the layout was kept");
         assert_eq!(saved.windows.len(), rich().windows.len());
         // And it writes again: the windows it opened are what the quit saves.
-        save(&again, &rich(), &[]).expect("a save under the lock taken again");
-        assert!(take(&again, false).is_some());
+        save(&again, &rich()).expect("a save under the lock taken again");
+        assert!(take(&again).is_some());
     }
 
     #[test]
@@ -3565,8 +3438,8 @@ mod tests {
         assert_eq!(mode(&lock.dir().join(ATTEMPT)), 0o600);
         assert_eq!(bump_attempt(&lock), 1);
         // A launch that clears the layout, takes it or sweeps does not settle anything.
-        save(&lock, &rich(), &[(id(A), b"x".to_vec())]).expect("save");
-        let _ = take(&lock, true);
+        save(&lock, &rich()).expect("save");
+        let _ = take(&lock);
         clear(&lock).expect("clear");
         assert_eq!(bump_attempt(&lock), 2);
         assert_eq!(bump_attempt(&lock), 3);
@@ -3603,8 +3476,8 @@ mod tests {
         fs::write(&writing, "half").expect("write");
         fs::write(lock.dir().join("stray"), "x").expect("write");
         clear(&lock).expect("clear");
-        let _ = take(&lock, true);
-        sweep(&lock, &HashSet::new());
+        let _ = take(&lock);
+        sweep(&lock);
         assert!(ledger.exists() && writing.exists());
         assert!(!lock.dir().join("stray").exists());
     }
@@ -3619,10 +3492,10 @@ mod tests {
         let mut counters = Counters::open(lock.dir());
         counters.next(Kind::Tab);
         counters.next(Kind::Tab);
-        save(&lock, &rich_numbered(), &[]).expect("save");
+        save(&lock, &rich_numbered()).expect("save");
         clear(&lock).expect("clear");
-        let _ = take(&lock, true);
-        sweep(&lock, &HashSet::new());
+        let _ = take(&lock);
+        sweep(&lock);
         let mut again = Counters::open(lock.dir());
         assert_eq!(again.next(Kind::Tab).to_string(), "t3");
     }
@@ -3638,15 +3511,14 @@ mod tests {
             Some("bateri-palette-recent 1\ncmd.newTab\n")
         );
         // Neither a save, a take, a sweep nor a clear of the layout touches it.
-        save(&lock, &rich(), &[(id(A), b"x".to_vec())]).expect("save");
-        let _ = take(&lock, true);
+        save(&lock, &rich()).expect("save");
+        let _ = take(&lock);
         clear(&lock).expect("clear");
         save(
             &lock,
             &Saved {
                 windows: Vec::new(),
             },
-            &[],
         )
         .expect("empty save");
         assert!(read_recent(&lock).is_some());
@@ -3660,55 +3532,43 @@ mod tests {
     fn no_windows_is_a_clear() {
         let root = TempRoot::new("restore-empty");
         let lock = lock(&root.0.join("s")).expect("lock");
-        save(&lock, &rich(), &[(id(A), b"x".to_vec())]).expect("save");
+        save(&lock, &rich()).expect("save");
         save(
             &lock,
             &Saved {
                 windows: Vec::new(),
             },
-            &[],
         )
         .expect("empty save");
         assert_eq!(names(lock.dir()), vec!["lock".to_owned()]);
-        assert_eq!(take(&lock, true), None);
+        assert_eq!(take(&lock), None);
     }
 
     #[test]
-    fn a_layout_written_while_running_leaves_the_histories_alone() {
+    fn a_layout_written_while_running_sweeps_nothing() {
         let root = TempRoot::new("restore-running");
         let lock = lock(&root.0.join("s")).expect("lock");
-        save(&lock, &rich(), &[(id(A), b"kept".to_vec())]).expect("save");
+        save(&lock, &rich()).expect("save");
+        let other = lock.dir().join(format!("{B}.vt"));
+        fs::write(&other, b"other").expect("a file beside the layout");
         let mut later = rich();
         later.windows.truncate(1);
         save_layout(&lock, &later).expect("save layout");
-        // The history file is untouched; the layout claims none.
-        assert_eq!(
-            fs::read(history_path(lock.dir(), &id(A))).expect("history"),
-            b"kept"
-        );
+        assert!(other.exists());
         assert_eq!(mode(&lock.dir().join(LAYOUT)), 0o600);
-        let taken = take(&lock, true).expect("the layout comes back");
-        assert_eq!(taken.windows.len(), 1);
-        assert!(
-            taken
-                .windows
-                .iter()
-                .flat_map(|window| &window.tabs)
-                .flat_map(|tab| &tab.panes)
-                .all(|pane| !pane.history)
-        );
+        assert_eq!(take(&lock), Some(later.clone()));
         // Without windows only the layout goes.
         save_layout(&lock, &later).expect("save layout");
-        fs::write(history_path(lock.dir(), &id(B)), b"other").expect("history");
+        fs::write(&other, b"other").expect("a file beside the layout");
         save_layout(
             &lock,
             &Saved {
                 windows: Vec::new(),
             },
         )
-        .expect("empty layout");
+        .expect("no windows");
         assert!(!lock.dir().join(LAYOUT).exists());
-        assert!(history_path(lock.dir(), &id(B)).exists());
+        assert!(other.exists());
     }
 
     #[test]

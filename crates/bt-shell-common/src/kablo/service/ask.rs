@@ -217,6 +217,8 @@ pub(super) struct Parts {
     pub(super) name: Option<SessionId>,
     /// The pane goes when its terminal does ([`LocalAsk::goes_with_its_terminal`]).
     pub(super) goes_with_its_terminal: bool,
+    /// The pane's terminal is kept on disk and started again if it sleeps ([`LocalAsk::kept`]).
+    pub(super) kept: bool,
 }
 
 impl LocalAsk {
@@ -270,6 +272,7 @@ impl LocalAsk {
             trace,
             name: None,
             goes_with_its_terminal: false,
+            kept: false,
         };
         Ok((
             stream,
@@ -322,6 +325,15 @@ impl LocalAsk {
     pub fn goes_with_its_terminal(&mut self) {
         if let Some(parts) = &mut self.parts {
             parts.goes_with_its_terminal = true;
+        }
+    }
+
+    /// The pane shows a shell: its terminal is to be kept on this Mac's disk and, after a
+    /// restart that left nothing of it running, started again with what was on its screen. A
+    /// pane that runs a program of its own, or the pipe to a terminal on a server, is not.
+    pub fn kept(&mut self) {
+        if let Some(parts) = &mut self.parts {
+            parts.kept = true;
         }
     }
 

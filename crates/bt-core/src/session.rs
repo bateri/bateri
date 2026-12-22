@@ -106,8 +106,8 @@ use crate::search::{
 use crate::settings::{CaretShape, CursorBlink, HostMark, HostRule, MarkSubject};
 use crate::shell::{
     BlockKey, COUNTER_FLOOR, CaretHome, Counter, Cursors, DockContext, DockPrediction,
-    DockSelection, DockState, DockStatus, HistoryCut, Outcome, Precision, RemoteStats,
-    RemoteTarget, ScanEvent, Scanner, ShellLog, ShellState, Stripe, Transfer, TtyModes,
+    DockSelection, DockState, DockStatus, Outcome, Precision, RemoteStats, RemoteTarget, ScanEvent,
+    Scanner, ShellLog, ShellState, Stripe, Transfer, TtyModes,
 };
 use crate::snapshot;
 use crate::wake::Wake;
@@ -1648,14 +1648,14 @@ pub struct SessionOptions {
     /// platform edge); the application supplies it. `None` → only the empty
     /// authority and `localhost` are local.
     pub hostname: Option<String>,
-    /// A previous session's scrollback to show before the shell starts:
-    /// the bytes [`Session::final_history`] gave at quit.
+    /// Bytes to show before the shell starts: a line the pane is told in before its shell
+    /// speaks, or a picture of a screen.
     ///
     /// Applied in [`Session::spawn`] between `Term::new` and the reader loop,
     /// through the same parser and cluster wrapper as the shell's output
     /// (`crate::reader`'s `advance`), and **past the scanner**: the shell
     /// ledger, the dock mirror and the remote state stay empty — the bytes
-    /// carry no marks anyway ([`crate::snapshot`]). The rows arrive as
+    /// carry no marks. The rows arrive as
     /// history above the new shell's first prompt; the fill band shows them
     /// as such. `None` or empty → the session opens as it always did.
     pub replay: Option<Vec<u8>>,
@@ -2711,7 +2711,8 @@ struct TappedPty {
 
 impl TappedPty {
     /// The first input a stream with a past was held back is decided once the past is known —
-    /// before the bytes of this read are scanned, so the prompt in them finds it. Empty past:
+    /// before the bytes of this read are scanned, so the prompt in them finds it. Empty past,
+    /// or the history of a terminal started again:
     /// it goes the way it goes in a session born with it (at the prompt, with the user's keys
     /// held behind it; or at once, where there is no wrapper) — a **ready** line only if
     /// nothing was typed in the meantime, or it would join what was. A past with bytes: it is
@@ -2732,7 +2733,8 @@ impl TappedPty {
         let Some(line) = self.late_input.take() else {
             return;
         };
-        if past.reach() > 0 || (!line.run && self.key_gen.load(Ordering::Acquire) > 0) {
+        let program_runs_on = past.reach() > 0 && !past.revived.load(Ordering::Acquire);
+        if program_runs_on || (!line.run && self.key_gen.load(Ordering::Acquire) > 0) {
             return;
         }
         if self.marks {
@@ -3135,6 +3137,8 @@ pub struct Silence {
     now: AtomicBool,
     /// A read was cut at the end of the past and its live rest waits for the next one.
     carrying: AtomicBool,
+    /// The past is the history of a terminal that was started again ([`Silence::revived`]).
+    revived: AtomicBool,
 }
 
 impl Silence {
@@ -3154,6 +3158,13 @@ impl Silence {
     /// The past is complete: no more bytes are added to it.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+    }
+
+    /// The terminal was started again: the past is what was on its screen before, and the
+    /// program that writes after it is a new one. Said before the past is closed. What was held
+    /// back for a new shell ([`SessionOptions::initial_input`]) is for that one.
+    pub fn revived(&self) {
+        self.revived.store(true, Ordering::Release);
     }
 
     /// Whether [`Silence::close`] was said.
@@ -4155,50 +4166,6 @@ fn anchor_row_at_or_above<T>(
                 == Some(block)
         })
     })
-}
-
-/// The top row of the run of rows carrying `block`'s anchor that is nearest
-/// **above or at** `row` (a screen line; negative lines are the history);
-/// `None` if no row up to the top of the history carries it.
-///
-/// [`Session::final_history`]'s cut. Upward and contiguous, not the topmost
-/// occurrence: Ctrl-L reprints the prompt with the same id and leaves the old
-/// copy in the history, and that copy is history. A multi-line or wrapped
-/// input carries the anchor on every row (the link is open until `preexec`),
-/// so the run is the whole input block. **Known limit:** a Ctrl-L copy
-/// directly above the live prompt is part of the same run.
-fn anchor_top<T>(term: &Term<T>, row: i32, block: u32) -> Option<i32> {
-    let top = term.grid().topmost_line().0;
-    let carries = |line: i32| {
-        term.grid()[Line(line)]
-            .into_iter()
-            .any(|cell| cell.hyperlink().and_then(|link| block_id(link.uri())) == Some(block))
-    };
-    let found = (top..=row).rev().find(|&line| carries(line))?;
-    Some(
-        (top..=found)
-            .rev()
-            .take_while(|&line| carries(line))
-            .last()
-            .unwrap_or(found),
-    )
-}
-
-/// The top row of the logical line `row` is on: upward while the row above
-/// wraps into it (`WRAPLINE` on its last cell) — [`Session::final_history`]'s
-/// cut without marks.
-fn wrapped_top<T>(term: &Term<T>, row: i32) -> i32 {
-    let top = term.grid().topmost_line().0;
-    let last = term.columns().saturating_sub(1);
-    let mut line = row;
-    while line > top
-        && term.grid()[Line(line - 1)][Column(last)]
-            .flags
-            .contains(Flags::WRAPLINE)
-    {
-        line -= 1;
-    }
-    line
 }
 
 /// The two modes of clearing the screen ([`Session::clear_to_start`],
@@ -5255,32 +5222,19 @@ pub(crate) fn block_row_continues<R: Rows>(
         .any(|cell| cell.hyperlink().and_then(|link| block_key(link.uri())) == Some(id))
 }
 
-/// The block id from the OSC 8 link attached to a prompt cell; `None` for a
-/// link that is not ours.
+/// The block key from a prompt cell's link; `None` for a link that is not ours.
 ///
-/// The scheme is **private to us** (`bateri://block/`) and the gate is this
-/// prefix: `ls --hyperlink`'s `file://`, a `man` page's `https://` or a link in
-/// the user's own prompt does not pass here. The side that prints the id is
-/// `assets/shell/zsh/bateri.zsh`.
-///
-/// The id is `u32` and decimal: the script's counter is widened with `%9v`,
-/// i.e. text. The scheme's other path (`bateri://tab/`, the tab's external
-/// name) is in `crate::identity`.
-fn block_id(uri: &str) -> Option<u32> {
-    match block_key(uri)? {
-        BlockKey::Local(id) => Some(id),
-        BlockKey::Remote { .. } | BlockKey::Saved { .. } => None,
-    }
-}
-
-/// The block key from a prompt cell's link: [`block_id`]'s namespace, or our
-/// remote shell's `bateri://rblock/<P>.<S>.<n>`
-/// ([`crate::shell::RemoteShell`]), or a restored history's
-/// `bateri://sblock/<k>.<role>` ([`snapshot::saved_key`]). The drawing
-/// loops, [`block_row_continues`] and ⌘K's kept row ([`row_block`]) read
-/// all three; suppression's anchor ([`anchor_row_at_or_above`]) asks for the
-/// key of the input line being written — the local shell's, or our remote
-/// shell's while it has the dock ([`crate::shell::SuppressedInput::key`]).
+/// The schemes are **private to us** and the gate is their prefix: `ls --hyperlink`'s
+/// `file://`, a `man` page's `https://` or a link in the user's own prompt does not pass here.
+/// The local shell's is `bateri://block/<n>` (printed by `assets/shell/zsh/bateri.zsh`; the id
+/// is `u32` and decimal: the script's counter is widened with `%9v`, i.e. text), our remote
+/// shell's `bateri://rblock/<P>.<S>.<n>` ([`crate::shell::RemoteShell`]) and a kept history's
+/// `bateri://sblock/<k>.<role>` ([`snapshot::saved_key`]). The drawing loops,
+/// [`block_row_continues`] and ⌘K's kept row ([`row_block`]) read all three; suppression's
+/// anchor ([`anchor_row_at_or_above`]) asks for the key of the input line being written — the
+/// local shell's, or our remote shell's while it has the dock
+/// ([`crate::shell::SuppressedInput::key`]). The scheme's other path (`bateri://tab/`, the
+/// tab's external name) is in `crate::identity`.
 fn block_key(uri: &str) -> Option<BlockKey> {
     if let Some(id) = uri.strip_prefix("bateri://block/") {
         return id.parse().ok().map(BlockKey::Local);
@@ -5857,8 +5811,7 @@ struct Birth {
     /// The copy behind [`Session::with_pty_fd`].
     master: Option<File>,
     drain_on_exit: bool,
-    /// Replayed into the fresh `Term` past the scanner: the previous
-    /// session's scrollback.
+    /// [`SessionOptions::replay`].
     replay: Option<Vec<u8>>,
     /// [`Session::ops`].
     ops: Option<Arc<dyn PtyOps>>,
@@ -9288,48 +9241,6 @@ impl Session {
     pub fn clear_to_start(&self) -> bool {
         self.clear(ClearKind::ToStart)
     }
-
-    /// The primary grid's scrollback and screen as VT bytes — **only at quit**:
-    /// what the next launch replays ([`SessionOptions::replay`]).
-    ///
-    /// **Destructive on the alternate screen, and that is why it is quit-only.**
-    /// The primary grid is behind `Term`'s private `inactive_grid` there, so
-    /// this swaps it in once with `Term::swap_alt` and does **not** swap back:
-    /// the second swap would reset the alternate screen (alacritty 0.26.0,
-    /// `term/mod.rs:714`). After the call the application's screen (vim,
-    /// `less`) is gone and the session must not be drawn again.
-    ///
-    /// Where it stops:
-    ///
-    /// - The shell is at `Input` → **before** the top row of the input block's
-    ///   anchor: the prompt and the half-typed line (suppressed from the grid
-    ///   anyway) do not enter the history; the new shell prints its own
-    ///   prompt. The anchor is read before the links are dropped, from the
-    ///   cursor's row upward, so a copy Ctrl-L left in the history is not
-    ///   mistaken for it.
-    /// - No shell state at all (no integration, or a shell that never marked)
-    ///   → before the cursor's logical line (the rows wrapping into it
-    ///   included): that line is the prompt and its half-typed command. A
-    ///   prompt printed over several **lines** (a two-line starship prompt)
-    ///   keeps its upper lines — without marks nothing tells them from output.
-    /// - Otherwise (a command is running, or between commands) → through the
-    ///   cursor's row.
-    ///
-    /// Trailing empty rows are dropped and the stream ends with a line break.
-    /// The ceiling is the user's `scrollback` — the grid holds no more.
-    pub fn final_history(&self) -> Vec<u8> {
-        // The leaf lock **before** `Term` (module header): the cut and the
-        // ledgers' copy the anchors are resolved with, in one round.
-        let (cut, stripes) = {
-            let shell = lock(&self.shell);
-            (shell.history_cut(), shell.saved_stripes())
-        };
-        let mut term = self.term.lock();
-        let history = history_of(&mut term, cut, &stripes);
-        // `history_of` left the alternate screen for good; the screen kept beside `Term` says so.
-        graphics::Sink::screen_moved(&self.adapter, false);
-        history
-    }
 }
 
 /// The clear's grid work on any `Term`: `top` screen rows scroll into the history,
@@ -9347,27 +9258,6 @@ pub(crate) fn wipe<T: EventListener>(term: &mut Term<T>, top: usize) {
         grid.saved_cursor.point.line = Line((grid.saved_cursor.point.line.0 - by).max(0));
     }
     term.clear_screen(ClearMode::Saved);
-}
-
-/// The body of [`Session::final_history`] on `term` — destructive on the
-/// alternate screen (its doc).
-fn history_of<T: EventListener>(
-    term: &mut Term<T>,
-    cut: HistoryCut,
-    stripes: &crate::shell::SavedStripes,
-) -> Vec<u8> {
-    if term.mode().contains(TermMode::ALT_SCREEN) {
-        term.swap_alt();
-    }
-    let cursor = term.grid().cursor.point.line.0;
-    let end = match cut {
-        HistoryCut::Anchor(block) => anchor_top(term, cursor, block).unwrap_or(cursor),
-        HistoryCut::BeforeCursor => wrapped_top(term, cursor),
-        HistoryCut::ThroughCursor => cursor + 1,
-    };
-    snapshot::encode(term, end, |uri| {
-        block_key(uri).and_then(|key| stripes.stripe(key))
-    })
 }
 
 impl Session {
@@ -15135,90 +15025,6 @@ mod tests {
         session.shutdown();
     }
 
-    /// The fake shell's output once `until` is on screen, then the quit-time
-    /// snapshot.
-    fn final_history_of(script: &str, until: &str) -> String {
-        let wake = Arc::new(TestWake::default());
-        let session = spawn_with_cols(sh(script), 40, wake);
-        wait_text(&session, until);
-        String::from_utf8(session.final_history()).expect("UTF-8 history")
-    }
-
-    #[test]
-    fn final_history_stops_before_the_prompt_being_typed() {
-        // `Input`: the prompt row and the half-typed line (wrapped onto a second
-        // row, the link still open as zsh keeps it until `preexec`) stay out.
-        let history = final_history_of(
-            "printf 'out1\\r\\n\\033]133;A;bt_block=1\\007\\033]8;;bateri://block/1\\007$ \
-             \\033]133;B\\007'; printf 'half%.0s' 1 2 3 4 5 6 7 8 9 10; sleep 5",
-            "halfhalf",
-        );
-        assert_eq!(history, "out1\r\n");
-    }
-
-    #[test]
-    fn final_history_keeps_a_ctrl_l_copy_of_the_same_prompt() {
-        // Ctrl-L reprints the prompt with the same id; the copy pushed into the
-        // history is history, only the live run is cut.
-        let history = final_history_of(
-            "printf '\\033]133;A;bt_block=1\\007\\033]8;;bateri://block/1\\007$ \
-             \\033]133;B\\007ls\\033]8;;\\007\\r\\nmid\\r\\n\
-             \\033]8;;bateri://block/1\\007$ \\033]133;B\\007ty'; sleep 5",
-            "ty",
-        );
-        assert_eq!(history, "$ ls\r\nmid\r\n");
-    }
-
-    #[test]
-    fn final_history_keeps_the_running_commands_last_row() {
-        let history = final_history_of(
-            "printf '\\033]133;A;bt_block=1\\007\\033]8;;bateri://block/1\\007$ ls\
-             \\033]8;;\\007\\r\\n\\033]133;C\\007line1\\r\\npart'; sleep 5",
-            "part",
-        );
-        assert_eq!(history, "$ ls\r\nline1\r\npart\r\n");
-    }
-
-    #[test]
-    fn final_history_without_marks_drops_the_cursors_row() {
-        let history = final_history_of("printf 'out\\r\\n$ '; sleep 5", "$");
-        assert_eq!(history, "out\r\n");
-    }
-
-    #[test]
-    fn final_history_without_marks_drops_the_whole_wrapped_prompt_line() {
-        // A half-typed command wrapped past the
-        // 40 columns; the rows wrapping into the cursor's go with it.
-        let history = final_history_of(
-            "printf 'out\\r\\n$ '; printf 'half%.0s' 1 2 3 4 5 6 7 8 9 10 11 12; sleep 5",
-            "halfhalfhalf",
-        );
-        assert_eq!(history, "out\r\n");
-    }
-
-    #[test]
-    fn final_history_saves_a_finished_blocks_anchor_with_its_role() {
-        // Seen in the real window: the restored commands lost their
-        // chevron. Finished blocks go out as saved anchors with the role of
-        // their colour; the block being typed is cut as before.
-        let history = final_history_of(
-            &format!(
-                "printf '{}cmd1{}{}cmd2{}{}ready'; sleep 5",
-                anchored_prompt(1),
-                ran(1, 0, "out1"),
-                anchored_prompt(2),
-                ran(2, 1, "out2"),
-                anchored_prompt(3),
-            ),
-            "ready",
-        );
-        assert_eq!(
-            history,
-            "\x1b]8;;bateri://sblock/1.success\x07$ \x1b]8;;\x07cmd1\r\nout1\r\n\
-             \x1b]8;;bateri://sblock/2.error\x07$ \x1b]8;;\x07cmd2\r\nout2\r\n"
-        );
-    }
-
     #[test]
     fn a_replayed_saved_anchor_marks_its_command_row_in_the_live_theme() {
         // The colour is the role, painted by today's theme; the `PS2` row of
@@ -15243,15 +15049,6 @@ mod tests {
                 .is_none_or(|hit| !hit.target.starts_with("bateri")),
         );
         session.shutdown();
-    }
-
-    #[test]
-    fn final_history_reads_the_primary_grid_under_the_alternate_screen() {
-        let history = final_history_of(
-            "printf 'primary\\r\\n\\033[?1049hALTSCREEN'; sleep 5",
-            "ALTSCREEN",
-        );
-        assert_eq!(history, "primary\r\n");
     }
 
     /// What the owner of a stream is asked, recorded; and what it says of the terminal its
@@ -15746,6 +15543,23 @@ mod tests {
         assert!(typed_into(&mut terminal.terminal, 1).is_empty());
     }
 
+    /// A terminal that was started again has a history for its past and a new shell after it:
+    /// what was held back for a new shell goes to it.
+    #[test]
+    fn a_stream_of_a_terminal_started_again_is_typed_the_first_input() {
+        use std::io::Write as _;
+        let past = Silence::new();
+        let mut terminal = streamed_with(restored_remote(), Some(Arc::clone(&past)));
+        past.revived();
+        past.extend(5);
+        past.close();
+        terminal
+            .terminal
+            .write_all(b"past\r\nfresh_shell\r\n")
+            .expect("written");
+        assert_eq!(typed_into(&mut terminal.terminal, 8), b"ssh-prod");
+    }
+
     #[test]
     fn a_ready_first_input_is_not_typed_behind_what_the_pane_typed_while_its_terminal_came() {
         use std::io::Write as _;
@@ -16187,7 +16001,7 @@ mod tests {
         });
         let shell = lock(&terminal.session.shell);
         assert_eq!(
-            shell.saved_stripes().stripe(BlockKey::Local(1)),
+            shell.stripe(BlockKey::Local(1), shell.running_blocks()),
             Some(Stripe::Success),
             "the command on the picture's row ended well"
         );

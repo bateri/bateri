@@ -245,6 +245,12 @@ pub struct Attach {
     /// yet. For a terminal of this Mac, whose stream goes nowhere slower than the pane. A server
     /// over a slow link is better off with a picture than with a program held to the link.
     pub every_byte: bool,
+    /// Start the terminal again if it sleeps: kept on the server's disk ([`Client::keep`]) with
+    /// nothing of it running. It comes back under its name, with what was on its screen and in
+    /// its scrollback, and a new program ([`Event::Attached`]'s `revived`). Asked again by every
+    /// attach, also of a connection that broke. A server from before it ignores the bit and says
+    /// it has no such terminal.
+    pub revive: bool,
 }
 
 impl Attach {
@@ -258,6 +264,7 @@ impl Attach {
             check: false,
             replaying: false,
             every_byte: false,
+            revive: false,
         }
     }
 
@@ -296,6 +303,14 @@ impl Attach {
     pub fn checking(self) -> Attach {
         Attach {
             check: true,
+            ..self
+        }
+    }
+
+    /// Starting the terminal again if it sleeps ([`Attach::revive`]).
+    pub fn reviving(self) -> Attach {
+        Attach {
+            revive: true,
             ..self
         }
     }
@@ -339,6 +354,9 @@ pub enum Event {
         truncated: bool,
         /// How far the program's questions are answered.
         answered: u64,
+        /// The terminal slept and this attach started it again ([`Attach::revive`]): the
+        /// program is a new one, and what is given first is the past it came back with.
+        revived: bool,
     },
     /// A piece of the screen as the bytes that build it. A picture is one or
     /// more pieces in order; the owner **resets its terminal before a piece with
@@ -550,6 +568,8 @@ struct Terminal {
     replay_wanted: bool,
     /// The owner wants every byte ([`Attach::every_byte`]), on every attach.
     every_byte: bool,
+    /// The owner wants a sleeping terminal started again ([`Attach::revive`]), on every attach.
+    revive: bool,
     /// What is typed into it and has not got to the program yet.
     input: Input,
     /// The view the last attach was sent with, as it was sent ([`Client::resume`] sends it again).
@@ -592,6 +612,7 @@ impl Terminal {
             unavailable: 0,
             replay_wanted: attach.replaying,
             every_byte: attach.every_byte,
+            revive: attach.revive,
             input: Input::default(),
             view: None,
         }
@@ -621,6 +642,9 @@ pub struct Client {
     /// ([`Client::watch`]): asked again on every connection, and taken out when one is attached
     /// or ended.
     watching: BTreeSet<SessionId>,
+    /// How each terminal is to be started again if it sleeps ([`Client::keep`]): said before
+    /// every attach of it.
+    keeps: BTreeMap<SessionId, NewSession>,
     /// The pictures asked for with [`Client::read_picture`] and not whole yet: each terminal's
     /// pieces so far. Terminals this client has no attach for, so nothing of `terminals`.
     reads: BTreeMap<SessionId, Vec<u8>>,
@@ -658,6 +682,7 @@ impl Client {
             events: VecDeque::new(),
             terminals: BTreeMap::new(),
             watching: BTreeSet::new(),
+            keeps: BTreeMap::new(),
             reads: BTreeMap::new(),
             heard: now,
             ping: None,
@@ -1255,6 +1280,30 @@ impl Client {
     pub fn forget(&mut self, id: &SessionId) {
         self.terminals.remove(id);
         self.watching.remove(id);
+        self.keeps.remove(id);
+    }
+
+    /// The server is to keep the terminal on disk, so that it can be started again after the
+    /// server's own restart: `spec` is how ([`NewSession`], as a `new` says it; the directory
+    /// is not taken, the server knows the one the shell is in). Said before the next attach of
+    /// the terminal, again with every one (a connection that broke, a bridge that is new), and
+    /// now if it is attached. A server from before the message skips it.
+    pub fn keep(&mut self, id: &SessionId, mut spec: NewSession) {
+        spec.history = spec.history.map(|rows| rows.min(MAX_HISTORY));
+        self.keeps.insert(id.clone(), spec);
+        let attached = self
+            .terminals
+            .get(id)
+            .is_some_and(|t| matches!(t.phase, Phase::Asked | Phase::Attached));
+        if attached && self.link.is_live() {
+            self.send_keep(id);
+        }
+    }
+
+    fn send_keep(&mut self, id: &SessionId) {
+        if let Some(spec) = self.keeps.get(id).cloned() {
+            self.queue(Packet::about(id.clone(), Message::Keep(spec)));
+        }
     }
 
     /// The server is asked to forget the past of an attached terminal: the scrollback its screen
@@ -1263,7 +1312,11 @@ impl Client {
     /// Clear to Start ask of the terminal the user looks at), and this client is not affected.
     /// `false` when nothing was asked: the connection is not live or the terminal is not
     /// attached. A server from before the message skips it.
-    pub fn forget_past(&mut self, id: &SessionId) -> bool {
+    ///
+    /// With `memory_only` what a sleeping terminal is kept with on disk stays: the past that is
+    /// forgotten is the one that may have taken the launch before down, and one launch is no
+    /// reason to delete it.
+    pub fn forget_past(&mut self, id: &SessionId, memory_only: bool) -> bool {
         // Attached, or asked to be: the server serves it behind the attach it was sent.
         let streaming = self
             .terminals
@@ -1272,10 +1325,7 @@ impl Client {
         if !self.link.is_live() || !streaming {
             return false;
         }
-        self.queue(Packet::about(
-            id.clone(),
-            Message::Forget { memory_only: false },
-        ));
+        self.queue(Packet::about(id.clone(), Message::Forget { memory_only }));
         true
     }
 
@@ -1316,6 +1366,11 @@ impl Client {
     /// What the terminal was last said to be doing.
     pub fn state_of(&self, id: &SessionId) -> Option<&TerminalState> {
         self.terminals.get(id).and_then(|t| t.state.as_ref())
+    }
+
+    /// The size the terminal was last given here.
+    pub fn size_of(&self, id: &SessionId) -> Option<Size> {
+        self.terminals.get(id).map(|t| t.size)
     }
 
     /// How the program of a terminal ended, once the client was told.
@@ -1526,12 +1581,15 @@ impl Client {
         view.picture_if_answered = !terminal.replay_wanted;
         view.keep_after_end = true;
         view.every_byte = terminal.every_byte;
+        view.revive = terminal.revive;
         view.take = terminal.take_wanted;
         view.name = self.name;
         terminal.view = Some(view);
         let offset = terminal.next;
         terminal.phase = Phase::Asked;
         terminal.retry = None;
+        // Before the attach: a terminal that sleeps is started as the latest request says.
+        self.send_keep(id);
         self.queue(Packet::about(
             id.clone(),
             Message::Attach {
@@ -1563,6 +1621,7 @@ impl Client {
         let offset = terminal.next;
         terminal.phase = Phase::Asked;
         terminal.retry = None;
+        self.send_keep(id);
         self.queue(Packet::about(
             id.clone(),
             Message::Attach {
@@ -1581,7 +1640,7 @@ impl Client {
                 offset,
                 truncated,
                 answered,
-                revived: _,
+                revived,
             } => {
                 let Some(id) = session else { return };
                 let Some(terminal) = self.terminals.get_mut(&id) else {
@@ -1605,6 +1664,7 @@ impl Client {
                     offset,
                     truncated,
                     answered,
+                    revived,
                 });
             }
             Message::Picture {
@@ -1859,6 +1919,8 @@ impl Client {
             // its end, a size it cannot have) or does not have.
             (_, Some(Phase::Creating))
             | (ErrorCode::BAD_REQUEST, Some(Phase::Asked))
+            // A sleeping terminal that could not be started: what is kept of it stays.
+            | (ErrorCode::REVIVE_FAILED, Some(Phase::Asked))
             | (
                 ErrorCode::UNKNOWN_SESSION,
                 Some(

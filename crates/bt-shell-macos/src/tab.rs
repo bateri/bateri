@@ -45,7 +45,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use bt_core::{ContentEdge, HostMark, MarkSubject, PaneUuid, ProgramState, Settings, Theme};
+use bt_core::{ContentEdge, HostMark, MarkSubject, ProgramState, Settings, Theme};
 use bt_shell_common::floating::{Focus, Gone, Layers};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -76,9 +76,6 @@ use crate::upload;
 use crate::uploader;
 use crate::window::{TerminalWindow, initial_rect};
 use crate::zoom_motion::Way;
-
-/// Saved scrollback, `(tab id, VT bytes)` per pane (`restore::save`'s input).
-pub(crate) type Histories = Vec<(PaneUuid, Vec<u8>)>;
 
 /// The owner handle the tab gives its panes ([`PaneHost`]).
 ///
@@ -255,8 +252,9 @@ impl PaneHost for TabHost {
         history: u32,
         program: bool,
         goes_with_it: bool,
+        kept: bool,
     ) -> Option<bt_core::Stream> {
-        crate::hold_service::open_local(pane, launch, history, program, goes_with_it)
+        crate::hold_service::open_local(pane, launch, history, program, goes_with_it, kept)
     }
 
     fn end_kept_terminal(&self, pane: &bt_core::PaneUuid) {
@@ -2700,24 +2698,18 @@ impl TerminalTab {
             .or_else(|| session.program_mark())
     }
 
-    /// What session restore saves of this tab and, with
-    /// `with_history`, its panes' scrollback (`(tab id, bytes)`). `None` if a
+    /// What session restore saves of this tab. `None` if a
     /// pane has nothing live to save ([`TerminalPane::saved`]): a tab whose
     /// tree would not match its panes is not saved at all.
-    pub(crate) fn saved_tab(&self, with_history: bool) -> Option<(SavedTab, Histories)> {
+    pub(crate) fn saved_tab(&self) -> Option<SavedTab> {
         // A tool of bateri's (the page inspector) is no pane of the person's: it is not saved and
         // does not come back, and the panes beside it are saved as they were.
         let (tools, panes): (Vec<_>, Vec<_>) =
             self.panes().into_iter().partition(|pane| pane.is_tool());
         let tools: Vec<u64> = tools.iter().map(|pane| pane.id()).collect();
         let mut saved = Vec::with_capacity(panes.len());
-        let mut histories = Vec::new();
         for pane in &panes {
-            let (entry, history) = pane.saved(with_history)?;
-            if let Some(history) = history {
-                histories.push((entry.uuid.clone(), history));
-            }
-            saved.push(entry);
+            saved.push(pane.saved()?);
         }
         let ids: Vec<u64> = panes.iter().map(|pane| pane.id()).collect();
         let (shape, cards) =
@@ -2737,7 +2729,7 @@ impl TerminalTab {
             group: None,
             id: Some(self.number()),
         };
-        Some((tab, histories))
+        Some(tab)
     }
 
     /// The share of the tab's content area the place of the pane `pane` takes: its card's, or the

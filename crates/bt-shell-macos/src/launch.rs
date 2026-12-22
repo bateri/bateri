@@ -646,6 +646,11 @@ pub(crate) struct Held {
     /// and every pane the user opened leave the shell. The pane keeps it for session restore,
     /// which starts the pipe again with it.
     pub(crate) close_at_end: bool,
+    /// The pane is a program's and no shell follows it: the server does not keep its terminal to
+    /// be started again after a restart of the server (`PaneInfo::program_only` in the kablo service). Not saved:
+    /// a restored pane that closes at the end asks for nothing to be kept, and one that was kept
+    /// the first time stays kept by the server.
+    pub(crate) program_only: bool,
     /// Who asked for the pane, in the words its tab's card says them ("Claude (t4)"): a pane a
     /// program on a server asked for. Kept by the pane for its card and session restore; never
     /// on the pipe's command line, which only says what the pipe does.
@@ -728,17 +733,6 @@ impl Note {
         line.extend_from_slice(b"\x1b[0m\r\n");
         line
     }
-}
-
-/// `history` (if any) with `note` under it, on a line of its own: the
-/// replay of a pane that fell back to a new shell.
-pub(crate) fn fallen_back(history: Option<Vec<u8>>, note: Note) -> Vec<u8> {
-    let mut replay = history.unwrap_or_default();
-    if !replay.is_empty() && !replay.ends_with(b"\n") {
-        replay.extend_from_slice(b"\r\n");
-    }
-    replay.extend_from_slice(&note.line());
-    replay
 }
 
 #[cfg(test)]
@@ -841,6 +835,7 @@ mod tests {
         let held = super::Held {
             args: vec!["-p".to_owned(), "2222".to_owned(), "--first".to_owned()],
             close_at_end: false,
+            program_only: false,
             resume: None,
             opener: None,
         };
@@ -884,6 +879,7 @@ mod tests {
                 terminal: "t9".to_owned(),
             }),
             close_at_end: true,
+            program_only: false,
             opener: Some("Claude (t4)".to_owned()),
         };
         let (_, args) = super::held_command(&held, &environment, &[]).expect("a command");
@@ -921,6 +917,7 @@ mod tests {
         let held = super::Held {
             args: vec!["-p".to_owned(), "2222".to_owned(), "ada@prod".to_owned()],
             close_at_end: false,
+            program_only: false,
             resume: Some(super::Resume {
                 account: "ada@prod:2222 via jump:22".to_owned(),
                 terminal: "b-0123".to_owned(),
@@ -946,24 +943,13 @@ mod tests {
         );
     }
 
-    use super::{Note, fallen_back};
+    use super::Note;
 
-    /// The fallback's note sits on a line of its own under the history,
-    /// dim, and resets what the history left on.
+    /// The fallback's note is a dim line of its own, and resets the pen around it.
     #[test]
     fn the_fallback_note_has_a_line_of_its_own() {
         let kind = Note::Server;
         let note = format!("\x1b[0m\x1b[2m{}\x1b[0m\r\n", kind.text());
         assert_eq!(kind.line(), note.as_bytes());
-        assert_eq!(fallen_back(None, kind), note.as_bytes());
-        assert_eq!(fallen_back(Some(Vec::new()), kind), note.as_bytes());
-        assert_eq!(
-            fallen_back(Some(b"$ ls\r\n".to_vec()), kind),
-            [&b"$ ls\r\n"[..], note.as_bytes()].concat()
-        );
-        assert_eq!(
-            fallen_back(Some(b"\x1b[1m$ half".to_vec()), kind),
-            [&b"\x1b[1m$ half\r\n"[..], note.as_bytes()].concat()
-        );
     }
 }

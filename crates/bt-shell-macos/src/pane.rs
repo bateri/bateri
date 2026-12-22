@@ -300,7 +300,9 @@ pub trait PaneHost {
     /// ([`bt_shell_common::open_with::CLIENT_WAIT_MS`]). `goes_with_it`: the pane goes when its
     /// terminal does ([`bt_shell_common::child::PaneRuns::ends_with_its_terminal`]), so a terminal
     /// it was to show that is not there any more ends it, and no other is made in its place
-    /// ([`bt_shell_common::kablo::service::LocalAsk::goes_with_its_terminal`]).
+    /// ([`bt_shell_common::kablo::service::LocalAsk::goes_with_its_terminal`]). `kept`: the pane
+    /// shows a shell, and its terminal is kept to be started again
+    /// ([`bt_shell_common::kablo::service::LocalAsk::kept`]).
     fn open_local_terminal(
         &self,
         _pane: &PaneUuid,
@@ -308,6 +310,7 @@ pub trait PaneHost {
         _history: u32,
         _program: bool,
         _goes_with_it: bool,
+        _kept: bool,
     ) -> Option<bt_core::Stream> {
         None
     }
@@ -3687,37 +3690,28 @@ impl TerminalPane {
         self.ivars().zoom.get()
     }
 
-    /// What session restore saves of this pane and, with
-    /// `with_history`, its scrollback as VT bytes ([`Session::final_history`];
-    /// an empty one is no file). `None` for a pane without a session or whose
+    /// What session restore saves of this pane. `None` for a pane without a session or whose
     /// closing has begun: there is nothing live to save.
-    ///
-    /// **Quit only**: `final_history` leaves the alternate screen for good
-    /// (`AppDelegate::shutdown` calls this once, before `begin_close`).
-    pub(crate) fn saved(&self, with_history: bool) -> Option<(SavedPane, Option<Vec<u8>>)> {
+    pub(crate) fn saved(&self) -> Option<SavedPane> {
         if self.is_closed() {
             return None;
         }
         let session = self.session()?;
-        let history = with_history
-            .then(|| session.final_history())
-            .filter(|bytes| !bytes.is_empty());
         let (dir, remote_line) = saved_while_waiting(
             session.working_directory(),
             session.remote_line(),
             !session.child_settled(),
             &self.ivars().born_with.borrow(),
         );
-        let pane = SavedPane {
+        Some(SavedPane {
             uuid: self.ivars().uuid.clone(),
             dir,
             zoom_steps: self.zoom().steps(),
             remote_line,
             kept: self.saved_kept(),
-            history: history.is_some(),
+            history: false,
             runs: self.ivars().runs.borrow().clone(),
-        };
-        Some((pane, history))
+        })
     }
 
     /// The terminal a server keeps that this pane shows, as session restore saves it: the
@@ -3764,6 +3758,12 @@ impl TerminalPane {
     /// is asked to run, and where.
     pub(crate) fn program_start(&self) -> Option<crate::launch::ProgramStart> {
         self.ivars().program.borrow().clone()
+    }
+
+    /// Whether nothing follows the program the pane was asked for on a server
+    /// ([`Held::program_only`]).
+    pub(crate) fn program_only(&self) -> bool {
+        self.ivars().asked_for.borrow().program_only
     }
 
     /// Who asked for this pane, when a program on a server did ("Claude (t4)"), while the pane
@@ -4361,12 +4361,14 @@ impl TerminalPane {
     /// The stream's ops read the pane's terminal from the outside, by the program's pid
     /// ([`jobs::StreamTty`]): `shell_parent` says how the shell is found below it. `program`
     /// is a child that is a program started in the shell's place: it asks its terminal the
-    /// moment it starts, and its questions are kept for this pane.
+    /// moment it starts, and its questions are kept for this pane. `pipe`: the child is the pipe
+    /// to a terminal on a server, which is not kept to be started again — the server's is.
     fn local_terminal(
         &self,
         options: &SessionOptions,
         shell_parent: ShellParent,
         program: bool,
+        pipe: bool,
     ) -> Option<bt_core::Stream> {
         // A tool's process is the pane's own and ends with it: no terminal of kablo's, which
         // would keep it past bateri, and no row for it in the ledger.
@@ -4377,12 +4379,16 @@ impl TerminalPane {
         // A program's pane goes with its terminal: one that is gone before the pane comes for it
         // is not made again as a shell.
         let goes_with_it = self.ivars().runs.borrow().ends_with_its_terminal();
+        // What shows a shell is started again after the Mac's restart; a program, and the pipe
+        // to a server's terminal, are not.
+        let kept = !program && !pipe && !goes_with_it;
         let stream = self.host().open_local_terminal(
             self.uuid(),
             &options.child_launch(),
             history,
             program,
             goes_with_it,
+            kept,
         )?;
         *self.ivars().born_with.borrow_mut() = (
             options.working_directory.clone(),
@@ -4638,6 +4644,7 @@ impl TerminalPane {
         if let Some(held) = &held {
             self.ivars().asked_for.replace(AskedFor {
                 close_at_end: held.close_at_end,
+                program_only: held.program_only,
                 opener: held.opener.clone(),
             });
         }
@@ -4795,7 +4802,7 @@ impl TerminalPane {
             // and OSC 7's named authority count as local. One `gethostname`
             // per pane; the timed run's tokens do not depend on it.
             hostname: crate::links::hostname(),
-            // A restored pane's scrollback; `None` everywhere else.
+            // The note line a restored pane starts with; `None` everywhere else.
             replay,
             // A program that writes pencere frames is answered, and its view is
             // shown, in every pane but a timed run's: there the program is the
@@ -4807,7 +4814,7 @@ impl TerminalPane {
         // A terminal window without a shell is an empty box; what to do is the caller's call
         // (first window: the process exits; later ones: that window closes).
         let (session, shell_parent) =
-            match self.local_terminal(&options, shell_parent, starts_program) {
+            match self.local_terminal(&options, shell_parent, starts_program, held.is_some()) {
                 // The shell runs in a terminal of kablo's on this Mac and the session reads its
                 // bytes; the child's parent there is what it is for a shell started here.
                 Some(stream) => (Session::streamed(options, wake, stream)?, shell_parent),
@@ -10517,6 +10524,8 @@ impl TerminalPane {
 struct AskedFor {
     /// The pane closes when its terminal ends.
     close_at_end: bool,
+    /// Nothing follows the program it was asked for ([`Held::program_only`]).
+    program_only: bool,
     /// Who asked for it, as its tab's card says.
     opener: Option<String>,
 }

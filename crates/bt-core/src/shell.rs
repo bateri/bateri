@@ -212,8 +212,8 @@ pub(crate) enum BlockKey {
         shell: RemoteShell,
         id: u32,
     },
-    /// `id` is unique within one saved history only; `stripe` is never
-    /// [`Stripe::Running`] (the snapshot writes only finished blocks).
+    /// `id` is unique within one kept history only; `stripe` is never
+    /// [`Stripe::Running`] (only a finished block is written as a saved one).
     Saved {
         id: u32,
         stripe: Stripe,
@@ -284,17 +284,6 @@ pub enum ShellPhase {
     Running,
     /// `D` — the command finished, the new prompt has not arrived yet. The code is in `last_exit`.
     Finished,
-}
-
-/// [`ShellLog::history_cut`]'s answer: where the quit-time snapshot stops.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HistoryCut {
-    /// The shell is at `Input`: before the top row of this block's anchor.
-    Anchor(u32),
-    /// No shell state at all: before the cursor's row.
-    BeforeCursor,
-    /// A command is running or between commands: through the cursor's row.
-    ThroughCursor,
 }
 
 /// A block's fate — the raw record the ledger keeps.
@@ -2245,35 +2234,6 @@ impl BlockLog {
     fn index_of(&self, id: u32) -> Option<usize> {
         let at = id.checked_sub(self.first)? as usize;
         (at < self.entries.len()).then_some(at)
-    }
-}
-
-/// The ledgers' copy the quit-time snapshot resolves anchors with
-/// ([`ShellLog::saved_stripes`]).
-pub(crate) struct SavedStripes {
-    local: BlockLog,
-    remote: Option<(RemoteShell, BlockLog)>,
-    running: RunningBlocks,
-}
-
-impl SavedStripes {
-    /// The colour a saved anchor carries; `None` → the row is saved without
-    /// one. A block **running** at quit is `None` too: the command dies with
-    /// the shell, `accent` would claim it still runs and there is no neutral
-    /// role — "unknown is not drawn".
-    pub(crate) fn stripe(&self, key: BlockKey) -> Option<Stripe> {
-        if self.running.is(key) {
-            return None;
-        }
-        match key {
-            BlockKey::Local(id) => self.local.finished_stripe(id),
-            BlockKey::Remote { shell, id } => self
-                .remote
-                .as_ref()
-                .filter(|(saved, _)| *saved == shell)
-                .and_then(|(_, blocks)| blocks.finished_stripe(id)),
-            BlockKey::Saved { stripe, .. } => Some(stripe),
-        }
     }
 }
 
@@ -4281,20 +4241,6 @@ impl ShellLog {
         }
     }
 
-    /// An owned copy of what [`Self::stripe`] reads, for the quit-time
-    /// snapshot ([`crate::Session::final_history`]): the snapshot walks the
-    /// grid under `Term` and the leaf lock does not go there. A copy of the
-    /// two ledgers (16 bytes a block), once per pane at quit.
-    pub(crate) fn saved_stripes(&self) -> SavedStripes {
-        SavedStripes {
-            local: self.local.blocks.clone(),
-            remote: self
-                .remote_shell
-                .map(|shell| (shell, self.remote.blocks.clone())),
-            running: self.running_blocks(),
-        }
-    }
-
     /// The identity of the block being written while the phase is `Input` —
     /// **without looking** at the mirror's state (the unconditional-mirror form of
     /// [`Self::suppressed_input`]).
@@ -4313,21 +4259,6 @@ impl ShellLog {
             (id, Outcome::Pending { .. }) => Some(id),
             (_, Outcome::Finished { .. }) => None,
         }
-    }
-
-    /// Where the quit-time snapshot of the scrollback stops
-    /// ([`crate::Session::final_history`]).
-    ///
-    /// The anchor arm is [`Self::input_block`]'s answer, i.e. the `blocks`
-    /// tier too (its prompt is the user's but carries our anchor); the
-    /// "no state" arm is a shell that never marked — integration off or a
-    /// shell we have no wrapper for — whose cursor row is the prompt.
-    pub(crate) fn history_cut(&self) -> HistoryCut {
-        if self.local.state.is_none() {
-            return HistoryCut::BeforeCursor;
-        }
-        self.input_block()
-            .map_or(HistoryCut::ThroughCursor, HistoryCut::Anchor)
     }
 
     /// The identity of the block the user is **typing right now** — `Some` if the

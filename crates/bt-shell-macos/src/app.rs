@@ -49,9 +49,7 @@ use objc2_foundation::{
 use crate::arrange::Hold;
 use crate::embed;
 use crate::ids;
-use crate::launch::{
-    self, Held, Identity, Integration, Launch, Note, ProcessEnv, Resume, fallen_back,
-};
+use crate::launch::{self, Held, Identity, Integration, Launch, Note, ProcessEnv, Resume};
 use crate::leaving::{self, QuitKind};
 use crate::menu::ShellMenuDelegate;
 use crate::moves::{self, Joins, Move, Plan, Refusal, Slot, Step};
@@ -62,7 +60,7 @@ use crate::restore::{self, Frame, Saved, SavedKept, SavedPane, SavedWindow};
 use crate::settings_window::SettingsWindow;
 use crate::split::{Axis, Direction, Tree};
 use crate::ssh_route::{self, Masters};
-use crate::tab::{Histories, TabHost, TerminalTab};
+use crate::tab::{TabHost, TerminalTab};
 use crate::tab_drag::{Carried, Landed, TabDragSource};
 use crate::tab_merge::{End, Merge};
 use crate::tabs::{self, Landing};
@@ -373,8 +371,8 @@ pub(crate) enum Opening {
     /// pane; by ⌘T's rule, to the same host from a remote pane.
     /// The axis is carried by [`AppDelegate::open_split`].
     Split,
-    /// Session restore: a saved pane — its directory, identity, zoom,
-    /// history and ready remote line come from the save, not from a `from`
+    /// Session restore: a saved pane — its directory, identity, zoom
+    /// and ready remote line come from the save, not from a `from`
     /// ([`restored_launch`]).
     Restore,
 }
@@ -510,6 +508,7 @@ fn held_start(
     (program == "ssh" && !args.is_empty() && pipe_installed(integration)).then(|| Held {
         args: args.to_vec(),
         close_at_end: false,
+        program_only: false,
         resume: None,
         opener: None,
     })
@@ -578,8 +577,9 @@ fn restore_dir(
     ))
 }
 
-/// A saved pane's start: its directory, its identity, its history and its remote target's
-/// line **ready, not run** — the user's ⏎ connects.
+/// A saved pane's start: its directory, its identity and its remote target's line **ready, not
+/// run** — the user's ⏎ connects. What was on its screen is not the layout's: the terminal is
+/// shown again, or started again with it.
 ///
 /// A pane that showed a terminal a server keeps is different: its first program is the pipe to
 /// that terminal again, asked for by name ([`Held::resume`]) — no line is typed and nothing is
@@ -590,22 +590,18 @@ fn restore_dir(
 /// terminal can be asked for ([`crate::hold_service::keeps`]: the ledger has it as one meant to
 /// live, on an account it can reach again). When it cannot — it was ended, or the record of it
 /// is gone — the pane
-/// is today's: a shell with the line ready, and a note under the history that says what
-/// became of the terminal.
+/// is today's: a shell with the line ready, and a note that says what became of the terminal.
 ///
 /// A directory that no longer exists is the session's to handle (an unreachable one is
 /// inherited, `SessionOptions::working_directory`).
-fn restored_launch(
-    pane: &SavedPane,
-    replay: Option<Vec<u8>>,
-    keeps: impl Fn(&SavedKept) -> bool,
-) -> Launch {
+fn restored_launch(pane: &SavedPane, keeps: impl Fn(&SavedKept) -> bool) -> Launch {
     let ready = || pane.remote_line.clone().map(InitialInput::ready);
     let (held, initial_input, replay) = match &pane.kept {
         Some(kept) if keeps(kept) => (
             Some(Held {
                 args: kept.args.clone(),
                 close_at_end: kept.close_at_end,
+                program_only: kept.close_at_end,
                 resume: Some(Resume {
                     account: kept.account.clone(),
                     terminal: kept.terminal.as_str().to_owned(),
@@ -613,10 +609,10 @@ fn restored_launch(
                 opener: kept.opener.clone(),
             }),
             None,
-            replay,
+            None,
         ),
-        Some(_) => (None, ready(), Some(fallen_back(replay, Note::Server))),
-        None => (None, ready(), replay),
+        Some(_) => (None, ready(), Some(Note::Server.line())),
+        None => (None, ready(), None),
     };
     Launch {
         working_directory: pane.dir.clone(),
@@ -1126,9 +1122,6 @@ pub(crate) struct Ivars {
     /// quit removes the marker there, by the directory alone, because the launch may have let go
     /// of its lock ([`AppDelegate::mark_clean_quit`]).
     attempt_dir: RefCell<Option<PathBuf>>,
-    /// The launch before this one read the session and never settled
-    /// ([`restore::AttemptMode::Safe`]): what went through a parser then is not read again.
-    safe_restore: Cell<bool>,
     /// Window ▸ Pin Hotkey Window: the hotkey window stays where the focus leaves it. In memory
     /// only, gone with the application (a pin is a state of now, `[hotkey_window]
     /// hide_on_click_away = false` is the lasting choice).
@@ -2908,7 +2901,6 @@ impl AppDelegate {
             skip_restore: Cell::new(skip_restore),
             gave_up: Cell::new(false),
             attempt_dir: RefCell::new(None),
-            safe_restore: Cell::new(false),
             hotkey_pinned: Cell::new(false),
             global_keys: RefCell::new(None),
             hotkey_registration: RefCell::new(bt_shell_common::hotkey::Registration::new()),
@@ -3209,6 +3201,7 @@ impl AppDelegate {
                 .and_then(|program| program.directory.clone())
                 .or_else(|| crate::hold_service::take_directory(pane.id())),
             program: program.map(|program| program.argv),
+            program_only: pane.program_only(),
         })
     }
 
@@ -3534,7 +3527,7 @@ impl AppDelegate {
         let Some(lock) = lock.as_ref() else {
             return;
         };
-        let (saved, _) = self.saved_session(false);
+        let saved = self.saved_session();
         if let Err(error) = restore::save_layout(lock, &saved) {
             eprintln!("bateri: could not save the window layout: {error}");
         }
@@ -4855,7 +4848,6 @@ impl AppDelegate {
                             "bateri: the launch before did not settle; its terminals come back \
                              without their past"
                         );
-                        self.ivars().safe_restore.set(true);
                         crate::hold_service::without_past();
                     }
                     restore::AttemptMode::GiveUp => {
@@ -4948,12 +4940,11 @@ impl AppDelegate {
     /// Takes the saved layout, under the directory's `lock` (a timed run, an
     /// unbundled process, an unresolvable home and the lock held by another
     /// instance have none: [`AppDelegate::restore_lock`]). No or an unreadable layout
-    /// ([`restore::take`] deletes it before anything is replayed) falls to today's single
-    /// window. The histories of a launch that did not settle are not read. The lock stays in
+    /// ([`restore::take`] deletes it before anything is built from it) falls to today's single
+    /// window. The lock stays in
     /// [`Ivars::restore_lock`] for the save at quit.
     fn take_saved(&self, lock: restore::Lock) -> Option<Saved> {
-        // The histories went through a parser in the launch that did not settle.
-        let saved = restore::take(&lock, !self.ivars().safe_restore.get());
+        let saved = restore::take(&lock);
         self.ivars().restore_lock.replace(Some(lock));
         saved
     }
@@ -5102,8 +5093,7 @@ impl AppDelegate {
 
     /// A saved pane's birth package: [`AppDelegate::pane_launch`]'s without a
     /// `from` ([`Opening::Restore`]), with the save's start
-    /// ([`restored_launch`]: directory, identity, ready remote line, history
-    /// read and deleted here) and point-size step. `None`: the pane does not
+    /// ([`restored_launch`]: directory, identity, ready remote line) and point-size step. `None`: the pane does not
     /// come back — a pane a program on a server asked for, whose terminal is gone
     /// ([`gone_with_its_terminal`]).
     fn restored_pane_launch(&self, tab: u64, pane: &SavedPane) -> Option<(embed::Config, Theme)> {
@@ -5111,16 +5101,7 @@ impl AppDelegate {
         // does ([`held_start`]); without it the pane is a shell, and says what became of the
         // terminal.
         let piped = pipe_installed(&self.shell_integration().env);
-        let replay = if pane.history {
-            self.ivars()
-                .restore_lock
-                .borrow()
-                .as_ref()
-                .and_then(|lock| restore::history(lock, &pane.uuid))
-        } else {
-            None
-        };
-        let mut start = restored_launch(pane, replay, |kept| {
+        let mut start = restored_launch(pane, |kept| {
             piped && crate::hold_service::keeps(&kept.account, &kept.terminal)
         });
         let terminal_here = crate::hold_service::local_terminal(&pane.uuid).is_some();
@@ -5194,10 +5175,9 @@ impl AppDelegate {
     /// Session restore's save, at the head of
     /// [`AppDelegate::shutdown`], before any pane closes. **One-shot**: it
     /// takes the lock — a second `shutdown` would find sessionless panes and
-    /// overwrite the save with nothing. `restore_windows = "off"` deletes what
-    /// is left; `"layout"` saves without scrollback; `"all"` with it. No
-    /// window → nothing to restore, deleted ([`restore::save`]). Without a lock
-    /// (timed run, unbundled, another instance) nothing is touched.
+    /// overwrite the save with nothing. No window → nothing to restore, deleted
+    /// ([`restore::save`]). Without a lock (timed run, unbundled, another
+    /// instance) nothing is touched.
     fn save_session(&self) {
         let ends = self.ivars().end_kept.get();
         // A launch that skipped the restore holds no lock; Quit and End Programs takes it for
@@ -5211,7 +5191,7 @@ impl AppDelegate {
         let result = if ends {
             restore::clear(&lock)
         } else {
-            let (saved, histories) = self.saved_session(true);
+            let saved = self.saved_session();
             if saved.windows.is_empty() {
                 eprintln!(
                     "bateri: no window could be saved at quit ({} open); the saved windows \
@@ -5219,7 +5199,7 @@ impl AppDelegate {
                     self.windows().len()
                 );
             }
-            restore::save(&lock, &saved, &histories)
+            restore::save(&lock, &saved)
         };
         if let Err(e) = result {
             eprintln!("bateri: could not save the session: {e}");
@@ -5251,7 +5231,7 @@ impl AppDelegate {
     /// no key window and the Settings window can be key and main). A tab
     /// with nothing live to save is left out, a window without tabs too
     /// ([`TerminalTab::saved_tab`]).
-    fn saved_session(&self, with_history: bool) -> (Saved, Histories) {
+    fn saved_session(&self) -> Saved {
         let app = NSApplication::sharedApplication(self.mtm());
         let key = app
             .keyWindow()
@@ -5263,7 +5243,6 @@ impl AppDelegate {
             })
             .or_else(|| self.front_terminal_window());
         let mut windows = Vec::new();
-        let mut histories = Vec::new();
         for window in self.windows() {
             // A window that gave up its last tab and is closing has none.
             let Some(selected) = window.try_selected_tab().map(|tab| tab.id()) else {
@@ -5273,13 +5252,12 @@ impl AppDelegate {
             let mut saved_ids = Vec::new();
             let mut selected_index = 0;
             for live in window.tabs() {
-                let Some((tab, tab_histories)) = live.saved_tab(with_history) else {
+                let Some(tab) = live.saved_tab() else {
                     continue;
                 };
                 if live.id() == selected {
                     selected_index = tabs.len();
                 }
-                histories.extend(tab_histories);
                 tabs.push(tab);
                 saved_ids.push(live.id());
             }
@@ -5313,7 +5291,7 @@ impl AppDelegate {
                 hotkey: window.hotkey_name().map(str::to_owned),
             });
         }
-        (Saved { windows }, histories)
+        Saved { windows }
     }
 
     /// The quiet stamp of the timed run's measured pane (`quiet=`).
@@ -5446,8 +5424,8 @@ impl AppDelegate {
 
     /// The ids the command palette chose last, the latest first ([`bt_shell_common::palette::Recent`]).
     /// The file is read once, from the session directory's lock this process holds; without one
-    /// (a timed run, an unbundled process, another instance holds it) or under
-    /// `restore_windows = "off"` Recent lives in memory only.
+    /// (a timed run, an unbundled process, another instance holds it) Recent lives in
+    /// memory only.
     pub(crate) fn palette_recent(&self) -> Vec<String> {
         let mut slot = self.ivars().palette_recent.borrow_mut();
         let recent = slot.get_or_insert_with(|| {
@@ -5847,6 +5825,7 @@ impl AppDelegate {
             held: Some(Held {
                 args,
                 close_at_end: false,
+                program_only: false,
                 resume: Some(Resume {
                     account: found.account.clone(),
                     terminal: found.terminal.as_str().to_owned(),
@@ -6739,6 +6718,7 @@ impl AppDelegate {
                     resume: None,
                     // The pane is the program's and no more: it goes when the program does.
                     close_at_end: true,
+                    program_only: true,
                     opener: None,
                 }),
                 program: Some(launch::ProgramStart {
@@ -9618,10 +9598,10 @@ mod tests {
             runs: PaneRuns::UserShell,
         };
         let nothing_kept = |_: &SavedKept| -> bool { panic!("no terminal is asked about") };
-        let launch = restored_launch(&pane, Some(b"ls\r\n".to_vec()), nothing_kept);
+        let launch = restored_launch(&pane, nothing_kept);
         assert_eq!(launch.uuid, Some(id));
         assert_eq!(launch.working_directory, pane.dir);
-        assert_eq!(launch.replay.as_deref(), Some(&b"ls\r\n"[..]));
+        assert_eq!(launch.replay, None, "the layout has nothing of the screen");
         assert_eq!(
             launch.initial_input,
             Some(InitialInput::ready("ssh prod")),
@@ -9632,10 +9612,7 @@ mod tests {
             remote_line: None,
             ..pane
         };
-        assert_eq!(
-            restored_launch(&local, None, nothing_kept).initial_input,
-            None
-        );
+        assert_eq!(restored_launch(&local, nothing_kept).initial_input, None);
     }
 
     fn kept_pane() -> SavedPane {
@@ -9673,7 +9650,7 @@ mod tests {
     #[test]
     fn a_restored_pane_a_program_asked_for_is_the_program_s_again() {
         let pane = asked_pane();
-        let launch = restored_launch(&pane, None, |_| true);
+        let launch = restored_launch(&pane, |_| true);
         let held = launch.held.as_ref().expect("the pipe again");
         assert!(held.close_at_end);
         assert_eq!(held.opener.as_deref(), Some("Claude (t4)"));
@@ -9682,7 +9659,7 @@ mod tests {
         if let Some(kept) = &mut stays.kept {
             kept.close_at_end = false;
         }
-        let held = restored_launch(&stays, None, |_| true)
+        let held = restored_launch(&stays, |_| true)
             .held
             .expect("the pipe again");
         assert!(!held.close_at_end);
@@ -9695,10 +9672,10 @@ mod tests {
     #[test]
     fn a_pane_that_closes_with_its_terminal_does_not_come_back_without_it() {
         let pane = asked_pane();
-        let launch = restored_launch(&pane, None, |_| false);
+        let launch = restored_launch(&pane, |_| false);
         assert!(gone_with_its_terminal(&pane, &launch, false));
         let users = kept_pane();
-        let launch = restored_launch(&users, None, |_| false);
+        let launch = restored_launch(&users, |_| false);
         assert!(!gone_with_its_terminal(&users, &launch, false));
     }
 
@@ -9710,7 +9687,7 @@ mod tests {
             let mut pane = kept_pane();
             pane.kept = None;
             pane.runs = runs;
-            let launch = restored_launch(&pane, None, |_| false);
+            let launch = restored_launch(&pane, |_| false);
             (
                 gone_with_its_terminal(&pane, &launch, false),
                 gone_with_its_terminal(&pane, &launch, true),
@@ -9723,12 +9700,11 @@ mod tests {
     }
 
     /// A pane that showed a terminal a server keeps comes back as the pipe to it, asked for by
-    /// name: nothing is typed, the saved history is replayed as it is, and the arguments only
-    /// say which server it is.
+    /// name: nothing is typed, and the arguments only say which server it is.
     #[test]
     fn a_restored_pane_that_showed_a_terminal_on_a_server_shows_it_again() {
         let pane = kept_pane();
-        let launch = restored_launch(&pane, Some(b"ls\r\n".to_vec()), |kept| {
+        let launch = restored_launch(&pane, |kept| {
             kept.account == "ada@prod:2222" && kept.terminal.as_str() == "b-0123"
         });
         assert_eq!(
@@ -9736,6 +9712,7 @@ mod tests {
             Some(Held {
                 args: vec!["-p".to_owned(), "2222".to_owned(), "prod".to_owned()],
                 close_at_end: false,
+                program_only: false,
                 resume: Some(Resume {
                     account: "ada@prod:2222".to_owned(),
                     terminal: "b-0123".to_owned(),
@@ -9744,30 +9721,23 @@ mod tests {
             })
         );
         assert_eq!(launch.initial_input, None, "nothing is written to a shell");
-        assert_eq!(launch.replay.as_deref(), Some(&b"ls\r\n"[..]));
+        assert_eq!(launch.replay, None);
         assert_eq!(launch.uuid, Some(pane.uuid));
     }
 
     /// The terminal was ended with the bateri that showed it, or the record of it is gone: the
     /// pane is a shell again, the line that reaches the server waits for the user's ⏎, and a note
-    /// under the history says what became of the terminal — a pane is never silently a new
-    /// shell.
+    /// says what became of the terminal — a pane is never silently a new shell.
     #[test]
     fn a_restored_pane_whose_terminal_is_no_longer_kept_is_a_shell_with_a_note() {
         let pane = kept_pane();
-        let launch = restored_launch(&pane, Some(b"ls\r\n".to_vec()), |_| false);
+        let launch = restored_launch(&pane, |_| false);
         assert_eq!(launch.held, None);
         assert_eq!(
             launch.initial_input,
             Some(InitialInput::ready("ssh -p 2222 prod"))
         );
-        assert_eq!(
-            launch.replay,
-            Some([&b"ls\r\n"[..], &Note::Server.line()].concat())
-        );
-        // The setting that keeps no scrollback keeps the note.
-        let bare = restored_launch(&pane, None, |_| false);
-        assert_eq!(bare.replay, Some(Note::Server.line()));
+        assert_eq!(launch.replay, Some(Note::Server.line()));
     }
 
     fn frame(x: f64, y: f64, width: f64, height: f64) -> Frame {
@@ -10031,6 +10001,7 @@ mod tests {
         let expected = Some(Held {
             args: vec!["-p".to_owned(), "2222".to_owned(), "prod".to_owned()],
             close_at_end: false,
+            program_only: false,
             resume: None,
             opener: None,
         });
@@ -10110,6 +10081,7 @@ mod tests {
         let chosen = Held {
             args: vec!["rasp".to_owned()],
             close_at_end: false,
+            program_only: false,
             resume: Some(Resume {
                 account: "u@rasp:22".to_owned(),
                 terminal: "b-7".to_owned(),

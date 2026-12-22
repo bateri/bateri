@@ -560,6 +560,12 @@ impl<'a> World<'a> {
                     // command follows the program with the login shell, on every machine), so the
                     // pane goes when the terminal does.
                     close_at_end: true,
+                    // A shell that was asked for, or a program followed by one, is kept to be
+                    // started again; a program alone is not.
+                    program_only: matches!(
+                        message::runs(place),
+                        PaneRuns::Program { keep_open: false }
+                    ),
                     opener: Some(opener),
                 }),
                 uuid: None,

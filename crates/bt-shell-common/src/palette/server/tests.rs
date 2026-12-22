@@ -96,6 +96,7 @@ fn a_terminal_in_the_background_says_what_it_is_where_and_for_how_long() {
 #[test]
 fn the_facts_of_a_terminal_come_from_what_the_server_said_of_it() {
     let background = Background {
+        sleeping: false,
         account: ACCOUNT.to_owned(),
         host: "rasp".to_owned(),
         argv: Vec::new(),
@@ -117,6 +118,7 @@ fn the_facts_of_a_terminal_come_from_what_the_server_said_of_it() {
     assert_eq!(facts.running, Some(Duration::from_secs(720)));
     // A label is what a person called it; a shell waiting has run nothing.
     let labelled = Background {
+        sleeping: false,
         label: Some("review".to_owned()),
         front_is_own: Some(true),
         ..background

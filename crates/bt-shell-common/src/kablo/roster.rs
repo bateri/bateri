@@ -53,6 +53,8 @@ pub struct Background {
     pub argv: Vec<String>,
     /// The terminal's name on the server.
     pub terminal: SessionId,
+    /// The server restarted since: nothing runs in it until it is opened.
+    pub sleeping: bool,
     /// The program in front of the terminal, as the server last said.
     pub program: Option<String>,
     /// The directory of that program on the server.
@@ -83,6 +85,8 @@ pub enum Activity {
     Idle { since: Option<u64> },
     /// The server did not say (a relay from before the times, a program it could not read).
     Unknown,
+    /// Nothing runs: the server restarted, and the terminal waits to be opened.
+    Sleeping,
 }
 
 impl Background {
@@ -114,6 +118,9 @@ impl Background {
     /// What the terminal is doing at `now`, in seconds of the clock the caller measures against
     /// (the Unix epoch of this computer; the server's own is not known).
     pub fn activity(&self, now: u64) -> Activity {
+        if self.sleeping {
+            return Activity::Sleeping;
+        }
         activity_at(
             self.front_is_own,
             self.front_started,
@@ -155,6 +162,9 @@ pub struct Known {
     pub running: bool,
     /// The relay keeps failing: the program is alive but nobody can attach (kablo's `broken`).
     pub broken: bool,
+    /// The server restarted since: the program is gone, and the terminal is started again, with
+    /// its history, when it is opened.
+    pub sleeping: bool,
     /// How the program ended, when the server said.
     pub exit: Option<Exit>,
     /// The program in front, as the server last said.
@@ -192,6 +202,8 @@ impl Known {
             State::RUNNING
         } else if self.broken {
             State::BROKEN
+        } else if self.sleeping {
+            State::SLEEPING
         } else {
             State::ENDED
         };
@@ -223,6 +235,7 @@ impl Known {
 struct Entry {
     running: bool,
     broken: bool,
+    sleeping: bool,
     exit: Option<Exit>,
     size: Option<Size>,
     secret: bool,
@@ -325,6 +338,7 @@ impl Entry {
         Entry {
             running: status.state == State::RUNNING,
             broken: status.state == State::BROKEN,
+            sleeping: status.state == State::SLEEPING,
             exit: status.exit,
             size: Some(status.size),
             secret: status.secret,
@@ -384,6 +398,7 @@ impl Roster {
                 if let Some(entry) = self.terminals.get_mut(terminal) {
                     entry.running = false;
                     entry.broken = false;
+                    entry.sleeping = false;
                     entry.exit = Some(*exit);
                 }
             }
@@ -416,6 +431,7 @@ impl Roster {
                 terminal: id.clone(),
                 running: entry.running,
                 broken: entry.broken,
+                sleeping: entry.sleeping,
                 exit: entry.exit,
                 program: entry.program.clone(),
                 cwd: entry.cwd.clone(),
@@ -465,7 +481,7 @@ impl Roster {
     pub(super) fn exited(&self, hidden: impl Fn(&SessionId) -> bool) -> Vec<SessionId> {
         self.terminals
             .iter()
-            .filter(|(id, entry)| !entry.running && !hidden(id))
+            .filter(|(id, entry)| !entry.running && !entry.sleeping && !hidden(id))
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -482,12 +498,13 @@ impl Roster {
         let mut found: Vec<Background> = self
             .terminals
             .iter()
-            .filter(|(id, entry)| entry.running && !hidden(id))
+            .filter(|(id, entry)| (entry.running || entry.sleeping) && !hidden(id))
             .map(|(id, entry)| Background {
                 account: account.to_owned(),
                 host: host.to_owned(),
                 argv: argv.to_vec(),
                 terminal: id.clone(),
+                sleeping: entry.sleeping,
                 program: entry.program.clone(),
                 cwd: entry.cwd.clone(),
                 label: entry.label.clone(),
@@ -530,16 +547,21 @@ pub fn sort_recent_first(terminals: &mut [Background]) {
 /// background, in one dim line: how many, and where the card that lists them is. `last` is the
 /// terminals the previous line named for this server (sorted, as returned here in `told`); the
 /// line comes only when `waiting` is not what it named, so the same news is not told at every
-/// `ssh`. `None` when nothing waits or when the line was said for exactly these.
+/// `ssh`. A terminal that sleeps is not running and is not counted. `None` when nothing waits or
+/// when the line was said for exactly these.
 pub fn background_note(
     host: &str,
     waiting: &[Background],
     last: Option<&[SessionId]>,
 ) -> Option<(String, Vec<SessionId>)> {
-    if waiting.is_empty() {
+    let mut named: Vec<SessionId> = waiting
+        .iter()
+        .filter(|b| !b.sleeping)
+        .map(|b| b.terminal.clone())
+        .collect();
+    if named.is_empty() {
         return None;
     }
-    let mut named: Vec<SessionId> = waiting.iter().map(|b| b.terminal.clone()).collect();
     named.sort();
     if last == Some(&named[..]) {
         return None;

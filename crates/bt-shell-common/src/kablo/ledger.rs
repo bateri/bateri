@@ -78,7 +78,7 @@
 //! Without a path ([`Ledger::memory`]: a timed run, a process with no bundle) the
 //! same rows live in memory and nothing touches the disk.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -478,6 +478,9 @@ pub struct Ledger {
     path: Option<PathBuf>,
     /// Serializes the calls of this process and, without a path, is the ledger.
     rows: Mutex<Rows>,
+    /// The terminals this process could not start again ([`Ledger::unbind`]). Not written down:
+    /// the next bateri tries them again.
+    unstarted: Mutex<BTreeSet<(String, SessionId)>>,
     /// How many times the file was read ([`Ledger::loads`]).
     #[cfg(test)]
     loads: std::sync::atomic::AtomicUsize,
@@ -489,6 +492,7 @@ impl Ledger {
         Ledger {
             path: Some(path),
             rows: Mutex::new(Rows::default()),
+            unstarted: Mutex::new(BTreeSet::new()),
             #[cfg(test)]
             loads: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -499,6 +503,7 @@ impl Ledger {
         Ledger {
             path: None,
             rows: Mutex::new(Rows::default()),
+            unstarted: Mutex::new(BTreeSet::new()),
             #[cfg(test)]
             loads: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -607,6 +612,23 @@ impl Ledger {
                 (true, None)
             }
         })
+    }
+
+    /// The terminal is no pane's any more and is still meant to live: the pane it was in was
+    /// given another one because this one could not be started again. It is shown again by a
+    /// later launch, as a terminal no pane shows is ([`Ledger::unshown_local`]) — not by this
+    /// one, which has just seen it fail.
+    pub fn unbind(&self, account: &str, terminal: &SessionId) {
+        if let Ok(mut unstarted) = self.unstarted.lock() {
+            unstarted.insert((account.to_owned(), terminal.clone()));
+        }
+        self.change(|rows| match rows.position(account, terminal) {
+            Some(at) if rows.terminals[at].pane.is_some() => {
+                rows.terminals[at].pane = None;
+                (true, ())
+            }
+            _ => (false, ()),
+        });
     }
 
     /// What the pane `from` carried is carried by the pane `to` now: a terminal of this Mac whose
@@ -742,6 +764,10 @@ impl Ledger {
     /// built), or came back as an ordinary pane before the terminal could be reached. It is shown
     /// again, never ended: ending it would end a program the user did not close.
     pub fn unshown_local(&self, shown: &[PaneUuid]) -> Vec<SessionId> {
+        let unstarted = self
+            .unstarted
+            .lock()
+            .map_or_else(|_| BTreeSet::new(), |set| set.clone());
         self.read(|rows| {
             rows.terminals
                 .iter()
@@ -749,6 +775,8 @@ impl Ledger {
                     !row.ending
                         && local::is_account(&row.account)
                         && !row.pane.as_ref().is_some_and(|pane| shown.contains(pane))
+                        && !(row.pane.is_none()
+                            && unstarted.contains(&(row.account.clone(), row.terminal.clone())))
                 })
                 .map(|row| row.terminal.clone())
                 .collect()

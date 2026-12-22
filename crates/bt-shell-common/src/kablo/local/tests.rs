@@ -300,6 +300,54 @@ impl Drop for Ground {
 }
 
 impl Ground {
+    /// Kablo's processes of the ground die at once under whoever is attached, as in a crash: the
+    /// keeper of a terminal and the process that serves it. The server one is named by the
+    /// ground's own kablo (it is given no socket directory in its words).
+    fn crash(&self) {
+        let Ok(listing) = Command::new("ps").args(["-axo", "pid=,command="]).output() else {
+            return;
+        };
+        let home = self.home.to_string_lossy().into_owned();
+        for line in String::from_utf8_lossy(&listing.stdout).lines() {
+            let of_the_ground = line.contains(&home)
+                && (line.contains("kablo warden ") || line.contains("kablo relay "));
+            if of_the_ground
+                && let Some(pid) = line.split_whitespace().next().and_then(|w| w.parse().ok())
+            {
+                // SAFETY: a signal to a warden or a relay of this ground's own kablo.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+    }
+
+    /// The machine is switched off: every relay is told to stop as a shutdown tells it, then
+    /// every warden, what they ran is gone with them, and no socket is left. What was kept below
+    /// the ground's home stays.
+    fn switch_off(&self) {
+        for role in ["kablo relay ", "kablo warden "] {
+            let of_the_role = || -> Vec<i32> {
+                self.processes()
+                    .iter()
+                    .filter(|line| line.contains(role))
+                    .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+                    .collect()
+            };
+            for pid in of_the_role() {
+                // SAFETY: a signal to a relay or a warden of this ground's socket directory.
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+            waits_for("the processes of the ground to stop", || {
+                of_the_role().is_empty()
+            });
+        }
+        self.reap();
+        let _ = std::fs::remove_dir_all(&self.sockets);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&self.sockets)
+            .expect("the socket directory, empty");
+    }
+
     /// What is left of this ground's processes. An ended session is kept for a client that has
     /// been told how it ended, so the warden of a terminal a test ended stays; it is this
     /// ground's by its socket directory (`--dir`), which no other ground has. A program of the
@@ -1943,6 +1991,318 @@ fn a_pane_over_a_real_kablo_is_found_and_read_by_its_childs_pid_behind_login_too
 }
 
 /// The options of a pane over `/bin/sh` running `script`, without the integration's marks.
+/// The Mac restarts with a pane open: no process and no socket of its terminal is left, and the
+/// next bateri shows the pane the same terminal, started again, with what was on it — the line it
+/// is given ready typed into the new shell. The one after that finds it living, and starts and
+/// types nothing.
+#[test]
+#[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+fn a_pane_of_this_mac_is_shown_its_terminal_again_after_the_machine_restarts() {
+    use bt_core::{DockState, InitialInput, RecordState, ShellPhase};
+
+    let (Some(first), Some(second), Some(third)) = (release(), release(), release()) else {
+        eprintln!("SKIPPED: there is no kablo release to run (../kablo/dist or KABLO_DIST)");
+        return;
+    };
+    let mut ground = Ground::new("again");
+    let service_dir = ground.root.join("svc");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&service_dir)
+        .expect("the service's directory");
+    let kablo =
+        kablo_proto::install::install_path_in(&ground.home.to_string_lossy(), first.version())
+            .expect("a path");
+    // The wrapper bateri gives zsh, out of a copy: zsh may write beside it.
+    let wrapper = ground.root.join("wrapper");
+    std::fs::create_dir(&wrapper).expect("the wrapper");
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/shell/zsh");
+    for entry in std::fs::read_dir(assets).expect("the wrapper's files") {
+        let entry = entry.expect("a file");
+        std::fs::copy(entry.path(), wrapper.join(entry.file_name())).expect("copied");
+    }
+    let work = ground.root.join("work");
+    std::fs::create_dir(&work).expect("the folder");
+
+    let ledger = Arc::new(Ledger::memory());
+    let home = ground.home.clone();
+    let sockets = ground.sockets.clone();
+    // One bateri: its service, and the pane it shows.
+    let open = |bundle: Bundle, ready: Option<&str>| {
+        let backend = RealMac {
+            bundle,
+            home: home.clone(),
+            sockets: sockets.clone(),
+            streams: Default::default(),
+            stand_in: Default::default(),
+        };
+        let service = Service::start(&service_dir, Arc::new(backend), Arc::clone(&ledger))
+            .expect("a service");
+        let mut options = bt_core::SessionOptions {
+            command: Some((
+                "/bin/zsh".to_owned(),
+                vec!["-l".to_owned(), "-i".to_owned()],
+            )),
+            dock: true,
+            shell_marks: true,
+            initial_input: ready.map(InitialInput::ready),
+            ..plain_options("", &home)
+        };
+        options.terminal.scrollback = 1000;
+        for (name, value) in [("HOME", &home), ("ZDOTDIR", &wrapper)] {
+            options
+                .env
+                .insert(name.to_owned(), value.to_str().expect("text").to_owned());
+        }
+        let (spec, size) = new_session(&options.child_launch(), 1000);
+        let pane = options.pane_uuid.clone().expect("a pane");
+        let stream = service
+            .open_local_kept_wait(&pane, spec, size, Duration::from_secs(30))
+            .expect("a terminal of this Mac");
+        let pid = stream.pid.clone();
+        let session = bt_core::Session::streamed(
+            options,
+            Arc::new(Ends::default()) as Arc<dyn bt_core::Wake>,
+            stream,
+        )
+        .expect("a session over the stream");
+        (service, session, pid)
+    };
+    let at_prompt = |session: &bt_core::Session| {
+        session
+            .shell_state()
+            .is_some_and(|state| state.phase == ShellPhase::Input)
+    };
+    let typed = |session: &bt_core::Session| {
+        let mut dock = DockState::default();
+        session.dock_state(&mut dock);
+        dock.buffer
+    };
+    // How the command whose line holds `text` stands.
+    let stands = |session: &bt_core::Session, text: &str| {
+        session
+            .command_records()
+            .iter()
+            .find(|record| record.text.contains(text))
+            .map(|record| record.state)
+    };
+    let ended = |session: &bt_core::Session, text: &str, code: i32| {
+        matches!(
+            stands(session, text),
+            Some(RecordState::Finished { exit: Some(exit), .. }) if exit == code
+        )
+    };
+
+    // The first bateri: two commands, one that fails, in a folder the shell is moved to.
+    let (service, session, pid) = open(first, None);
+    let id = ledger.terminals_of(ACCOUNT).remove(0);
+    ground.kept = Some(PathBuf::from(&kablo));
+    ground.made.push(id.clone());
+    waits_for("the first prompt", || at_prompt(&session));
+    session.write(b"true\r");
+    waits_for("the command that ends well", || ended(&session, "true", 0));
+    session.write(b"false\r");
+    waits_for("the command that fails", || ended(&session, "false", 1));
+    session.write(b"cd ../work 2>/dev/null || cd ");
+    session.write(work.to_str().expect("text").as_bytes());
+    session.write(b"; echo one-$((6*7))\r");
+    waits_for("the words of the first life", || shows(&session, "one-42"));
+    waits_for("the prompt after them", || at_prompt(&session));
+    let kept = ground
+        .home
+        .join(".local/share/bateri/kept")
+        .join(id.as_str());
+    waits_for("the record below the test's home", || kept.is_dir());
+    let before = pid.get().expect("a process");
+    drop(session);
+    service.stop();
+    ground.switch_off();
+
+    // The next one, after the machine is up: the same terminal, started again.
+    let (service, session, pid) = open(second, Some("ssh prod"));
+    assert_eq!(
+        ledger.terminals_of(ACCOUNT),
+        std::slice::from_ref(&id),
+        "the same number"
+    );
+    let again = pid.get().expect("a process");
+    assert_ne!(again, before, "a new process");
+    waits_for("what was on it", || shows(&session, "one-42"));
+    waits_for("the ready line, typed and not run", || {
+        typed(&session) == "ssh prod"
+    });
+    assert!(
+        matches!(
+            stands(&session, "true"),
+            Some(RecordState::Restored { failed: false })
+        ),
+        "{:?}",
+        session.command_records()
+    );
+    assert!(
+        matches!(
+            stands(&session, "false"),
+            Some(RecordState::Restored { failed: true })
+        ),
+        "{:?}",
+        session.command_records()
+    );
+    session.write(b"\x15print -r -- \"in:${PWD:t}\"\r");
+    waits_for("the folder the shell was in", || shows(&session, "in:work"));
+    waits_for("the new command's mark", || ended(&session, "in:", 0));
+    waits_for("the next prompt", || at_prompt(&session));
+    drop(session);
+    service.stop();
+
+    // Quit and open again: the terminal lives, and nothing is started or typed.
+    let (service, session, pid) = open(third, Some("ssh prod"));
+    assert_eq!(
+        ledger.terminals_of(ACCOUNT),
+        std::slice::from_ref(&id),
+        "the same number"
+    );
+    assert_eq!(pid.get(), Some(again), "nothing was started");
+    waits_for("what was on it", || shows(&session, "in:work"));
+    session.write(b"echo two-$((6*7))\r");
+    waits_for("the shell, with nothing typed before", || {
+        shows(&session, "two-42")
+    });
+    waits_for("its prompt", || at_prompt(&session));
+    assert_eq!(
+        typed(&session),
+        "",
+        "nothing was typed into the living shell"
+    );
+
+    // Kablo dies with bateri open: the same terminal is started again under the pane.
+    ground.crash();
+    waits_for("a new process", || {
+        pid.get().is_some_and(|now| now != again)
+    });
+    waits_for("its prompt", || at_prompt(&session));
+    session.write(b"echo three-$((6*7))\r");
+    waits_for("the shell started again", || shows(&session, "three-42"));
+    assert!(shows(&session, "in:work"), "with what was on it");
+    assert_eq!(ledger.terminals_of(ACCOUNT), [id], "the same number");
+    drop(session);
+    service.stop();
+}
+
+/// Of two panes' terminals, the one that cannot be started after the restart says why in its pane,
+/// which is given a new terminal; what was kept of the old one stays, and the other comes back.
+#[test]
+#[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+fn a_terminal_that_cannot_be_started_again_says_why_and_what_was_kept_of_it_stays() {
+    let (Some(first), Some(second)) = (release(), release()) else {
+        eprintln!("SKIPPED: there is no kablo release to run (../kablo/dist or KABLO_DIST)");
+        return;
+    };
+    let mut ground = Ground::new("unstartable");
+    let service_dir = ground.root.join("svc");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&service_dir)
+        .expect("the service's directory");
+    let kablo =
+        kablo_proto::install::install_path_in(&ground.home.to_string_lossy(), first.version())
+            .expect("a path");
+    let ledger = Arc::new(Ledger::memory());
+    let home = ground.home.clone();
+    let sockets = ground.sockets.clone();
+    let bateri = |bundle: Bundle| {
+        let backend = RealMac {
+            bundle,
+            home: home.clone(),
+            sockets: sockets.clone(),
+            streams: Default::default(),
+            stand_in: Default::default(),
+        };
+        Service::start(&service_dir, Arc::new(backend), Arc::clone(&ledger)).expect("a service")
+    };
+    let show = |service: &Service, pane: &str, program: &str| {
+        let options = bt_core::SessionOptions {
+            command: Some((
+                "/bin/sh".to_owned(),
+                vec!["-c".to_owned(), program.to_owned()],
+            )),
+            pane_uuid: bt_core::PaneUuid::parse(pane),
+            ..plain_options("", &home)
+        };
+        let (spec, size) = new_session(&options.child_launch(), 100);
+        let pane = options.pane_uuid.clone().expect("a pane");
+        let stream = service
+            .open_local_kept_wait(&pane, spec, size, Duration::from_secs(30))
+            .expect("a terminal of this Mac");
+        bt_core::Session::streamed(
+            options,
+            Arc::new(Ends::default()) as Arc<dyn bt_core::Wake>,
+            stream,
+        )
+        .expect("a session over the stream")
+    };
+    let (lost, found) = (
+        "11111111-2222-4333-8444-555555555555",
+        "66666666-7777-4888-9999-AAAAAAAAAAAA",
+    );
+    let program = "echo said-$((6*7)); exec /bin/sh -i";
+    let beside = "echo beside-$((6*7)); exec /bin/sh -i";
+
+    let service = bateri(first);
+    let one = show(&service, lost, program);
+    waits_for("the first program", || shows(&one, "said-42"));
+    let two = show(&service, found, beside);
+    waits_for("the second", || shows(&two, "beside-42"));
+    ground.kept = Some(PathBuf::from(&kablo));
+    let ids = ledger.terminals_of(ACCOUNT);
+    ground.made.extend(ids.iter().cloned());
+    let id_of = |pane: &str| {
+        ledger
+            .local_terminal_of(&bt_core::PaneUuid::parse(pane).expect("a pane"))
+            .expect("its terminal")
+    };
+    let (old, other) = (id_of(lost), id_of(found));
+    let kept = |id: &SessionId| {
+        ground
+            .home
+            .join(".local/share/bateri/kept")
+            .join(id.as_str())
+    };
+    waits_for("both records", || {
+        kept(&old).is_dir() && kept(&other).is_dir()
+    });
+    drop((one, two));
+    service.stop();
+    ground.switch_off();
+    // The first cannot be started: the place its screen would be left for its program's relay is
+    // taken by a directory.
+    let blocked = ground.sockets.join(format!("{}.screen", old.as_str()));
+    std::fs::create_dir(&blocked).expect("blocked");
+    let record = std::fs::read(kept(&old).join("request")).expect("what was kept");
+
+    let service = bateri(second);
+    let one = show(&service, lost, "echo anew-$((6*7)); exec /bin/sh -i");
+    let two = show(&service, found, beside);
+    waits_for("why it is not the same", || {
+        shows(&one, "the saved terminal could not be started again")
+    });
+    waits_for("a new terminal", || shows(&one, "anew-42"));
+    waits_for("the other one's past", || shows(&two, "beside-42"));
+    assert_eq!(id_of(found), other, "the other is the one it was");
+    let new = id_of(lost);
+    assert_ne!(new, old);
+    ground.made.push(new);
+    assert!(
+        ledger.terminals_of(ACCOUNT).contains(&old),
+        "the old one is still meant to live"
+    );
+    assert!(ledger.ending(ACCOUNT).is_empty());
+    // How it is started is what the pane said last; that it is kept is what matters.
+    assert!(!record.is_empty() && kept(&old).join("request").is_file());
+    assert!(kept(&old).join("screen").is_file());
+    drop((one, two));
+    service.stop();
+}
+
 fn plain_options(script: &str, home: &Path) -> bt_core::SessionOptions {
     bt_core::SessionOptions {
         command: Some((
