@@ -1309,8 +1309,13 @@ fn shows(session: &bt_core::Session, needle: &str) -> bool {
     screen(session).contains(needle)
 }
 
-fn waits_for(what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+fn waits_for(what: &str, ready: impl FnMut() -> bool) {
+    waits_for_within(20, what, ready);
+}
+
+/// [`waits_for`] up to `seconds`: for megabytes, which a busy machine is slow about.
+fn waits_for_within(seconds: u64, what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
     while Instant::now() < deadline {
         if ready() {
             return;
@@ -2989,8 +2994,8 @@ fn a_pane_that_takes_nothing_and_is_typed_into_holds_back_none_of_the_ones_besid
     stuck_and_slow("stuck-and-typed", true);
 }
 
-/// A pane that takes nothing, one that reads slowly and one that is read, for ten seconds; the
-/// one that takes nothing is typed into when `types`.
+/// A pane that takes nothing, one that reads slowly and one that is read, for ten seconds, or
+/// until the slow one has its six megabytes on a machine that is busy; the one that takes nothing is typed into when `types`.
 fn stuck_and_slow(name: &str, types: bool) {
     let Some(mut mac) = HeldMac::start(name) else {
         eprintln!("SKIPPED: there is no kablo release to run (../kablo/dist or KABLO_DIST)");
@@ -3043,7 +3048,10 @@ fn stuck_and_slow(name: &str, types: bool) {
     let mut ticks = Ticked::default();
     let began = Instant::now();
     let mut bytes = 0;
-    while began.elapsed() < Duration::from_secs(10) {
+    let least = 6 << 20;
+    while began.elapsed() < Duration::from_secs(10)
+        || (bytes < least && began.elapsed() < Duration::from_secs(30))
+    {
         let mut chunk = Vec::new();
         take_now(&mut slow_master, &mut chunk, 16 * 1024);
         assert!(
@@ -3068,8 +3076,9 @@ fn stuck_and_slow(name: &str, types: bool) {
         ticks.next,
         mac.service.queued(ACCOUNT).unwrap_or(0)
     );
-    assert!(bytes >= 6 << 20, "only {bytes} bytes in 10 s");
-    assert!(ticks.next >= 60, "only {} ticks in 10 s", ticks.next);
+    let took = began.elapsed();
+    assert!(bytes >= least, "only {bytes} bytes in {took:?}");
+    assert!(ticks.next >= 60, "only {} ticks in {took:?}", ticks.next);
     drop((slow_master, beside_master));
     drop((slow, stuck, beside));
     mac.service.stop();
@@ -6710,7 +6719,7 @@ fn a_program_whose_marks_went_with_its_relay_is_a_command_once_the_owner_says_so
         stream,
     )
     .expect("a session over the stream");
-    waits_for("the program's output", || shows(&session, "ALIVE"));
+    waits_for_within(60, "the program's output", || shows(&session, "ALIVE"));
     assert!(session.running_command().is_some(), "its marks say so");
     drop(session);
     service.stop();

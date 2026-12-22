@@ -4795,11 +4795,27 @@ pub(crate) mod tests {
                     .is_some_and(|state| state.phase == wanted)
             }
         };
+        let in_front = || {
+            session.with_pty_fd(|master| {
+                use std::os::fd::AsRawFd as _;
+                // SAFETY: the master is open for the call.
+                Some(unsafe { libc::tcgetpgrp(master.as_raw_fd()) })
+            })
+        };
         at_the_prompt(session);
-        session.write(b"sh -c \"printf '\\033[?1049h'; exec sleep 30\"\r");
+        // A shell hands the tty over a moment after the program runs, or after it says that `fg`
+        // does: a ⌃Z or a ⌃C typed in between is the shell's.
+        let shell = session.child_pid().and_then(|pid| i32::try_from(pid).ok());
+        assert!(shell.is_some(), "the shell's pid");
+        let the_program_has_the_tty = || {
+            wait_until("the program did not get the tty", || in_front() != shell);
+        };
+        // It waits as itself: a stop that comes while a program becomes another (`exec`) is lost.
+        session.write(b"sh -c \"printf '\\033[?1049h'; read _\"\r");
         wait_until("the program did not take the screen", || {
             session.on_alternate_screen()
         });
+        the_program_has_the_tty();
         session.write(b"\x1a");
         wait_until(
             "the stop did not bring the prompt",
@@ -4811,6 +4827,7 @@ pub(crate) mod tests {
         );
         session.write(b"fg\r");
         wait_until("fg did not run", phase(ShellPhase::Running));
+        the_program_has_the_tty();
         session.write(b"\x03");
         wait_until("the program did not end", phase(ShellPhase::Input));
         assert!(!session.on_alternate_screen());
