@@ -24,6 +24,8 @@ of every installed copy. A version without a section is not released.
 
 ### Changed
 
+- **Quitting keeps your programs running.** ⌘Q closes the windows without asking, and the next launch shows the same programs again. Quit and End Programs (⌥⌘Q), now always in the menu, is the quit that ends them and forgets the windows.
+- **The settings for reopening and for keeping programs running are gone.** `restore_windows` and `keep_running` are no longer read; windows always come back.
 - **A program pane can copy or cut files for another pane to paste, and paste what Finder copied.** The newest copy wins, wherever it was made; pasting is the same as dropping: a move on one machine for a cut, a copy otherwise.
 - **Dropping a program's files on a terminal pane types the path only if the file is on that terminal's machine.** A file from another machine is copied into the folder the shell is in, nothing is typed, and the transfer line says where it went. Every path you drop, from Finder or from a program, now has a space after it.
 

@@ -68,9 +68,9 @@
 //! again by the next one, which is how that one shows the terminals kablo keeps again; [`history`]
 //! reads and deletes one pane's history; [`clear`] removes everything.
 //! Histories no layout names, and leftover temporaries, are swept — the palette's Recent
-//! ([`read_recent`], [`write_recent`], [`clear_recent`]) is application state that lives in the
-//! directory without being part of the layout, so the sweep and the layout's clears leave it, and
-//! `restore_windows = "off"` removes it. [`save_layout`] writes the
+//! ([`read_recent`], [`write_recent`]) is application state that lives in the
+//! directory without being part of the layout, so the sweep and the layout's clears leave it.
+//! [`save_layout`] writes the
 //! layout alone, without histories, while bateri runs — the way back after a crash that
 //! left no saved session.
 //!
@@ -164,7 +164,7 @@ const UNREADABLE: &str = "layout.unreadable";
 const LOCK: &str = "lock";
 /// The ledger of the terminals bateri keeps on servers (`kablo::ledger`): application state that
 /// lives beside the layout without being part of it, so the layout's sweeps and clears leave it
-/// — `restore_windows = "off"` is no reason to forget which terminals are still to be ended.
+/// — a cleared layout is no reason to forget which terminals are still to be ended.
 const LEDGER: &str = "kablo";
 /// A history file's extension: `{PaneUuid}.vt`.
 const HISTORY_EXT: &str = "vt";
@@ -1456,7 +1456,7 @@ pub fn lock(dir: &Path) -> Option<Lock> {
 
 /// Where the ledger of the terminals kept on servers lives in the session directory
 /// (`kablo::ledger::Ledger::open`). It is application state, not a layout: [`clear`], [`take`]
-/// and the sweeps leave it, and `restore_windows` does not decide whether it exists.
+/// and the sweeps leave it: a cleared layout does not end it.
 pub fn ledger_path(dir: &Path) -> PathBuf {
     dir.join(LEDGER)
 }
@@ -1561,9 +1561,9 @@ fn sweep(lock: &Lock, keep: &HashSet<String>) {
 /// [`UNREADABLE`] with a line to standard error, and takes its histories with it. Histories the
 /// layout does not name are swept.
 ///
-/// Without `histories` (`restore_windows = "layout"`) every history is swept **unread** and no
-/// returned pane claims one: a user who said the scrollback should not come back must not see an
-/// earlier `"all"` save's once more.
+/// Without `histories` (a launch after one that did not settle) every history is swept
+/// **unread** and no returned pane claims one: the histories went through a parser in the launch
+/// that did not settle.
 pub fn take(lock: &Lock, histories: bool) -> Option<Saved> {
     let path = lock.dir.join(LAYOUT);
     let text = fs::read_to_string(&path).ok();
@@ -1636,17 +1636,7 @@ pub fn write_recent(lock: &Lock, text: &str) -> io::Result<()> {
     write_atomic(&lock.dir.join(RECENT), text.as_bytes())
 }
 
-/// Removes the palette's Recent (`restore_windows = "off"` deletes what was saved). A layout
-/// that is cleared because no window is left does not: the user's last commands are not a
-/// window.
-pub fn clear_recent(lock: &Lock) -> io::Result<()> {
-    match fs::remove_file(lock.dir.join(RECENT)) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
-        _ => Ok(()),
-    }
-}
-
-/// Removes the layout and every history (`restore_windows = "off"`, no windows at quit).
+/// Removes the layout and every history (Quit and End Programs).
 pub fn clear(lock: &Lock) -> io::Result<()> {
     match fs::remove_file(lock.dir.join(LAYOUT)) {
         Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
@@ -3601,8 +3591,8 @@ mod tests {
     }
 
     /// The ledger of kept terminals is not a layout: a clear, a take and the sweeps leave it
-    /// (and the name it is written through), because `restore_windows = "off"` is no reason to
-    /// forget which terminals on servers are still to be ended.
+    /// (and the name it is written through), because a cleared layout is no reason to forget
+    /// which terminals on servers are still to be ended.
     #[test]
     fn the_ledger_of_kept_terminals_outlasts_every_clear_and_sweep() {
         let root = TempRoot::new("ledger-sweep");
@@ -3620,7 +3610,7 @@ mod tests {
     }
 
     /// A number that was given is not given again, whatever happens to the layout: a launch with
-    /// nothing to restore (`restore_windows = "off"`, a layout that did not parse) goes on from it.
+    /// nothing to restore (a cleared layout, one that did not parse) goes on from it.
     #[test]
     fn the_counters_of_the_numbers_outlast_every_clear_and_sweep() {
         use crate::ids::{Counters, Kind};
@@ -3664,10 +3654,6 @@ mod tests {
             names(lock.dir()),
             vec!["lock".to_owned(), "palette-recent".to_owned()]
         );
-        // Only its own removal deletes it, and removing what is not there is not an error.
-        clear_recent(&lock).expect("clear recent");
-        clear_recent(&lock).expect("again");
-        assert_eq!(read_recent(&lock), None);
     }
 
     #[test]

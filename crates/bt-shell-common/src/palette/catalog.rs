@@ -25,9 +25,9 @@
 
 use bt_core::{
     CaretShape, ConfirmClose, ContentEdge, CursorBlink, CursorMotion, DockArrival, Erase,
-    IconColors, KeepRunning, Keypress, MinimizedPanes, Osc52, ReduceMotion, RemoteIntegration,
-    RemoteStatsMode, RestoreWindows, SYSTEM_THEME, ScrollBounce, Scrollbar, Settings, SettingsEdit,
-    ShellIntegration, SmoothScroll, SplitStyle, TabDetails, TabPosition, TabRunning,
+    IconColors, Keypress, MinimizedPanes, Osc52, ReduceMotion, RemoteIntegration, RemoteStatsMode,
+    SYSTEM_THEME, ScrollBounce, Scrollbar, Settings, SettingsEdit, ShellIntegration, SmoothScroll,
+    SplitStyle, TabDetails, TabPosition, TabRunning,
 };
 
 use super::row::{Kind, Preview, Row, Scope, Slot, Tone};
@@ -520,7 +520,7 @@ macro_rules! number {
 const WHILE_MATCHING_SYSTEM: Option<&str> = Some("while Theme is Match System");
 const NEW_SHELLS: Option<&str> = Some("new shells only");
 
-static CATALOG: [Setting; 43] = [
+static CATALOG: [Setting; 41] = [
     Setting {
         key: "appearance.theme",
         section: Section::Appearance,
@@ -874,28 +874,6 @@ static CATALOG: [Setting; 43] = [
         |s| s.confirm_close,
         SettingsEdit::ConfirmClose
     ),
-    named!(
-        "terminal.restore_windows",
-        Terminal,
-        "Reopen After Quitting",
-        "session reopen relaunch",
-        false,
-        None,
-        RestoreWindows,
-        |s| s.restore_windows,
-        SettingsEdit::RestoreWindows
-    ),
-    named!(
-        "terminal.keep_running",
-        Terminal,
-        "Keep Programs Running",
-        "background survive",
-        false,
-        None,
-        KeepRunning,
-        |s| s.keep_running,
-        SettingsEdit::KeepRunning
-    ),
     toggle!(
         "clipboard.osc52",
         Terminal,
@@ -1028,8 +1006,8 @@ mod tests {
     }
 
     #[test]
-    fn the_catalog_lists_the_forty_three_settings_once_each() {
-        assert_eq!(all().len(), 43);
+    fn the_catalog_lists_the_forty_one_settings_once_each() {
+        assert_eq!(all().len(), 41);
         for (n, setting) in all().iter().enumerate() {
             assert!(
                 all()[n + 1..]
@@ -1169,8 +1147,8 @@ mod tests {
         assert_eq!(dark.subtitle, "while Theme is Match System");
         assert_eq!(dark.value.as_deref(), Some("bateri"));
         // The font's own options are the machine's, so only the table is counted.
-        assert_eq!(all().len(), 43);
-        assert_eq!(rows(&settings).len(), 43 + font_rows(&settings).len());
+        assert_eq!(all().len(), 41);
+        assert_eq!(rows(&settings).len(), 41 + font_rows(&settings).len());
     }
 
     #[test]

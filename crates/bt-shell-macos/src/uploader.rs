@@ -1768,9 +1768,9 @@ fn deliver(identifier: Option<&str>, title: &str, body: &str) {
 
 /// Asks for the permission to notify, and nothing else: the system asks the
 /// user once and answers from its record afterwards. For a notification
-/// whose moment cannot ask ([`schedule_notification`]): the question comes
-/// when the user chose the setting that needs it, while bateri is in front.
-/// Never in an unbundled process.
+/// whose moment cannot wait for the answer ([`schedule_notification`]): the
+/// first quit that leaves a program running asks, and does not wait. Never in
+/// an unbundled process.
 pub(crate) fn request_notification_permission() {
     if NSBundle::mainBundle().bundleIdentifier().is_none() {
         return;
@@ -1785,9 +1785,9 @@ pub(crate) fn request_notification_permission() {
 /// delegate presents only its own kind, [`notify`]), and one that waits on a
 /// timer is delivered by the system once the process is gone.
 ///
-/// **No permission call**: this runs while quitting, where a question must not
-/// appear; the request is only added, and without permission the system
-/// drops it in the completion (its error, said on stderr). No answer is cached
+/// **No permission call**: the request is only added, and without permission
+/// the system drops it in the completion (its error, said on stderr) — the
+/// caller asks first ([`request_notification_permission`]). No answer is cached
 /// in the process either — a permission given later in System Settings works.
 ///
 /// The receiver gets one message once the system took the request or refused

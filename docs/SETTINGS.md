@@ -86,8 +86,8 @@ Blink speed); a row that means nothing at all is hidden, as Light and Dark are
 while the theme is a theme of its own, and a group whose rows are all hidden
 goes with them.
 
-- **General** — reopening after quitting, keeping programs running, asking
-  before closing, scrollback, and whether programs may copy to the clipboard.
+- **General** — asking before closing, scrollback, and whether programs may
+  copy to the clipboard.
 - **Appearance** — the theme (with Light and Dark when it follows the system),
   minimum contrast, where text meets the tab bar, the scroll bar, and resizing
   a whole cell at a time.
@@ -307,8 +307,7 @@ $ bateri config path
 # bateri settings. Changes apply as soon as you save this file.
 # A key you delete goes back to its default. Values are case-sensitive; one that
 # is not understood leaves its key alone and says so under the title — except
-# clipboard.osc52 and remote.integration, which turn off instead, and
-# terminal.restore_windows, which falls to "layout".
+# clipboard.osc52 and remote.integration, which turn off instead.
 
 [terminal]
 # 0 to 100000. Lines of history kept above the screen.
@@ -345,27 +344,13 @@ cursor_unfocused = "hollow"
 # long, then dark this long. Shorter costs more frames — 0.25 asks for four a
 # second — and 0.5 is a blink you notice without it tiring the eye.
 cursor_blink_interval = 0.5
-# "never" | "running" | "always". When closing a tab or window, or quitting,
-# asks first: running asks only while a program other than the shell is in
-# the foreground (vim, ssh, a build) and names it, always asks even at an idle
-# prompt, never closes without asking. Typing exit never asks, and neither do
-# programs left running in the background.
+# "never" | "running" | "always". When closing a tab or window asks first:
+# running asks only while a program other than the shell is in the foreground
+# (vim, ssh, a build) and names it, always asks even at an idle prompt, never
+# closes without asking. Typing exit never asks, and neither do programs left
+# running in the background. Quitting leaves programs running, so it asks only
+# about one that would end with it; Quit and End Programs (⌥⌘Q) always asks.
 confirm_close = "running"
-# "all" | "layout" | "off". What comes back when bateri opens again: all
-# brings back the windows, tabs and splits, with each pane's scrollback after
-# a quit or a restart; layout brings back the windows without the scrollback
-# (nothing you saw is written to disk); off writes nothing and deletes what
-# was saved. A pane whose program was kept running (keep_running) comes back
-# with it under every value; the others start a new shell, or with off do not
-# come back.
-restore_windows = "all"
-# "update" | "crash" | "quit". When the programs running in bateri (vim, a
-# build, a session over ssh) outlive it: update keeps them only across an
-# update, crash also when bateri crashes or is forced to quit, quit also when
-# you quit it — then quitting asks nothing, and Quit and End Programs (⌥⌘Q)
-# ends them. The next bateri takes them back with their screens and
-# scrollback. Restarting the Mac or logging out ends them.
-keep_running = "crash"
 
 [appearance]
 # "system" or a theme name. "system" follows the macOS light/dark appearance;
@@ -904,8 +889,7 @@ shows one group at a time instead (see **In the title row** below).
   hovering a tab shows its whole name as a tooltip (the button always does).
   Group headers, the group list and Show All Tabs keep their "…".
 - **Elsewhere.** Show All Tabs lists every tab, a closed group's too. The
-  groups are saved with the windows and come back with them
-  (`restore_windows`); Merge All Windows brings every group with its tabs
+  groups are saved with the windows and come back with them; Merge All Windows brings every group with its tabs
   under its own name, ` 2` after one that is taken.
 
 ## If something goes wrong
@@ -932,9 +916,9 @@ error (or the ⚠) stays visible there too.
 | at launch | result |
 |---|---|
 | no file | defaults, no warning |
-| file cannot be read (permissions, non-UTF-8 content, not a regular file, a symbolic link without a target) | defaults, except `osc52` and `[remote] integration` are **off** and `restore_windows` is **`"layout"`**; warning |
-| invalid TOML | **all** settings default, except `osc52` and `[remote] integration` are **off** and `restore_windows` is **`"layout"`**; the warning shows the line |
-| a key's value is not accepted | only that key falls back to its default (or its limit; off for `osc52` and `[remote] integration`, `"layout"` for `restore_windows`), warning |
+| file cannot be read (permissions, non-UTF-8 content, not a regular file, a symbolic link without a target) | defaults, except `osc52` and `[remote] integration` are **off**; warning |
+| invalid TOML | **all** settings default, except `osc52` and `[remote] integration` are **off**; the warning shows the line |
+| a key's value is not accepted | only that key falls back to its default (or its limit; off for `osc52` and `[remote] integration`), warning |
 | unrecognized key or section | silently ignored |
 | a `[keys]` name no command has | only that line is ignored, warning with the line |
 | a `[keys]` shortcut that cannot be read | only that line is ignored: the command keeps the shortcut it had before the file was saved (its own at launch), warning with the line |
@@ -960,7 +944,7 @@ warning goes away when you fix and save the file.
 |---|---|
 | the settings file is invalid TOML or cannot be read | **no setting changes**, warning |
 | the settings file was deleted or emptied | settings do not change, no warning; the defaults come when the app is reopened |
-| a key's value is not accepted | that key **does not change**, warning; a `scrollback` above the ceiling comes down to the ceiling, an unaccepted `osc52` or `[remote] integration` **turns off**, `restore_windows` becomes **`"layout"`** |
+| a key's value is not accepted | that key **does not change**, warning; a `scrollback` above the ceiling comes down to the ceiling, an unaccepted `osc52` or `[remote] integration` **turns off** |
 | a key was deleted from the file | that key returns to its default |
 | the chosen theme cannot be found, its file cannot be read, is empty or is invalid TOML | **the theme on screen stays**, warning |
 | the font family cannot be found | the default font, warning; fixing the name and saving clears the warning |
@@ -989,14 +973,6 @@ read, or the value is misspelled (`"of"`), there is no telling whether you
 turned it off, and while a wrong guess on the other keys is visible on screen,
 here it is not — a remote program could write to the clipboard silently.
 Falling to off can be undone: fixing the file and saving is enough.
-`restore_windows` falls to `"layout"` by the same rule: the windows still come
-back (the visible half), and the history is not written to disk (the
-invisible half).
-
-`keep_running` follows the ordinary rule — a value that is not understood is
-`"crash"` at launch and leaves the value in effect when you save — and no
-fallback ever makes it `"quit"`: had a typo made ⌘Q keep the programs, you
-would believe they had ended.
 
 ## Keys
 
@@ -1013,8 +989,6 @@ cursor_glow = 1.0
 cursor_unfocused = "hollow"
 cursor_blink_interval = 0.5
 confirm_close = "running"
-restore_windows = "all"
-keep_running = "crash"
 ```
 
 | key | type | default | meaning |
@@ -1028,8 +1002,6 @@ keep_running = "crash"
 | `cursor_unfocused` | `"hollow"` \| `"solid"` | `"hollow"` | the cursor while the window is not focused: `hollow` empties it, `solid` leaves it alone |
 | `cursor_blink_interval` | decimal, `0.05`–`5.0` | `0.5` | **half** the blink period, in seconds |
 | `confirm_close` | `"never"` \| `"running"` \| `"always"` | `"running"` | when to ask while closing a tab, a window or the app |
-| `restore_windows` | `"all"` \| `"layout"` \| `"off"` | `"all"` | what comes back when bateri opens again |
-| `keep_running` | `"update"` \| `"crash"` \| `"quit"` | `"crash"` | when the running programs outlive bateri |
 
 - A value above `100000` becomes **`100000`** and gives a warning. The limit
   is alacritty's own setting limit (`MAX_SCROLLBACK_LINES`); it is not a
@@ -1165,10 +1137,12 @@ view's editor follows it by itself.
 
 `confirm_close` says whether to ask before closing. The question is **one**
 sheet for that tab on ⌘W and the tab bar's × button, for all of the window's
-tabs on the red button and ⇧⌘W, for the other tabs on "Close Other Tabs", and
-**one** alert for all windows on ⌘Q (including Dock ▸ Quit, logging out and
-restarting); it lists the running programs by name; Return closes, Esc
-cancels.
+tabs on the red button and ⇧⌘W, and for the other tabs on "Close Other Tabs";
+it lists the running programs by name; Return closes, Esc cancels. ⌘Q leaves
+programs running (see [Quitting and coming back](#quitting-and-coming-back)),
+so it asks only about a tab that ends with bateri, in **one** alert for all
+windows (including Dock ▸ Quit, logging out and restarting); Quit and End
+Programs always asks.
 
 - `"running"` (the default) asks only while a program **other than** the shell
   is in the foreground: vim, `ssh`, Claude Code, an ongoing build. `ssh`
@@ -1196,130 +1170,87 @@ cancels.
 
 The value is read at closing time, so it takes effect the moment you save.
 
-`restore_windows` says what comes back when bateri is closed and reopened —
-⌘Q, an update, logging out, restarting:
+#### Quitting and coming back
 
-- `"all"` (the default) brings back the windows, the tabs (their group, order
-  and selected tab), the splits (direction and ratio), the focused and the
-  zoomed pane, each pane's directory and font size difference **and its
-  history** with colors and formatting, with the success/error marks of
-  finished commands (their durations do not come back).
-- `"layout"` brings back the same layout without the history: nothing you saw
-  on screen is written to disk. A history saved earlier with `"all"` is not
-  shown either; it is deleted unread.
-- `"off"` writes nothing and deletes the rest: bateri opens with a single
-  empty window — or, when programs were kept running (`keep_running`), with
-  the windows they are shown in.
-- After ⌘Q, logging out and restarting, the shells are **new** — unless
-  `keep_running` (below) kept their programs: running programs (vim, a build)
-  end on closing, and the history that comes back is text only. The history
-  is written only on a clean shutdown; the layout (windows, tabs, splits,
-  directories) is also kept up to date on disk while bateri runs, without
-  the history, so after a crash or a power cut the windows come back under
-  every `keep_running` value: with their programs where they were kept, with
-  new shells where nothing kept them. After a crash a kept program comes back
-  with its screen, its history and the blocks of its commands as they were at
-  the crash.
-- **Updates are the exception**: on "Install and Relaunch" the shells and the
-  running programs — vim, `npm run dev`, a session over ssh — **do not die**,
-  they keep running in their terminals and the new version shows them again
-  with their screens; the history is not written to disk on this path, the
-  terminals keep it. This holds under every `restore_windows` value, `"off"`
-  included: whether programs live on is `keep_running`'s to say, and every
-  value of it covers updates. While a file transfer or a password prompt is in
+Quitting bateri (⌘Q, Dock ▸ Quit, an update) closes its windows and leaves the
+programs running: every tab's shell runs in a terminal that kablo keeps, so
+vim, `npm run dev` or a session over ssh go on, and the next bateri shows the
+same processes again with their screens. Nothing is asked.
+
+- **What comes back** is the windows, the tabs (their group, order and selected
+  tab), the splits (direction and ratio), the focused and the zoomed pane, each
+  pane's directory and font size difference, and its history with colors and
+  formatting, with the success/error marks of finished commands (their
+  durations do not come back).
+- **A quit that leaves a program running** (not an idle shell) shows a macOS
+  notification a moment after bateri is gone, naming the programs ("“vim” and
+  “npm” keep running in the background…"); clicking it opens bateri, which
+  brings them back. The permission to notify is asked at the first such quit;
+  without it there is no reminder. There is no notification when the Mac logs
+  out or restarts — the programs end with it.
+- **Quit and End Programs** (⌥⌘Q; hold ⌥ in the bateri menu) is the other
+  quit: it ends every terminal of this bateri with its history and forgets the
+  windows, so the next launch opens one empty window. It always asks, whatever
+  `confirm_close` says, and only ends what this copy of bateri shows.
+- **A terminal on a server** (an `ssh` to a server kablo is on, below) is a
+  program like the others: quitting leaves it running and Quit and End
+  Programs ends it; a lost connection, a crash and an update never do. A
+  server that cannot be reached when the terminal is to end is asked at the
+  next connection to it.
+- Closing a pane, a tab or a window (⌘W, the red button) and typing `exit` end
+  the programs — except a program on a server that you answer *Leave Running*
+  to, and a terminal on a server that another of your Macs took.
+- **Restarting the Mac or logging out** ends the programs: the windows come
+  back with their history and new shells. After a crash kept programs come back
+  with their screens, their history and the blocks of their commands as they
+  were; after a power cut the windows come back with new shells.
+- **A pane in ssh whose terminal did not survive** (the terminal ended while
+  bateri was closed, or kablo could not be had for the tab) comes back with a
+  local shell in its old local directory, and the connection's line (such as
+  `ssh prod`) waits on the input line **ready but not run**: ⏎ connects. It
+  does not connect by itself — you do not want every pane asking for a password
+  at the same time, or a production server being connected to without you
+  touching it. A pane that showed a terminal on a server which is no longer
+  kept says so in a dim line under its history.
+- On "Install and Relaunch", while a file transfer or a password prompt is in
   progress, the relaunch waits for them to finish ("Update waits for N
   transfers" on the status line; ⌘. cancels the transfer and lets the update
-  proceed). A pane whose terminal is no longer there — its program ended while
-  bateri was closed — comes back with a new shell, under its history with
-  `"all"`, alone with `"layout"` (and with `"off"`, in the windows kept
-  terminals are shown in; with no kept terminal `"off"` opens one empty window). A pane
-  that showed a terminal on a server which is no longer kept says so in a dim
-  line under its history.
-- **A pane in ssh whose terminal did not survive** (the terminal was ended
-  with bateri, or kablo could not be had for the tab) comes back with a local
-  shell in its old local directory, and the connection's line (such as `ssh
-  prod`) waits on the input line **ready but not run**: ⏎ connects. It does not
-  connect by itself — after an update you do not want every pane asking for a
-  password at the same time, or a production server being connected to without
-  you touching it. A plain `ssh` that was running in a terminal that is kept
-  is still running, and is shown again as it was.
+  proceed).
 - The saved state is under
   `~/Library/Application Support/bateri/session/dev.bateri.bateri/` (the
-  directory is yours only, the files are `0600`) and is deleted as soon as it
-  is read at launch. The history sits there as **plain text** — including a
-  token or a password printed on screen — and the directory is in a place Time
-  Machine backs up; a copy backed up while bateri was closed stays there. If
-  you do not want that, use `"layout"`.
+  directory is yours only, the files are `0600`). The history is written there
+  on a clean quit as **plain text** — including a token or a password printed
+  on screen — and is deleted as soon as it is read at launch; the directory is
+  in a place Time Machine backs up, so a copy backed up while bateri was closed
+  stays there. The layout is also kept up to date while bateri runs, without
+  the history.
 - If two copies of bateri are open at the same time, only the first one saves
   and restores.
 - Holding **⇧** while bateri opens skips all of this: one empty window opens
-  and nothing saved is read. When terminals are kept and waiting (`keep_running`,
-  an update), that session is not saved either, so they and their windows come
-  back at the next launch; otherwise from then on this session is the one that
-  gets saved.
+  and nothing saved is read. When terminals are kept and waiting, that session
+  is not saved either, so they and their windows come back at the next launch;
+  otherwise from then on this session is the one that gets saved.
 - If a launch crashes while it brings terminals back, hold ⇧ at the next one to
   get one empty window; the terminals are left as they are for a later launch.
-
-`keep_running` says when the programs running in bateri — vim, `npm run
-dev`, a session over ssh — outlive it. Each value includes the ones before
-it:
-
-- `"update"` keeps them only across "Install and Relaunch" (above); ⌘Q, a
-  crash and a forced quit end them.
-- `"crash"` (the default) also keeps them when bateri crashes or is forced to
-  quit (Activity Monitor, `kill -9`): they keep running without a window and
-  the next bateri takes them back into their windows, the same processes,
-  with the screen and the history as they were at the crash and whatever the
-  programs printed while bateri was closed below. ⌘Q still ends them, after
-  the usual question. A full-screen program (vim, htop) is made to redraw
-  at once when its terminal is shown again, so the screen is its own.
-- `"quit"` also keeps them when you quit with ⌘Q, which then asks nothing:
-  the programs run on with no window until bateri opens again, and then they
-  come back with their screens. So that they are not forgotten, a quit that
-  leaves a program running (not an idle shell) shows a macOS notification a
-  moment after bateri is gone, naming them ("“vim” and “npm” keep running in
-  the background…"); clicking it opens bateri, which brings them back. The
-  notification needs permission, asked when you choose `"quit"` (or at the
-  first launch that finds it); without it the reminder is the line under the
-  setting in Settings. There is no notification when the Mac logs out or
-  restarts — the programs end with it.
-- With `"quit"`, holding ⌥ turns bateri ▸ Quit bateri into **Quit and End
-  Programs** (⌥⌘Q): the quit that ends the programs, after the usual
-  question (`confirm_close`), as ⌘Q does under the other values.
-- A terminal on a server (an `ssh` to a server kablo is on, below) is a program
-  like the others for this setting, and the quit's question counts the program
-  in front of it ("“npm on rasp” is still running") only when the quit ends it.
-  A lost connection and an update never end it; `"update"` ends it after a
-  crash, at the next launch; `"crash"` and `"quit"` leave it running through a
-  crash; ⌘Q ends it except under `"quit"`, and ⌥⌘Q always does. A server that
-  cannot be reached when the terminal is to end is asked at the next
-  connection to it.
-- If bateri is not opened again, kept programs run until they finish, or
-  until you log out or restart the Mac. While bateri is closed their output is
-  still read, so a server that logs does not stall — a program that prints
-  without end keeps using the CPU, and past a limit the oldest output is
-  dropped (the screen then comes back from the terminal's own picture of it,
-  with `scrollback` lines of history, and the blocks of older commands come back
-  as plain text).
-- Under every value, closing a pane, a tab or a window (⌘W, the red button)
-  and typing `exit` end the programs as before — except a program on a server
-  that you answer *Leave Running* to, and a terminal on a server that another
-  of your Macs took — and restarting the Mac or logging out ends them.
-- Every tab's shell runs in a terminal that kablo keeps on this Mac — kablo is
-  bateri's companion program (one file under `~/.local/share/bateri/kablo/`, put there
-  by bateri; nothing is installed system-wide and nothing needs root) — and
-  bateri shows it. The terminals are what outlive bateri; no helper process of
-  bateri's own is involved. A terminal costs memory in kablo for as long as it
-  lives: its history is at most the last `scrollback` lines. Clearing the
-  screen or the scrollback (⌘K, ⌥⌘K) forgets the history there too, so what you
-  cleared does not come back after an update. A tab for which kablo cannot be had (the file cannot be
+- If bateri is not opened again, kept programs run until they finish, or until
+  you log out or restart the Mac. While bateri is closed their output is still
+  read, so a server that logs does not stall — a program that prints without
+  end keeps using the CPU, and past a limit the oldest output is dropped (the
+  screen then comes back from the terminal's own picture of it, with
+  `scrollback` lines of history, and the blocks of older commands come back as
+  plain text).
+- kablo is bateri's companion program (one file under
+  `~/.local/share/bateri/kablo/`, put there by bateri; nothing is installed
+  system-wide and nothing needs root), and the terminals it keeps are what
+  outlive bateri. A terminal costs memory in kablo for as long as it lives: its
+  history is at most the last `scrollback` lines. Clearing the screen or the
+  scrollback (⌘K, ⌥⌘K) forgets the history there too, so what you cleared does
+  not come back. A tab for which kablo cannot be had (the file cannot be
   written or does not start) is an ordinary terminal: it ends with bateri, and
-  the quit asks about it as usual.
-- A change applies when you save, without restarting bateri: the value in
-  force when bateri quits — or, after a crash, when the next one starts —
-  decides what becomes of the terminals.
-- In Settings it is General ▸ "Keep programs running:" — Only during
-  updates, Also after a crash, Also after quitting.
+  the quit asks about it.
+
+The files that had `restore_windows` or `keep_running` keep their lines; bateri
+no longer reads them and says so under the title.
 
 The section can also be written inline: `terminal = { scrollback = 5000 }`.
 `[[terminal]]` (an array of sections) does not count as a section and gives a
@@ -2732,8 +2663,8 @@ running) and offers *Leave Running* between *Cancel* and *Close*: the pane
 closes and the terminal stays, with the program in it, in the server's card and
 in ⌘P under *Running in the background*. (Closing several tabs or the window
 offers it too, for every terminal on a server among them; the local panes close
-as under *Close*.) A terminal left running is not ended by any later quit,
-whatever `keep_running` says, or by a crash. A pane whose terminal another of your
+as under *Close*.) A terminal left running is not ended by any later quit
+or by a crash. A pane whose terminal another of your
 Macs took (the paragraphs on *On other Macs*, below) is not asking anything:
 closing it, or quitting bateri, ends nothing on the server. `exit` in the
 terminal ends it too and returns to the local prompt. A
@@ -2742,12 +2673,9 @@ the request down and ends the terminal the next time it connects to that
 server, before anything else.
 
 A terminal on a server is a local terminal that does not die with the
-connection, and `keep_running` (above) is what it follows: a lost connection, a
-closed lid and an update never end it, at any value; ⌘Q ends it after the usual
-question — except under `"quit"`, where ⌘Q leaves it running, asks nothing about
-it and names it in the reminder ("“npm on rasp” keeps running in the
-background…"), and ⌥⌘Q ends it; a crash leaves it running under `"crash"` and
-`"quit"` and ends it under `"update"`, at the next launch. When bateri is opened
+connection: a lost connection, a closed lid, a crash, an update and ⌘Q never
+end it (⌘Q names it in the reminder, "“npm on rasp” keeps running in the
+background…"), and Quit and End Programs (⌥⌘Q) does. When bateri is opened
 again — after an update, a crash, or the Mac restarting — every pane that showed
 such a terminal shows it again, wherever it was kept: the pane connects the
 way a lost connection is mended (a key, an agent or a saved password logs in by
@@ -2998,7 +2926,7 @@ shows. Terminals that are open in a tab are not listed; they are on screen.
 - **A right click offers *End Terminal***, which asks before it stops the
   program there. A terminal you left running (*Leave Running* in the question
   that closes a pane) waits here until you end it or open it again: quitting
-  bateri does not end it, at any `keep_running`.
+  bateri does not end it.
 - The card lists six rows and says "and 3 more" for the rest; when nothing runs
   in the background it says so. ⌘P finds the same terminals.
 

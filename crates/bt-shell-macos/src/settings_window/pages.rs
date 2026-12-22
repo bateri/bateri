@@ -60,14 +60,7 @@ const fn group(title: Option<&'static str>, items: &'static [Item]) -> Group {
 }
 
 const GENERAL: &[Group] = &[
-    group(
-        Some("Quitting and reopening"),
-        &[
-            row(Key::RestoreWindows),
-            row(Key::KeepRunning),
-            row(Key::ConfirmClose),
-        ],
-    ),
+    group(Some("Closing"), &[row(Key::ConfirmClose)]),
     group(
         Some("Terminal"),
         &[row(Key::Scrollback), row(Key::Clipboard)],
@@ -286,8 +279,6 @@ pub(super) fn groups(category: Category) -> &'static [Group] {
 /// The row's name, as the page words it.
 pub(super) fn label(key: Key) -> &'static str {
     match key {
-        Key::RestoreWindows => "Reopen after quitting",
-        Key::KeepRunning => "Keep programs running",
         Key::ConfirmClose => "Ask before closing",
         Key::Scrollback => "Scrollback",
         Key::Clipboard => "Let programs copy to the clipboard",

@@ -63,13 +63,6 @@ pub(crate) fn keeps(account: &str, terminal: &SessionId) -> bool {
     ledger().keeps(account, terminal)
 }
 
-/// A launch that carried no program over ends the terminals the bateri before it left
-/// behind ([`bt_shell_common::kablo::quit::ends_leftovers`]): marked in the ledger, and
-/// ended by the first connection to their servers, before anything else. How many.
-pub(crate) fn end_leftovers() -> usize {
-    ledger().end_all()
-}
-
 /// `done` is told, on a thread of its own, whether this Mac's account is there
 /// ([`Service::when_local`]) — `false` at once where there is no service, and when the service did
 /// not come up in [`SERVICE_WAIT`]: the launch's first windows do not wait for it.
@@ -85,9 +78,8 @@ pub(crate) fn when_local(done: impl FnOnce(bool) + Send + 'static) {
 }
 
 /// The terminals of this Mac that are meant to live and that none of `shown` carries
-/// ([`Ledger::unshown_local`]): a launch shows them again. What became of the terminals at the
-/// launch's start (a crash under `keep_running = "update"`, [`end_leftovers`]) was decided before,
-/// and what the table says of a quit was done by the quit itself.
+/// ([`Ledger::unshown_local`]): a launch shows them again. What the table says of a quit was done
+/// by the quit itself.
 pub(crate) fn unshown_local(shown: &[PaneUuid]) -> Vec<SessionId> {
     match SERVICE.get() {
         Some(service) => service.unshown_local(shown),
@@ -138,8 +130,12 @@ pub(crate) fn arrived_by_update() -> bool {
 /// it shows — are asked to end and waited for, at most [`QUIT_END_WAIT`] — a server that does not
 /// answer is ended at the next connection. **Before** the panes' programs are signalled.
 pub(crate) fn end_all(panes: &[PaneUuid]) {
-    if let Some(service) = SERVICE.get() {
-        service.end_all(panes, QUIT_END_WAIT);
+    match SERVICE.get() {
+        Some(service) => service.end_all(panes, QUIT_END_WAIT),
+        // Nobody to ask: the request is written down, and the next connection ends them.
+        None => {
+            ledger().end_all();
+        }
     }
 }
 
@@ -159,15 +155,6 @@ pub(crate) fn drop_shown(pane: &PaneUuid) {
     if let Some(service) = SERVICE.get() {
         service.drop_shown(pane);
     }
-}
-
-/// Whether `pane` chose an ordinary shell over the terminal of this Mac it found again, which runs
-/// on unseen ([`Service::left_running`]): the pane's close and a quit that ends the programs end
-/// it. `false` in a process without the service.
-pub(crate) fn left_running(pane: &PaneUuid) -> bool {
-    SERVICE
-        .get()
-        .is_some_and(|service| service.left_running(pane))
 }
 
 /// The terminal of this Mac whose row in the ledger is the pane's own — the one that carries its

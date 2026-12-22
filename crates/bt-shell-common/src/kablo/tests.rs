@@ -1832,6 +1832,7 @@ fn a_picture_that_never_finished_is_started_over() {
                 offset,
                 truncated: true,
                 answered: 0,
+                revived: false,
             },
         )
     };

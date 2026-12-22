@@ -1247,7 +1247,7 @@ impl Bridge {
                 }
             }
             // The past goes: the journal and, with it, the offsets before the present.
-            Message::Forget => {
+            Message::Forget { .. } => {
                 let attached = self.sessions.get(&id).is_some_and(|s| s.attached);
                 if attached {
                     if let Some(session) = self.sessions.get_mut(&id) {
@@ -1327,6 +1327,7 @@ impl Bridge {
                 offset: start,
                 truncated,
                 answered,
+                revived: false,
             },
         ));
         if current {

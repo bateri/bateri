@@ -4262,6 +4262,29 @@ fn a_quit_does_not_wait_for_a_server_that_does_not_end_the_terminal() {
     assert_eq!(ledger.ending("u@rasp:22"), [terminal]);
 }
 
+/// Quit and End Programs ends every terminal the ledger keeps, the ones no pane of the quit has
+/// too: a terminal that waits for a launch that skipped the restore is one of them.
+#[test]
+fn quit_and_end_programs_ends_the_terminals_no_pane_has() {
+    let ledger = Arc::new(Ledger::memory());
+    let rig = Rig::kept(
+        "quit-everything",
+        Fake::new(Bridge::new(Age::Current)),
+        ledger.clone(),
+        END_GRACE,
+    );
+    let pane = pane_named(&rig.world);
+    let _holder = Holder::new(&rig.socket(), "b-1");
+    let terminal = rig.terminals(1).remove(0);
+    until("the pane found", || rig.service.shown(&pane).is_some());
+
+    rig.service.end_all(&[], Duration::from_secs(10));
+    assert_eq!(rig.world.bridge().terminated(&terminal), Some(false));
+    until("seen to have ended", || {
+        ledger.ending("u@rasp:22").is_empty()
+    });
+}
+
 /// A pane that shows nothing, and an account whose connection is down, are not waited for.
 #[test]
 fn a_quit_has_nothing_to_wait_for_when_nothing_can_be_asked() {
@@ -4278,13 +4301,6 @@ fn a_quit_has_nothing_to_wait_for_when_nothing_can_be_asked() {
     rig.world.bridge().write(&terminal, b"one");
     until("one shown", || holder.shown.bytes() == b"one");
     until("the pane found", || rig.service.shown(&pane).is_some());
-
-    // Another pane: nothing.
-    let other = PaneUuid::parse("5a7e9c40-1b2d-4e3f-8a6b-0c9d1e2f3a4b").expect("a uuid");
-    let started = Instant::now();
-    rig.service.end_all(&[other], Duration::from_secs(10));
-    assert!(started.elapsed() < Duration::from_secs(5));
-    assert_eq!(rig.world.bridge().terminated(&terminal), None);
 
     // The connection is down: the request waits in the ledger, and nobody waits for it.
     rig.world
@@ -6159,11 +6175,9 @@ fn closing_a_new_pane_before_its_terminal_comes_ends_the_terminal_when_it_does()
         world.bridge().terminated(&closed_id) == Some(false)
             && world.bridge().terminated(&quit_id) == Some(false)
     });
-    assert_eq!(
-        world.bridge().terminated(&before[0]),
-        None,
-        "the other pane's"
-    );
+    until("the other pane's ends too, whoever asked", || {
+        world.bridge().terminated(&before[0]) == Some(false)
+    });
     drop((closed_stream, quit_stream));
 }
 
@@ -8726,10 +8740,10 @@ fn a_local_terminal_marked_to_end_is_not_shown_again() {
     second.stop();
 }
 
-/// `keep_running = "update"` and a crash: the launch after it marks every terminal to end
-/// ([`Ledger::end_all`]), the first connection to this Mac's account ends them before anything
-/// else, and the pane that would have been shown one is given a new terminal. The update's
-/// launch marks nothing ([`Ledger::arrived_by_update`]) and shows them.
+/// Every terminal marked to end ([`Ledger::end_all`], Quit and End Programs with a server out of
+/// reach): the first connection to this Mac's account ends them before anything else, and the pane
+/// that would have been shown one is given a new terminal. A launch an update brought marks
+/// nothing ([`Ledger::arrived_by_update`]) and shows them.
 #[test]
 fn what_a_crash_left_of_this_macs_is_ended_by_the_first_connection_and_not_shown_again() {
     let back = Comeback::leaves("local-crash", b"x\r\n");

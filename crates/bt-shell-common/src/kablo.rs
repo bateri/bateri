@@ -1272,7 +1272,10 @@ impl Client {
         if !self.link.is_live() || !streaming {
             return false;
         }
-        self.queue(Packet::about(id.clone(), Message::Forget));
+        self.queue(Packet::about(
+            id.clone(),
+            Message::Forget { memory_only: false },
+        ));
         true
     }
 
@@ -1578,6 +1581,7 @@ impl Client {
                 offset,
                 truncated,
                 answered,
+                revived: _,
             } => {
                 let Some(id) = session else { return };
                 let Some(terminal) = self.terminals.get_mut(&id) else {

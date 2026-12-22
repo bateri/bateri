@@ -11,10 +11,9 @@
 //! invented — what to do is the caller's decision (defaults at startup, nothing
 //! on a live reload). If it parses, every key takes either its valid value or
 //! its default; a value that isn't accepted leaves a [`Diagnostic`].
-//! **The exceptions are `clipboard.osc52`, `remote.integration` and
-//! `terminal.restore_windows`:** for a value that isn't accepted they take not
-//! the default but the safe side — off, off and `"layout"` (the doc of
-//! [`Settings::parse_keeping`]).
+//! **The exceptions are `clipboard.osc52` and `remote.integration`:** for a value
+//! that isn't accepted they take not the default but the safe side — both off (the
+//! doc of [`Settings::parse_keeping`]).
 //! **An unknown key and section are silently ignored:** a later set's key
 //! (`[motion] intensity`) mustn't produce a diagnostic in today's version.
 //!
@@ -431,86 +430,6 @@ impl ConfirmClose {
         ("never", Self::Never),
         ("running", Self::Running),
         ("always", Self::Always),
-    ];
-
-    /// The spelling in the settings file.
-    pub fn name(self) -> &'static str {
-        name_in(Self::NAMES, self)
-    }
-}
-
-/// `[terminal] restore_windows`: what comes back when bateri opens again after
-/// quitting — the windows, tabs and splits, and with them each
-/// pane's scrollback.
-///
-/// Read at quit and at launch only, from the current settings — the precedent
-/// of [`ConfirmClose`]: it **doesn't enter** `TerminalOptions` and [`Changes`].
-/// The unusable-file value is [`RestoreWindows::Layout`]
-/// ([`Settings::for_unusable_file`]): writing the scrollback to disk is the
-/// invisible side effect, the layout is the visible gain.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RestoreWindows {
-    /// The layout and every pane's scrollback.
-    #[default]
-    All,
-    /// The layout only; no scrollback is written to disk.
-    Layout,
-    /// Nothing is written and what is left on disk is deleted.
-    Off,
-}
-
-impl RestoreWindows {
-    /// The single list of spellings in the settings file (the same rationale as
-    /// [`UnfocusedCaret::NAMES`]).
-    pub const NAMES: &'static [(&'static str, Self)] = &[
-        ("all", Self::All),
-        ("layout", Self::Layout),
-        ("off", Self::Off),
-    ];
-
-    /// The spelling in the settings file.
-    pub fn name(self) -> &'static str {
-        name_in(Self::NAMES, self)
-    }
-}
-
-/// `[terminal] keep_running`: when the programs running in bateri outlive
-/// it. The values are **cumulative**: `Crash` keeps them across an update
-/// too, `Quit` across an update and a crash.
-///
-/// The only authority on the programs' lifetime: [`RestoreWindows`] says what
-/// is written to disk and how a pane whose program did not live comes back,
-/// so `restore_windows = "off"` no longer ends the programs on an update.
-///
-/// It **doesn't enter** `TerminalOptions` and [`Changes`] (precedent
-/// [`ConfirmClose`]): ⌘Q, the quit and the launch after a crash read it at that
-/// moment, and the one live part — the permission ⌘Q's reminder needs — is the
-/// platform shell's, from the old and the new value. It is an ordinary
-/// key: a value that isn't accepted is the default at launch and leaves the
-/// value in effect at save time, and an unusable file is the default. A
-/// fallback never **turns** the value into `Quit` — the default is `Crash` —
-/// because its effect is invisible: the user would think ⌘Q ended the
-/// programs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum KeepRunning {
-    /// Only an update's relaunch carries the programs over.
-    Update,
-    /// A crash or a forced quit leaves them running too; the next bateri
-    /// takes them back.
-    #[default]
-    Crash,
-    /// ⌘Q leaves them running as well, without asking; bateri ▸ Quit and
-    /// End Programs (⌥⌘Q) is the quit that ends them.
-    Quit,
-}
-
-impl KeepRunning {
-    /// The single list of spellings in the settings file (the same rationale as
-    /// [`UnfocusedCaret::NAMES`]).
-    pub const NAMES: &'static [(&'static str, Self)] = &[
-        ("update", Self::Update),
-        ("crash", Self::Crash),
-        ("quit", Self::Quit),
     ];
 
     /// The spelling in the settings file.
@@ -1534,13 +1453,49 @@ impl Default for RemoteStatsSettings {
 /// user would think the line they wrote does something; deleting would be wrong
 /// too, because we don't touch the file. The diagnostic is between the two: the
 /// line stays in place and the subtitle says where to look.
-const RETIRED: &[(&str, &str)] = &[(
-    "prompt",
-    // `[shell] prompt` as a separate key produced two prompts on
-    // screen; the choice moved to `integration`'s third value.
-    "`shell.prompt` is no longer read; use `shell.integration = \"blocks\"` \
-     to keep your own prompt",
-)];
+const RETIRED: &[(&str, &str, &str)] = &[
+    (
+        "shell",
+        "prompt",
+        // `[shell] prompt` as a separate key produced two prompts on
+        // screen; the choice moved to `integration`'s third value.
+        "`shell.prompt` is no longer read; use `shell.integration = \"blocks\"` \
+         to keep your own prompt",
+    ),
+    (
+        "terminal",
+        "restore_windows",
+        "`terminal.restore_windows` is no longer read; windows always come back with their \
+         scrollback",
+    ),
+    (
+        "terminal",
+        "keep_running",
+        "`terminal.keep_running` is no longer read; programs keep running after quitting, and \
+         Quit and End Programs ends them",
+    ),
+];
+
+/// Retired keys of `section`: the value isn't read, its presence is reported.
+fn report_retired(
+    text: &str,
+    section: &str,
+    table: &dyn toml_edit::TableLike,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for (of, key, message) in RETIRED {
+        if *of != section {
+            continue;
+        }
+        if let Some(item) = table.get(key) {
+            diagnostics.push(Diagnostic {
+                key: None,
+                line: item.span().and_then(|span| line_of(text, span.start)),
+                message: (*message).to_owned(),
+            });
+        }
+    }
+}
 
 /// Everything the user can change — parsed and validated.
 ///
@@ -1675,12 +1630,6 @@ pub struct Settings {
     /// `[terminal] confirm_close`: when to ask on close ([`ConfirmClose`]).
     /// Doesn't enter `TerminalOptions`.
     pub confirm_close: ConfirmClose,
-    /// `[terminal] restore_windows`: what comes back after quitting
-    /// ([`RestoreWindows`]). Doesn't enter `TerminalOptions`.
-    pub restore_windows: RestoreWindows,
-    /// `[terminal] keep_running`: when the programs outlive bateri
-    /// ([`KeepRunning`]). Doesn't enter `TerminalOptions`.
-    pub keep_running: KeepRunning,
     /// `[commands] level`: what the `bateri` command may do on this Mac ([`CommandLevel`]).
     pub commands_level: CommandLevel,
     /// `[agents] claude_integration`: whether bateri works with Claude Code; today, its last reply under its tab
@@ -1801,8 +1750,6 @@ impl Default for Settings {
             shell_python_env: true,
             shell_node_version: true,
             confirm_close: ConfirmClose::default(),
-            restore_windows: RestoreWindows::default(),
-            keep_running: KeepRunning::default(),
             commands_level: CommandLevel::default(),
             agents_claude_integration: true,
             agents_claude_skill: false,
@@ -1918,8 +1865,6 @@ pub enum SettingsEdit {
     CursorUnfocused(UnfocusedCaret),
     BlinkInterval(f64),
     ConfirmClose(ConfirmClose),
-    RestoreWindows(RestoreWindows),
-    KeepRunning(KeepRunning),
     CommandLevel(CommandLevel),
     /// The settings window's "Show its last reply" of Claude Code: `[agents] claude_integration`.
     AgentsClaudeIntegration(bool),
@@ -2107,8 +2052,6 @@ impl SettingsEdit {
                 "terminal.cursor_blink_interval",
             ),
             Self::ConfirmClose(_) => ("terminal", "confirm_close", "terminal.confirm_close"),
-            Self::RestoreWindows(_) => ("terminal", "restore_windows", "terminal.restore_windows"),
-            Self::KeepRunning(_) => ("terminal", "keep_running", "terminal.keep_running"),
             Self::CommandLevel(_) => ("commands", "level", "commands.level"),
             Self::AgentsClaudeIntegration(_) => {
                 ("agents", "claude_integration", "agents.claude_integration")
@@ -2220,8 +2163,6 @@ impl SettingsEdit {
             Self::CursorBlink(blink) => blink.name().into(),
             Self::CursorUnfocused(unfocused) => unfocused.name().into(),
             Self::ConfirmClose(confirm) => confirm.name().into(),
-            Self::RestoreWindows(restore) => restore.name().into(),
-            Self::KeepRunning(keep) => keep.name().into(),
             Self::CommandLevel(level) => level.name().into(),
             Self::Scrollbar(scrollbar) => scrollbar.name().into(),
             Self::ContentEdge(edge) => edge.name().into(),
@@ -2337,8 +2278,7 @@ impl Settings {
     pub const TEMPLATE: &str = r##"# bateri settings. Changes apply as soon as you save this file.
 # A key you delete goes back to its default. Values are case-sensitive; one that
 # is not understood leaves its key alone and says so under the title — except
-# clipboard.osc52 and remote.integration, which turn off instead, and
-# terminal.restore_windows, which falls to "layout".
+# clipboard.osc52 and remote.integration, which turn off instead.
 
 [terminal]
 # 0 to 100000. Lines of history kept above the screen.
@@ -2375,27 +2315,13 @@ cursor_unfocused = "hollow"
 # long, then dark this long. Shorter costs more frames — 0.25 asks for four a
 # second — and 0.5 is a blink you notice without it tiring the eye.
 cursor_blink_interval = 0.5
-# "never" | "running" | "always". When closing a tab or window, or quitting,
-# asks first: running asks only while a program other than the shell is in
-# the foreground (vim, ssh, a build) and names it, always asks even at an idle
-# prompt, never closes without asking. Typing exit never asks, and neither do
-# programs left running in the background.
+# "never" | "running" | "always". When closing a tab or window asks first:
+# running asks only while a program other than the shell is in the foreground
+# (vim, ssh, a build) and names it, always asks even at an idle prompt, never
+# closes without asking. Typing exit never asks, and neither do programs left
+# running in the background. Quitting leaves programs running, so it asks only
+# about one that would end with it; Quit and End Programs (⌥⌘Q) always asks.
 confirm_close = "running"
-# "all" | "layout" | "off". What comes back when bateri opens again: all
-# brings back the windows, tabs and splits, with each pane's scrollback after
-# a quit or a restart; layout brings back the windows without the scrollback
-# (nothing you saw is written to disk); off writes nothing and deletes what
-# was saved. A pane whose program was kept running (keep_running) comes back
-# with it under every value; the others start a new shell, or with off do not
-# come back.
-restore_windows = "all"
-# "update" | "crash" | "quit". When the programs running in bateri (vim, a
-# build, a session over ssh) outlive it: update keeps them only across an
-# update, crash also when bateri crashes or is forced to quit, quit also when
-# you quit it — then quitting asks nothing, and Quit and End Programs (⌥⌘Q)
-# ends them. The next bateri takes them back with their screens and
-# scrollback. Restarting the Mac or logging out ends them.
-keep_running = "crash"
 
 [appearance]
 # "system" or a theme name. "system" follows the macOS light/dark appearance;
@@ -2785,10 +2711,6 @@ animate = true
             // The file may hold `integration = false`; writing to a
             // server is the unsafe direction of the guess, as the clipboard is.
             remote_integration: RemoteIntegration::Off,
-            // The file may hold `restore_windows = "off"` (or
-            // `"layout"`); writing the scrollback to disk is the invisible side
-            // effect, the layout is the visible gain.
-            restore_windows: RestoreWindows::Layout,
             ..Self::default()
         }
     }
@@ -2823,15 +2745,12 @@ animate = true
     /// intent is clear). If a section has the wrong type (`terminal = 5`) all of
     /// the section's keys count as not accepted.
     ///
-    /// **The exceptions are `clipboard.osc52`, `remote.integration` and
-    /// `terminal.restore_windows`:** a value that isn't accepted takes the safe
-    /// side — `"off"`, `false` and `"layout"` —, not `fallback`'s, even when the
-    /// section has the wrong type. The rule's reason was the application that
-    /// can't be undone and turning OSC 52 off is reversible; the opposite, a
-    /// turn-off mistyped as `"of"` silently keeping the clipboard on, is not
-    /// The same holds for writing to a server
-    /// and for writing the scrollback to disk: `"layout"` still brings the
-    /// windows back, the visible half.
+    /// **The exceptions are `clipboard.osc52` and `remote.integration`:** a value
+    /// that isn't accepted takes the safe side — `"off"` and `false` —, not
+    /// `fallback`'s, even when the section has the wrong type. The rule's reason
+    /// is that turning OSC 52 off can be undone and the opposite, a turn-off
+    /// mistyped as `"of"` silently keeping the clipboard on, can not. The same
+    /// holds for writing to a server.
     pub fn parse_keeping(text: &str, fallback: &Settings) -> Result<Parsed, Diagnostic> {
         let doc = document(text)?;
         let mut parsed = Parsed {
@@ -2916,28 +2835,7 @@ animate = true
                         &mut parsed.diagnostics,
                     );
                 }
-                // `fallback` is deliberately not read, as for `osc52`: a value
-                // that isn't accepted keeps the layout and writes no scrollback.
-                if let Some(item) = terminal.get("restore_windows") {
-                    parsed.settings.restore_windows = named_enum(
-                        text,
-                        item,
-                        "terminal.restore_windows",
-                        RestoreWindows::NAMES,
-                        RestoreWindows::Layout,
-                        &mut parsed.diagnostics,
-                    );
-                }
-                if let Some(item) = terminal.get("keep_running") {
-                    parsed.settings.keep_running = named_enum(
-                        text,
-                        item,
-                        "terminal.keep_running",
-                        KeepRunning::NAMES,
-                        fallback.keep_running,
-                        &mut parsed.diagnostics,
-                    );
-                }
+                report_retired(text, "terminal", terminal, &mut parsed.diagnostics);
                 if let Some(item) = terminal.get("scrollbar") {
                     parsed.settings.scrollbar = named_enum(
                         text,
@@ -2956,8 +2854,6 @@ animate = true
                 parsed.settings.caret = fallback.caret;
                 parsed.settings.blink_interval = fallback.blink_interval;
                 parsed.settings.confirm_close = fallback.confirm_close;
-                parsed.settings.restore_windows = RestoreWindows::Layout;
-                parsed.settings.keep_running = fallback.keep_running;
                 parsed.settings.scrollbar = fallback.scrollbar;
             }
             None => {}
@@ -3321,16 +3217,7 @@ animate = true
                         &mut parsed.diagnostics,
                     );
                 }
-                // Retired keys: the value isn't read, its presence is reported.
-                for (key, message) in RETIRED {
-                    if let Some(item) = shell.get(key) {
-                        parsed.diagnostics.push(Diagnostic {
-                            key: None,
-                            line: item.span().and_then(|span| line_of(text, span.start)),
-                            message: (*message).to_owned(),
-                        });
-                    }
-                }
+                report_retired(text, "shell", shell, &mut parsed.diagnostics);
             }
             None if root.contains_key("shell") => {
                 parsed.settings.shell_integration = fallback.shell_integration;
@@ -3341,8 +3228,8 @@ animate = true
             }
             None => {}
         }
-        // `fallback` is deliberately not read, as for `restore_windows`: a value that isn't
-        // accepted is the default, `own`, and never a wider level a broken file left behind.
+        // `fallback` is deliberately not read, as for `osc52`: a value that isn't accepted is
+        // the default, `own`, and never a wider level a broken file left behind.
         match section(text, root, "commands", &mut parsed.diagnostics) {
             Some(commands) => {
                 if let Some(item) = commands.get("level") {
@@ -4828,9 +4715,8 @@ fn font_size(text: &str, item: &Item, fallback: f64, diagnostics: &mut Vec<Diagn
 /// A value that isn't accepted falling to `fallback`
 /// ([`Settings::parse_keeping`]) is right for all of these keys, because the
 /// symptom of a wrong guess is visible: the cursor's shape, its glide, the
-/// scroll step. The exceptions are `osc52` and `restore_windows` and the caller
-/// sets them up by passing `Osc52::Off` / `RestoreWindows::Layout` — there a
-/// wrong guess is silent.
+/// scroll step. The exception is `osc52`, which the caller sets up by passing
+/// `Osc52::Off` — there a wrong guess is silent.
 ///
 /// **Case-sensitive**: `"Hollow"` is a typo and silently accepting it would
 /// mislead the user.
@@ -5511,7 +5397,6 @@ mod tests {
             ("terminal", "cursor_unfocused"),
             ("terminal", "cursor_blink_interval"),
             ("terminal", "confirm_close"),
-            ("terminal", "restore_windows"),
             ("terminal", "scrollbar"),
             ("commands", "level"),
             ("agents", "claude_integration"),
@@ -5786,8 +5671,6 @@ mod tests {
             shell_python_env: true,
             shell_node_version: true,
             confirm_close: ConfirmClose::Always,
-            restore_windows: RestoreWindows::Off,
-            keep_running: KeepRunning::Quit,
             commands_level: CommandLevel::Own,
             agents_claude_integration: true,
             agents_claude_skill: false,
@@ -5837,16 +5720,10 @@ mod tests {
         assert_eq!(parsed.settings.scrollback, SCROLLBACK_MAX);
 
         // The section has the wrong type: all of the section's keys count as not
-        // accepted — `restore_windows` takes its safe side, not the given one.
+        // accepted and keep the given values.
         let parsed = Settings::parse_keeping("terminal = 5\nappearance = 1\n", &current)
             .expect("parseable text");
-        assert_eq!(
-            parsed.settings,
-            Settings {
-                restore_windows: RestoreWindows::Layout,
-                ..current.clone()
-            }
-        );
+        assert_eq!(parsed.settings, current);
         assert_eq!(parsed.diagnostics.len(), 2);
 
         // `parse` is the startup rule: the same text falls to the default.
@@ -5854,10 +5731,7 @@ mod tests {
             Settings::parse("terminal = 5\nappearance = 1\n")
                 .expect("parseable text")
                 .settings,
-            Settings {
-                restore_windows: RestoreWindows::Layout,
-                ..Settings::default()
-            }
+            Settings::default()
         );
     }
 
@@ -6917,134 +6791,53 @@ found 1.5; using 0.1"
     }
 
     #[test]
-    fn unusable_file_closes_osc52_the_remote_integration_and_the_saved_history_only() {
+    fn unusable_file_closes_osc52_and_the_remote_integration_only() {
         assert_eq!(
             Settings::for_unusable_file(),
             Settings {
                 osc52: Osc52::Off,
                 remote_integration: RemoteIntegration::Off,
-                restore_windows: RestoreWindows::Layout,
                 ..Settings::default()
             }
         );
     }
 
+    /// A file written before the two keys went keeps its lines: they are not read, each is
+    /// reported under the title, and `bateri config` does not know them.
     #[test]
-    fn restore_windows_is_read_and_a_rejected_value_is_layout() {
-        assert_eq!(clean("").restore_windows, RestoreWindows::All);
-        for (value, expected) in [
-            ("all", RestoreWindows::All),
-            ("layout", RestoreWindows::Layout),
-            ("off", RestoreWindows::Off),
-        ] {
-            let text = format!("[terminal]\nrestore_windows = \"{value}\"\n");
-            assert_eq!(clean(&text).restore_windows, expected, "{value}");
-        }
-        let (settings, diagnostic) =
-            rejected("[terminal]\nscrollback = 42\nrestore_windows = \"none\"\n");
+    fn the_retired_reopening_keys_are_reported_and_left_alone() {
+        let text =
+            "[terminal]\nscrollback = 42\nrestore_windows = \"off\"\nkeep_running = \"quit\"\n";
+        let parsed = Settings::parse(text).expect("parseable text");
         assert_eq!(
-            settings,
+            parsed.settings,
             Settings {
                 scrollback: 42,
-                restore_windows: RestoreWindows::Layout,
                 ..Settings::default()
             }
         );
-        assert_eq!(diagnostic.key, Some("terminal.restore_windows"));
-        assert_eq!(
-            diagnostic.message,
-            "`terminal.restore_windows` must be \"all\", \"layout\" or \"off\", \
-             found \"none\"; using \"layout\""
-        );
-        // A mistyped value is "layout" whatever the current value, also for a
-        // broken section (`osc52`'s precedent): the windows come back, no
-        // scrollback is written.
-        for restore_windows in [RestoreWindows::All, RestoreWindows::Off] {
-            let current = Settings {
-                restore_windows,
-                ..Settings::default()
-            };
-            for text in [
-                "[terminal]\nrestore_windows = \"Off\"\n",
-                "[terminal]\nrestore_windows = 3\n",
-                "terminal = 5\n",
-            ] {
-                let parsed = Settings::parse_keeping(text, &current).expect("parseable text");
-                assert_eq!(
-                    parsed.settings.restore_windows,
-                    RestoreWindows::Layout,
-                    "{text}"
-                );
-            }
+        let found: Vec<_> = parsed
+            .diagnostics
+            .iter()
+            .map(|diagnostic| (diagnostic.line, diagnostic.message.as_str()))
+            .collect();
+        assert_eq!(found.len(), 2, "{found:?}");
+        for ((line, message), (at, key)) in found
+            .iter()
+            .zip([(3, "restore_windows"), (4, "keep_running")])
+        {
+            assert_eq!(*line, Some(at));
+            assert!(
+                message.starts_with(&format!("`terminal.{key}` is no longer read")),
+                "{message}"
+            );
+            assert!(plain_key(&format!("terminal.{key}")).is_err(), "{key}");
         }
-    }
-
-    #[test]
-    fn restore_windows_write_keeps_comments_and_unknown_keys() {
-        let text = "[terminal]\nrestore_windows = \"all\" # keep\nask_twice = true\n";
-        let written = Settings::with_edit(text, &SettingsEdit::RestoreWindows(RestoreWindows::Off))
+        // Writing another key leaves both lines where they are.
+        let written = Settings::with_edit(text, &SettingsEdit::ConfirmClose(ConfirmClose::Never))
             .expect("editable text");
-        assert!(
-            written.contains("restore_windows = \"off\" # keep"),
-            "{written}"
-        );
-        assert!(written.contains("ask_twice = true"), "{written}");
-        assert_eq!(clean(&written).restore_windows, RestoreWindows::Off);
-    }
-
-    #[test]
-    fn keep_running_is_read_and_defaults_to_crash() {
-        // Not in the file: the programs outlive a crash, not a quit.
-        assert_eq!(clean("").keep_running, KeepRunning::Crash);
-        for (value, expected) in [
-            ("update", KeepRunning::Update),
-            ("crash", KeepRunning::Crash),
-            ("quit", KeepRunning::Quit),
-        ] {
-            let text = format!("[terminal]\nkeep_running = \"{value}\"\n");
-            assert_eq!(clean(&text).keep_running, expected, "{value}");
-        }
-        // An unusable file is the default too, never `quit`: its effect is
-        // the invisible one.
-        assert_eq!(
-            Settings::for_unusable_file().keep_running,
-            KeepRunning::Crash
-        );
-    }
-
-    #[test]
-    fn unrecognized_keep_running_keeps_its_own_key() {
-        for (value, found) in [("\"Quit\"", "\"Quit\""), ("true", "a boolean")] {
-            let text = format!("[terminal]\nscrollback = 42\nkeep_running = {value}\n");
-            let (settings, diagnostic) = rejected(&text);
-            assert_eq!(
-                settings,
-                Settings {
-                    scrollback: 42,
-                    ..Settings::default()
-                },
-                "{value}"
-            );
-            assert_eq!(diagnostic.key, Some("terminal.keep_running"), "{value}");
-            assert_eq!(diagnostic.line, Some(3), "{value}");
-            assert_eq!(
-                diagnostic.message,
-                format!(
-                    "`terminal.keep_running` must be \"update\", \"crash\" or \"quit\", \
-                     found {found}; using \"crash\""
-                )
-            );
-        }
-        // At save time the current value stands in — an ordinary key, not one
-        // of the safe-side exceptions; also when the section has the wrong type.
-        let current = Settings {
-            keep_running: KeepRunning::Quit,
-            ..Settings::default()
-        };
-        for text in ["[terminal]\nkeep_running = \"always\"\n", "terminal = 5\n"] {
-            let parsed = Settings::parse_keeping(text, &current).expect("parseable text");
-            assert_eq!(parsed.settings.keep_running, KeepRunning::Quit, "{text}");
-        }
+        assert!(written.contains("restore_windows = \"off\""), "{written}");
+        assert!(written.contains("keep_running = \"quit\""), "{written}");
     }
 
     #[test]
@@ -7371,37 +7164,6 @@ hosts = [
         // The level of this Mac is not a server's: the server's is `own` until its entry says.
         let mac = clean("[commands]\nlevel = \"full\"\n");
         assert_eq!(mac.commands_for("rasp"), CommandLevel::Own);
-    }
-
-    #[test]
-    fn keep_running_change_reaches_no_session() {
-        // Read when quitting, applied by the platform shell from the old and
-        // the new value: nothing goes to the sessions, the font or the cursor.
-        let before = clean("");
-        let after = clean("[terminal]\nkeep_running = \"quit\"\n");
-        assert_eq!(before.terminal(), after.terminal());
-        assert_eq!(before.changes(&after), Changes::default());
-    }
-
-    #[test]
-    fn keep_running_write_keeps_comments_and_unknown_keys() {
-        let text = "[terminal]\nkeep_running = \"crash\" # keep\nask_twice = true\n";
-        let written = Settings::with_edit(text, &SettingsEdit::KeepRunning(KeepRunning::Quit))
-            .expect("editable text");
-        assert!(
-            written.contains("keep_running = \"quit\" # keep"),
-            "{written}"
-        );
-        assert!(written.contains("ask_twice = true"), "{written}");
-        assert_eq!(clean(&written).keep_running, KeepRunning::Quit);
-        // A file without the key gets it in its section, the rest untouched.
-        let written = Settings::with_edit(
-            "[terminal]\nscrollback = 5\n",
-            &SettingsEdit::KeepRunning(KeepRunning::Update),
-        )
-        .expect("editable text");
-        assert_eq!(clean(&written).keep_running, KeepRunning::Update);
-        assert_eq!(clean(&written).scrollback, 5);
     }
 
     #[test]
@@ -8277,13 +8039,7 @@ hosts = [
     #[test]
     fn section_of_wrong_type_is_diagnosed() {
         let (settings, diagnostic) = rejected("terminal = 5\n");
-        assert_eq!(
-            settings,
-            Settings {
-                restore_windows: RestoreWindows::Layout,
-                ..Settings::default()
-            }
-        );
+        assert_eq!(settings, Settings::default());
         assert_eq!(diagnostic.key, Some("terminal"));
         assert_eq!(diagnostic.line, Some(1));
 
@@ -9544,8 +9300,6 @@ cursor = \"spring\"
             SettingsEdit::CursorUnfocused(unfocused) => settings.caret.unfocused = unfocused,
             SettingsEdit::BlinkInterval(seconds) => settings.blink_interval = two(seconds),
             SettingsEdit::ConfirmClose(confirm) => settings.confirm_close = confirm,
-            SettingsEdit::RestoreWindows(restore) => settings.restore_windows = restore,
-            SettingsEdit::KeepRunning(keep) => settings.keep_running = keep,
             SettingsEdit::CommandLevel(level) => settings.commands_level = level,
             SettingsEdit::AgentsClaudeIntegration(on) => settings.agents_claude_integration = on,
             SettingsEdit::AgentsClaudeSkill(on) => settings.agents_claude_skill = on,
@@ -9689,8 +9443,6 @@ cursor = \"spring\"
             SettingsEdit::CursorUnfocused(UnfocusedCaret::Solid),
             SettingsEdit::BlinkInterval(0.75),
             SettingsEdit::ConfirmClose(ConfirmClose::Always),
-            SettingsEdit::RestoreWindows(RestoreWindows::Layout),
-            SettingsEdit::KeepRunning(KeepRunning::Quit),
             SettingsEdit::AgentsClaudeIntegration(false),
             SettingsEdit::AgentsClaudeSkill(true),
             SettingsEdit::Scrollbar(Scrollbar::Always),
@@ -10351,13 +10103,6 @@ cursor = \"spring\"
             "terminal",
             "confirm_close",
             |s| s.confirm_close,
-        );
-        check(
-            RestoreWindows::NAMES,
-            RestoreWindows::name,
-            "terminal",
-            "restore_windows",
-            |s| s.restore_windows,
         );
         check(Osc52::NAMES, Osc52::name, "clipboard", "osc52", |s| s.osc52);
         check(

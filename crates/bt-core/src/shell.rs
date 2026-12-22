@@ -2307,7 +2307,7 @@ pub(crate) struct BlockTrack {
 /// already run when this process took it over. A carried command crosses
 /// with its wall-clock start ([`Carried`]) and an `Instant` cannot be set
 /// back by any amount — macOS' does not count sleep, so a night spent
-/// closed (a quit with `keep_running = "quit"`) can be more than it can
+/// closed (a quit that left it running) can be more than it can
 /// subtract, and the counter would silently go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RunClock {

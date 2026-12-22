@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use bt_core::{
-    HostMark, InitialInput, MarkSubject, PaneUuid, ReduceMotion, RemoteKind, RestoreWindows,
-    SHUTDOWN_GRACE, SYSTEM_THEME, Scrollbar, Settings, SettingsEdit, ShellIntegration, TabDetails,
-    TabPosition, Teardown, Theme,
+    HostMark, InitialInput, MarkSubject, PaneUuid, ReduceMotion, RemoteKind, SHUTDOWN_GRACE,
+    SYSTEM_THEME, Scrollbar, Settings, SettingsEdit, ShellIntegration, TabDetails, TabPosition,
+    Teardown, Theme,
 };
 use bt_gpu::{DisplayLink, MIN_SAMPLES, Renderer, ScrollbarMode, Stats};
 use bt_shell_common::kablo::quit;
@@ -588,8 +588,8 @@ fn restore_dir(
 /// asked for is that program's again: it closes when its terminal ends and its card says who
 /// asked ([`Held::close_at_end`], [`Held::opener`]). `keeps` says whether the
 /// terminal can be asked for ([`crate::hold_service::keeps`]: the ledger has it as one meant to
-/// live, on an account it can reach again). When it cannot — it was ended with the bateri that
-/// showed it (`keep_running = "update"` after a crash), or the record of it is gone — the pane
+/// live, on an account it can reach again). When it cannot — it was ended, or the record of it
+/// is gone — the pane
 /// is today's: a shell with the line ready, and a note under the history that says what
 /// became of the terminal.
 ///
@@ -1097,14 +1097,14 @@ pub(crate) struct Ivars {
     /// that starts next ([`AppDelegate::terminate_reply`] sets it, [`AppDelegate::shutdown`]
     /// writes it down).
     leaving_for_update: Cell<bool>,
-    /// This quit keeps the programs kablo keeps running (⌘Q under `keep_running = "quit"`): the
-    /// reminder that they do is left when the panes close ([`AppDelegate::shutdown`]).
+    /// This quit keeps the programs kablo keeps running (⌘Q): the reminder that they do is left
+    /// when the panes close ([`AppDelegate::shutdown`]).
     quit_keeps: Cell<bool>,
     /// The application is going: set first thing in [`AppDelegate::shutdown`], never
     /// cleared. AppKit closes every window **after** `applicationWillTerminate:` returns,
     /// and each close reaches the window's `windowWillClose:` like the user's red button;
     /// this tells the two apart ([`AppDelegate::is_terminating`]) — what becomes of the
-    /// terminals on servers at a quit is [`AppDelegate::shutdown`]'s, by `keep_running`.
+    /// terminals on servers at a quit is [`AppDelegate::shutdown`]'s, by the kind of quit.
     terminating: Cell<bool>,
     /// The Mac is logging out, restarting or shutting down
     /// (`NSWorkspaceWillPowerOffNotification`): the programs end with it, so
@@ -1239,16 +1239,7 @@ define_class!(
             self.start_apps();
             // The menu was built with the table's defaults; the file's `[keys]` go in now.
             self.apply_keys(&self.settings());
-            // Quit and End Programs is there only under `keep_running = "quit"`.
-            crate::menu::set_end_programs_visible(mtm, self.settings().keep_running);
             NSApplication::sharedApplication(mtm).activate();
-            // `"quit"`'s reminder needs the permission to notify: asked now,
-            // while bateri is in front, never at the quit itself.
-            if self.ivars().run.is_none()
-                && leaving::asks_notification_permission(None, self.settings().keep_running)
-            {
-                crate::uploader::request_notification_permission();
-            }
             // The renderer is born with the window and its error
             // lands here. `didFinishLaunching` cannot return an error; a terminal
             // window without Metal or without a shell is an empty box, and formerly
@@ -1593,8 +1584,8 @@ define_class!(
             });
         }
 
-        /// bateri ▸ Quit and End Programs (⌥⌘Q, only under `keep_running =
-        /// "quit"`): today's quit — its question, the programs end, no reminder.
+        /// bateri ▸ Quit and End Programs (⌥⌘Q): the quit that ends the programs, after its
+        /// own question — which is always asked —, and leaves no reminder.
         #[unsafe(method(quitAndEndPrograms:))]
         fn quit_and_end_programs(&self, _sender: Option<&AnyObject>) {
             self.ivars().end_programs.set(true);
@@ -1777,10 +1768,6 @@ define_class!(
                 self.key_window().is_some_and(|window| {
                     window.root().palette().is_some() || window.palette_may_open()
                 })
-            } else if item.action() == Some(sel!(quitAndEndPrograms:)) {
-                // Hidden but for `keep_running = "quit"`, and a hidden item is not validated:
-                // the copy that carries a second key for it is hidden always and would run it.
-                crate::menu::shows_end_programs(self.settings().keep_running)
             } else if item.action() == Some(sel!(mergeWindows:)) {
                 // Merging needs a second normal window to take tabs from.
                 self.can_merge_windows()
@@ -3387,47 +3374,49 @@ impl AppDelegate {
             .leaving_for_update
             .set(kind == QuitKind::Relaunch);
         self.ivars().end_kept.set(false);
-        let windows = self.windows();
-        if windows.is_empty() {
+        // What becomes of the programs is kablo's table ([`quit::fate`]): the terminals the
+        // panes show outlive this process unless the quit is Quit and End Programs. The panes
+        // whose terminals kablo keeps are shown again from the ledger by the bateri that starts
+        // next; an ordinary pane (kablo could not be had for it) ends with the quit, after the
+        // question.
+        let ends = quit::fate(kind.event()) == quit::Fate::Ends;
+        // With no window there is nothing to ask about for ⌘Q, but Quit and End Programs still
+        // has the terminals no pane shows to end.
+        if !ends && self.windows().is_empty() {
             return NSApplicationTerminateReply::TerminateNow;
         }
-        // What becomes of the programs (`keep_running`) is kablo's table
-        // ([`quit::fate`]): the terminals the panes show outlive this process or end with it
-        // by the setting and the kind of quit. The panes whose terminals kablo keeps are shown
-        // again from the ledger by the bateri that starts next, whichever way this one goes;
-        // an ordinary pane (kablo could not be had for it) ends with the quit, after the
-        // question.
-        let keep = self.settings().keep_running;
-        self.ivars()
-            .quit_keeps
-            .set(kind == QuitKind::Quit && quit::fate(keep, kind.event()) == quit::Fate::Keeps);
-        let confirm = self.settings().confirm_close;
-        // The terminals on servers end with this quit by the one table
-        // ([`quit::fate`]), and the question speaks of them only then: a quit that
-        // leaves them alone has nothing to ask about their jobs.
-        let ends_kept = quit::fate(keep, kind.event()) == quit::Fate::Ends;
-        // The question collects the running job from the panes.
+        self.ivars().quit_keeps.set(kind == QuitKind::Quit);
         let panes = self.all_panes();
+        // Quit and End Programs always asks: the history of every terminal goes with it.
+        if ends {
+            let foregrounds: Vec<_> = panes.iter().map(|pane| pane.foreground()).collect();
+            return self.ask_to_quit(&window::end_programs_prompt(&foregrounds), true);
+        }
+        let confirm = self.settings().confirm_close;
+        // The question collects the running job from the panes, and only from the ones whose
+        // program would end with this quit.
         let unit = window::unit_for(panes.len(), self.tabs().len());
         let asked: Vec<_> = panes
             .iter()
-            .filter(|pane| {
-                ends_kept || !(pane.shows_kept_terminal() || pane.keeps_local_terminal())
-            })
+            .filter(|pane| !(pane.shows_kept_terminal() || pane.keeps_local_terminal()))
             .cloned()
             .collect();
         // The quit takes everything: a program a pane holds alone is asked about too.
         let Some(foregrounds) =
             window::foregrounds_to_ask(timed, confirm, window::Takes::Many, &asked)
         else {
-            self.ivars().end_kept.set(ends_kept);
             return NSApplicationTerminateReply::TerminateNow;
         };
+        self.ask_to_quit(&window::prompt(CloseScope::Quit, unit, &foregrounds), false)
+    }
+
+    /// Shows the quit's question, with the app brought to the front first; `ends` says whether
+    /// confirming it ends the terminals.
+    fn ask_to_quit(&self, prompt: &window::Prompt, ends: bool) -> NSApplicationTerminateReply {
         let mtm = self.mtm();
         NSApplication::sharedApplication(mtm).activate();
-        let alert = window::alert(mtm, &window::prompt(CloseScope::Quit, unit, &foregrounds));
-        if alert.runModal() == NSAlertFirstButtonReturn {
-            self.ivars().end_kept.set(ends_kept);
+        if window::alert(mtm, prompt).runModal() == NSAlertFirstButtonReturn {
+            self.ivars().end_kept.set(ends);
             NSApplicationTerminateReply::TerminateNow
         } else {
             NSApplicationTerminateReply::TerminateCancel
@@ -3515,14 +3504,6 @@ impl AppDelegate {
         self.save_layout();
     }
 
-    /// Whether some pane's program lives in a terminal kablo keeps on this Mac: it runs past this
-    /// process unless something ends it, and the windows it is shown in are the layout's to say.
-    fn any_kept_terminal(&self) -> bool {
-        self.all_panes()
-            .iter()
-            .any(|pane| pane.keeps_local_terminal())
-    }
-
     /// A layout edge's disk write, once the burst settles
     /// ([`leaving::LAYOUT_DELAY`]) — only once the launch settled.
     fn save_layout_later(&self) {
@@ -3545,13 +3526,10 @@ impl AppDelegate {
 
     /// The live windows' layout to disk without histories
     /// ([`restore::save_layout`]) — the way back after a crash that left no
-    /// saved session (and after a power cut). `restore_windows = "off"` writes nothing; neither does a
-    /// process without the session directory's lock, nor one that quits —
-    /// the quit's save took the lock and writes the whole session.
+    /// saved session (and after a power cut). A process without the session directory's lock
+    /// writes nothing; neither does one that quits — the quit's save took the lock and writes
+    /// the whole session.
     fn save_layout(&self) {
-        if self.settings().restore_windows == RestoreWindows::Off && !self.any_kept_terminal() {
-            return;
-        }
         let lock = self.ivars().restore_lock.borrow();
         let Some(lock) = lock.as_ref() else {
             return;
@@ -4895,15 +4873,10 @@ impl AppDelegate {
                 }
             }
         }
-        // `keep_running = "update"`: a crash leaves the terminals kablo keeps behind and this
-        // launch ends them, unless the programs came over (an update's relaunch, which wrote
-        // that it was, or the update of the bateri before kablo, whose holder was waiting):
-        // those are still shown, not left. An update's relaunch is no unexpected quit either.
+        // An update's relaunch (which wrote that it was, or the update of the bateri before kablo,
+        // whose holder was waiting) is no unexpected quit.
         let by_update =
             lock.is_some() && (crate::hold_service::arrived_by_update() || self.ivars().old_update);
-        if lock.is_some() && quit::ends_leftovers(self.settings().keep_running, by_update) {
-            crate::hold_service::end_leftovers();
-        }
         // Said before the first pane is made: the views that were open wait for the person when
         // the bateri before did not quit cleanly.
         crate::hold_service::set_unexpected_launch(restore::follows_unexpected_quit(
@@ -4974,29 +4947,13 @@ impl AppDelegate {
 
     /// Takes the saved layout, under the directory's `lock` (a timed run, an
     /// unbundled process, an unresolvable home and the lock held by another
-    /// instance have none: [`AppDelegate::restore_lock`]). Gates in order, each
-    /// falling to today's single window: `restore_windows = "off"` — which also
-    /// deletes what is left; no or an unreadable layout ([`restore::take`]
-    /// deletes it before anything is replayed). Under `"layout"` the layout
-    /// comes back but an earlier `"all"` save's histories are deleted unread.
-    /// The lock stays in [`Ivars::restore_lock`] for the save at quit.
+    /// instance have none: [`AppDelegate::restore_lock`]). No or an unreadable layout
+    /// ([`restore::take`] deletes it before anything is replayed) falls to today's single
+    /// window. The histories of a launch that did not settle are not read. The lock stays in
+    /// [`Ivars::restore_lock`] for the save at quit.
     fn take_saved(&self, lock: restore::Lock) -> Option<Saved> {
-        let saved = match self.settings().restore_windows {
-            // The windows of terminals kablo kept running come back whatever the setting says:
-            // they need a window to be shown in ([`AppDelegate::save_session`]).
-            RestoreWindows::Off if crate::hold_service::keeps_local() => {
-                restore::take(&lock, false)
-            }
-            RestoreWindows::Off => {
-                // "off writes nothing and deletes what was saved": the palette's Recent too.
-                let _ = restore::clear(&lock);
-                let _ = restore::clear_recent(&lock);
-                None
-            }
-            // The histories went through a parser in the launch that did not settle.
-            RestoreWindows::All => restore::take(&lock, !self.ivars().safe_restore.get()),
-            RestoreWindows::Layout => restore::take(&lock, false),
-        };
+        // The histories went through a parser in the launch that did not settle.
+        let saved = restore::take(&lock, !self.ivars().safe_restore.get());
         self.ivars().restore_lock.replace(Some(lock));
         saved
     }
@@ -5242,29 +5199,27 @@ impl AppDelegate {
     /// window → nothing to restore, deleted ([`restore::save`]). Without a lock
     /// (timed run, unbundled, another instance) nothing is touched.
     fn save_session(&self) {
-        let Some(lock) = self.ivars().restore_lock.take() else {
+        let ends = self.ivars().end_kept.get();
+        // A launch that skipped the restore holds no lock; Quit and End Programs takes it for
+        // the clearing, so that the windows it forgets do not come back.
+        let lock = self.ivars().restore_lock.take();
+        let Some(lock) = lock.or_else(|| ends.then(|| self.restore_lock()).flatten()) else {
             return;
         };
-        // `"off"` is no windows coming back — but the terminals this quit keeps running need
-        // windows to be shown in: their layout is saved, without scrollback.
-        let keeps = !self.ivars().end_kept.get() && self.any_kept_terminal();
-        let setting = match self.settings().restore_windows {
-            RestoreWindows::Off if keeps => RestoreWindows::Layout,
-            setting => setting,
-        };
-        let result = match setting {
-            RestoreWindows::Off => restore::clear(&lock),
-            RestoreWindows::All | RestoreWindows::Layout => {
-                let (saved, histories) = self.saved_session(setting == RestoreWindows::All);
-                if saved.windows.is_empty() {
-                    eprintln!(
-                        "bateri: no window could be saved at quit ({} open); the saved windows \
-                         are cleared",
-                        self.windows().len()
-                    );
-                }
-                restore::save(&lock, &saved, &histories)
+        // Quit and End Programs forgets the windows with the terminals: the next launch opens
+        // one empty window.
+        let result = if ends {
+            restore::clear(&lock)
+        } else {
+            let (saved, histories) = self.saved_session(true);
+            if saved.windows.is_empty() {
+                eprintln!(
+                    "bateri: no window could be saved at quit ({} open); the saved windows \
+                     are cleared",
+                    self.windows().len()
+                );
             }
+            restore::save(&lock, &saved, &histories)
         };
         if let Err(e) = result {
             eprintln!("bateri: could not save the session: {e}");
@@ -5496,24 +5451,19 @@ impl AppDelegate {
     pub(crate) fn palette_recent(&self) -> Vec<String> {
         let mut slot = self.ivars().palette_recent.borrow_mut();
         let recent = slot.get_or_insert_with(|| {
-            let kept = self.settings().restore_windows != RestoreWindows::Off;
-            let text = kept
-                .then(|| {
-                    self.ivars()
-                        .restore_lock
-                        .borrow()
-                        .as_ref()
-                        .and_then(restore::read_recent)
-                })
-                .flatten();
+            let text = self
+                .ivars()
+                .restore_lock
+                .borrow()
+                .as_ref()
+                .and_then(restore::read_recent);
             text.map(|text| bt_shell_common::palette::Recent::decode(&text))
                 .unwrap_or_default()
         });
         recent.ids().to_vec()
     }
 
-    /// The palette ran the row `id`: Recent keeps it if it is one of the kinds Recent keeps, and
-    /// the file is written when `restore_windows` lets anything be.
+    /// The palette ran the row `id`: Recent keeps it if it is one of the kinds Recent keeps.
     pub(crate) fn palette_chose(&self, id: &str) {
         // Reads the file first if it was not read yet, so a first choice does not replace the
         // saved ones.
@@ -5522,7 +5472,7 @@ impl AppDelegate {
         let Some(recent) = slot.as_mut() else {
             return;
         };
-        if !recent.choose(id) || self.settings().restore_windows == RestoreWindows::Off {
+        if !recent.choose(id) {
             return;
         }
         let text = recent.encode();
@@ -7195,10 +7145,6 @@ impl AppDelegate {
                 pane.set_terminal_look(&new);
             }
         }
-        // `keep_running` is read when quitting; its live part is the permission
-        // ⌘Q's reminder needs.
-        let ask = leaving::asks_notification_permission(Some(old.keep_running), new.keep_running);
-        crate::menu::set_end_programs_visible(self.mtm(), new.keep_running);
         // The shortcuts the file gives the commands: the menu's keys and everything that names
         // one. Before the slot is written, from `new`, as the arms above.
         // The hotkey window's shortcut is taken in the same resolution: the Keyboard page's
@@ -7219,9 +7165,6 @@ impl AppDelegate {
                 .set_switches(crate::feel::Switches::of(&new));
         }
         self.ivars().settings.replace(new.clone());
-        if ask {
-            crate::uploader::request_notification_permission();
-        }
         // **After** the settings are written: `apply_reduce_motion` is the shared path of
         // three callers and reads the value from the slot, not from the `new` in hand.
         // The style's path stayed separate because it takes the link directly;
@@ -7840,15 +7783,16 @@ impl AppDelegate {
         let _ = self.ivars().trackpads.set((trackpads, watch));
     }
 
-    /// ⌘Q under `keep_running = "quit"` kept the programs: the reminder that
-    /// they keep running goes to the system with a delay ([`NOTICE_DELAY`] —
-    /// it must arrive after bateri is gone) and the quit waits, bounded
-    /// ([`NOTICE_WAIT`]), for the system to take it. No permission is asked
-    /// here; without one the system drops the request.
+    /// ⌘Q kept a program running: the reminder that it keeps running goes to the system
+    /// with a delay ([`NOTICE_DELAY`] — it must arrive after bateri is gone) and the quit waits,
+    /// bounded ([`NOTICE_WAIT`]), for the system to take it. This is where the permission to
+    /// notify is first needed, so it is asked here; the quit does not wait for the answer,
+    /// and without one the system drops the request.
     fn leave_quit_notice(&self, notice: window::Notice) {
         if self.ivars().powering_off.get() {
             return;
         }
+        crate::uploader::request_notification_permission();
         if let Some(taken) =
             crate::uploader::schedule_notification(notice.title, &notice.body, NOTICE_DELAY)
         {
@@ -8184,7 +8128,7 @@ impl AppDelegate {
     fn shutdown(&self) -> Option<Teardown> {
         // First: from here on a window that closes is closed by the quit (AppKit closes them
         // all once `applicationWillTerminate:` returns), and what the quit does to the
-        // terminals on servers is decided below, by `keep_running`, not by those closes.
+        // terminals on servers is decided below, by the kind of quit, not by those closes.
         self.ivars().terminating.set(true);
         // The watchdog's budget starts at **shutdown**, not at process start:
         // startup (GPU device, pipeline setup, first window) can take seconds
@@ -8198,8 +8142,8 @@ impl AppDelegate {
         if self.ivars().leaving_for_update.take() {
             crate::hold_service::leave_for_update();
         }
-        // The programs kablo keeps run on, if this quit keeps them: the reminder names those,
-        // read before a pane closes.
+        // ⌘Q leaves the programs kablo keeps running: the reminder names those, read before a
+        // pane closes.
         if self.ivars().quit_keeps.take() && !self.ivars().end_kept.get() {
             let foregrounds: Vec<_> = self
                 .all_panes()
@@ -8222,31 +8166,20 @@ impl AppDelegate {
         // programs that wrote it end with it.
         crate::pane_offer::end_offers(None);
         let windows = self.windows();
-        // A quit that ends the terminals kablo keeps says so **now**, before a pane's program is
-        // signalled (once the stream is let go of, the service no longer knows which pane it
-        // was), and waits for them, bounded: a server that does not answer is ended at the next
-        // connection (the ledger keeps the request).
+        // Quit and End Programs says so **now**, before a pane's program is signalled (once the
+        // stream is let go of, the service no longer knows which pane it was), and waits for
+        // the terminals to have ended, bounded: a server that does not answer is ended at the
+        // next connection (the ledger keeps the request).
         //
-        // That is all the pane's terminals are told: the quit that keeps them says nothing — the
+        // That is all the terminals are told: the quit that keeps them says nothing — the
         // panes close, their streams are let go of, and the terminals of this Mac and the ones
         // on servers run on, to be shown again by the bateri that starts next.
-        let ends_kept = self.ivars().end_kept.take();
-        let panes: Vec<_> = self
-            .all_panes()
-            .iter()
-            .filter(|pane| {
-                crate::leaving::told_of_the_end(
-                    ends_kept,
-                    crate::leaving::PaneKeeps {
-                        shown: pane.shows_kept_terminal(),
-                        local: pane.keeps_local_terminal(),
-                        left_running: crate::hold_service::left_running(pane.uuid()),
-                    },
-                )
-            })
-            .map(|pane| pane.uuid().clone())
-            .collect();
-        if !panes.is_empty() {
+        if self.ivars().end_kept.take() {
+            let panes: Vec<_> = self
+                .all_panes()
+                .iter()
+                .map(|pane| pane.uuid().clone())
+                .collect();
             crate::hold_service::end_all(&panes);
         }
         // The panes' closes below end their remote sessions; the masters'
@@ -9919,7 +9852,7 @@ mod tests {
     fn the_paths_that_close_a_pane_for_the_user_end_the_terminal_a_server_keeps() {
         // The three ways the user's closing reaches a pane (a pane of a split, a tab, a
         // window) say so before the pane's program is signalled; the pane's own closing
-        // does not, because a quit runs it too and a quit's terminals are `keep_running`'s.
+        // does not, because a quit runs it too and a quit's terminals are the quit table's.
         let tab = include_str!("tab.rs");
         let close_pane = &tab[tab.find("pub(crate) fn close_pane(").expect("close_pane")..];
         let close_pane = &close_pane[..close_pane.find("\n    }\n").expect("its end")];
@@ -10811,11 +10744,9 @@ mod tests {
 
     /// The modifier state is readable before `NSApplication` exists — the
     /// sequence point's ⇧ — and a timed run never asks.
-    /// What a launch decides about the terminals the bateri before left is the session
-    /// directory's owner's alone, and it knows an update from the bateri before kablo by its
-    /// holder: the ledger of that bateri does not say it left to be updated, and a launch that
-    /// took the missing mark for a crash's would end the servers' terminals under `"update"`.
-    /// A launch that skips the restore and finds terminals waiting writes no session over the one
+    /// A launch knows an update from the bateri before kablo by its holder: the ledger of that
+    /// bateri does not say it left to be updated, and a launch that took the missing mark for a
+    /// crash's would keep the open views waiting. A launch that skips the restore and finds terminals waiting writes no session over the one
     /// that names them, or the next launch would find them nobody's. A source scan, because
     /// the launch needs a window server.
     #[test]
@@ -10825,13 +10756,7 @@ mod tests {
             .find("    fn restore_or_open_windows(")
             .expect("restore_or_open_windows");
         let body = &app[at..at + app[at..].find("\n    }\n").expect("its end")];
-        let lock = body.find("self.restore_lock()").expect("the lock");
-        let leftovers = body.find("end_leftovers()").expect("the leftovers");
-        assert!(
-            lock < leftovers && body[lock..leftovers].contains("lock.is_some()"),
-            "only the owner of the session directory ends what the bateri before left"
-        );
-        assert!(body[..leftovers].contains("self.ivars().old_update"));
+        assert!(body.contains("self.ivars().old_update"));
         let skip = body
             .find("if self.ivars().skip_restore.get()")
             .expect("the skip");

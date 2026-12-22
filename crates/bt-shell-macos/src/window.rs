@@ -564,21 +564,13 @@ fn listed(names: &[String]) -> String {
     }
 }
 
-/// The reminder a quit leaves when it keeps the programs running
-/// (`keep_running = "quit"`): a system notification after bateri is gone,
-/// so a program left behind is not forgotten. Pure.
-///
-/// `None` when no pane runs a program — an idle shell costs nothing and
-/// comes back at the next launch anyway — and while the Mac logs out or
-/// restarts (`powering_off`): the programs end with it. The names are
-/// deduplicated across the panes, at most three of them, then "and N more";
-/// a program whose name could not be read is counted, not named.
-pub(crate) fn kept_notice(tabs: &[Foreground], powering_off: bool) -> Option<Notice> {
-    /// How many names the notification spells out; the rest are counted.
-    const SHOWN: usize = 3;
-    if powering_off {
-        return None;
-    }
+/// How many names the quit's texts spell out; the rest are counted.
+const NAMES_SHOWN: usize = 3;
+
+/// The programs `tabs` run, as a sentence's subject (the names deduplicated across the panes, at
+/// most [`NAMES_SHOWN`] of them, then "and N more"; a program whose name could not be read is
+/// counted, not named) and how many there are. `None` when no pane runs a program.
+fn running_subject(tabs: &[Foreground]) -> Option<(String, usize)> {
     let mut names: Vec<String> = Vec::new();
     let mut nameless = 0;
     for tab in tabs {
@@ -595,8 +587,8 @@ pub(crate) fn kept_notice(tabs: &[Foreground], powering_off: bool) -> Option<Not
         }
     }
     let count = names.len() + nameless;
-    let more = names.len().saturating_sub(SHOWN) + nameless;
-    names.truncate(SHOWN);
+    let more = names.len().saturating_sub(NAMES_SHOWN) + nameless;
+    names.truncate(NAMES_SHOWN);
     let subject = match (names.is_empty(), more) {
         (true, 0) => return None,
         (true, 1) => "A program".to_owned(),
@@ -607,6 +599,20 @@ pub(crate) fn kept_notice(tabs: &[Foreground], powering_off: bool) -> Option<Not
             format!("{} and {more} more", names.join(", "))
         }
     };
+    Some((subject, count))
+}
+
+/// The reminder a quit leaves when it keeps a program running: a system notification after
+/// bateri is gone, so a program left behind is not forgotten. Pure.
+///
+/// `None` when no pane runs a program — an idle shell costs nothing and
+/// comes back at the next launch anyway — and while the Mac logs out or
+/// restarts (`powering_off`): the programs end with it ([`running_subject`] names them).
+pub(crate) fn kept_notice(tabs: &[Foreground], powering_off: bool) -> Option<Notice> {
+    if powering_off {
+        return None;
+    }
+    let (subject, count) = running_subject(tabs)?;
     let (verb, pronoun) = if count == 1 {
         ("keeps", "it")
     } else {
@@ -619,6 +625,24 @@ pub(crate) fn kept_notice(tabs: &[Foreground], powering_off: bool) -> Option<Not
              {pronoun}; \u{2325}\u{2318}Q ends {pronoun}."
         ),
     })
+}
+
+/// The question of Quit and End Programs. It is always asked, whatever `confirm_close` says,
+/// because the windows and the history of every terminal go with the programs and cannot be
+/// brought back. It names the programs that run, when one does. Pure.
+pub(crate) fn end_programs_prompt(tabs: &[Foreground]) -> Prompt {
+    let running = running_subject(tabs).map_or_else(String::new, |(subject, count)| {
+        let verb = if count == 1 { "is" } else { "are" };
+        format!("{subject} {verb} still running. ")
+    });
+    Prompt {
+        title: "Quit and end all programs?".to_owned(),
+        message: format!(
+            "{running}Every program ends, and your windows and their scrollback are deleted."
+        ),
+        confirm: "Quit and End",
+        leave: false,
+    }
 }
 
 /// A notification's text ([`kept_notice`]).
@@ -979,7 +1003,7 @@ define_class!(
         /// open (when the programs are kept, every window), with this same
         /// notification. Only the user's close ends the terminals servers keep for
         /// the panes; the quit's is [`crate::app::AppDelegate::shutdown`]'s, by
-        /// `keep_running`, and is told apart by
+        /// the kind of quit, and is told apart by
         /// [`crate::app::AppDelegate::is_terminating`].
         ///
         /// Closing is **not waited on**: it is started and the
@@ -6097,6 +6121,30 @@ mod tests {
 
     /// No program, no reminder: idle shells come back anyway; and none while
     /// the Mac logs out or restarts — the programs end with it.
+    /// Quit and End Programs says what goes with it — the programs, the windows and their
+    /// scrollback — and names what runs, when something does.
+    #[test]
+    fn the_end_programs_question_says_what_goes() {
+        let busy = end_programs_prompt(&[running(&["vim"]), Foreground::Idle, running(&["npm"])]);
+        assert_eq!(busy.title, "Quit and end all programs?");
+        assert_eq!(busy.confirm, "Quit and End");
+        assert!(!busy.leave);
+        assert_eq!(
+            busy.message,
+            "\u{201c}vim\u{201d} and \u{201c}npm\u{201d} are still running. Every program ends, and \
+             your windows and their scrollback are deleted."
+        );
+        assert_eq!(
+            end_programs_prompt(&[Foreground::Idle]).message,
+            "Every program ends, and your windows and their scrollback are deleted."
+        );
+        assert!(
+            end_programs_prompt(&[running(&["vim"])])
+                .message
+                .contains("is still running")
+        );
+    }
+
     #[test]
     fn no_kept_notice_for_idle_shells_or_a_logout() {
         assert_eq!(kept_notice(&[], false), None);
@@ -6498,7 +6546,7 @@ mod tests {
              Leave Running keeps what runs on a server going."
         );
         assert_eq!(Prompt::LEAVE, "Leave Running");
-        // The quit's question is the application's own: `keep_running` decides there.
+        // The quit's question is the application's own: the kind of quit decides there.
         assert!(!prompt(CloseScope::Quit, Unit::Pane, &[running(&["npm on rasp"])]).leave);
     }
 

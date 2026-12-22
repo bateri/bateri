@@ -4,7 +4,7 @@
 //! [`holder_listening`], one release after the one that brings it.** The
 //! bateri before the one that keeps its terminals in kablo (the 0.22 line)
 //! spawned a `bateri hold` process whenever programs had to outlive it: at the
-//! moment of an update, and — when `keep_running` asked — beside every
+//! moment of an update, and — when its setting asked — beside every
 //! running bateri, to be left holding the programs of a crash or a quit. Such
 //! a holder keeps a copy of each pane's PTY master and waits for the next
 //! bateri to take them, which nothing does any more: left alone it holds the

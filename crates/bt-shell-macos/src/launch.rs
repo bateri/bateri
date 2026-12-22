@@ -707,8 +707,7 @@ pub(crate) fn held_command(
 /// comes back as a half screen, or as a new shell, without saying so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Note {
-    /// The terminal that ran here on a server is no longer kept: it was ended with the
-    /// bateri that showed it (`keep_running = "update"` after a crash), or the record
+    /// The terminal that ran here on a server is no longer kept: it was ended, or the record
     /// of it is gone.
     Server,
 }

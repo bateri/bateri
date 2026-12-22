@@ -1,5 +1,5 @@
 //! Main menu: the app menu (About, Check for Updates…, Settings…, Open settings.toml, Hide, Quit
-//! and — ⌥ held, under `keep_running = "quit"` only — Quit and End Programs), Shell (New
+//! and — ⌥ held — Quit and End Programs), Shell (New
 //! Window, New Tab, New Local Tab, Mark Host as ▸, Set Up bateri on Host, Remove bateri from
 //! Host, Forget Password, Cancel Upload, Open Port ▸, Go to Folder…, Copy Folder Path, Show Folder in
 //! Finder, Split
@@ -105,7 +105,7 @@
 //! "Edit" and the full-screen item to the one named "View"; to the Window menu
 //! registered with `setWindowsMenu` it adds the window list and placement items.
 
-use bt_core::{HostMark, KeepRunning, MarkSubject, SYSTEM_THEME, bare_host};
+use bt_core::{HostMark, MarkSubject, SYSTEM_THEME, bare_host};
 use bt_shell_common::shortcuts::{self, Resolved};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
@@ -143,40 +143,15 @@ const FORGET_TAG: isize = 47;
 /// its submenu with the focused pane's listening ports.
 pub(crate) const PORTS_HOLDER_TAG: isize = 58;
 
-/// The `tag` of bateri ▸ Quit and End Programs: [`set_end_programs_visible`]
-/// finds it in the app menu with this.
+/// The `tag` of bateri ▸ Quit and End Programs: [`keys::apply`] pairs it with Quit by this.
 const END_PROGRAMS_TAG: isize = 56;
 
-/// Whether bateri ▸ Quit and End Programs (⌥⌘Q) is there: only while ⌘Q
-/// keeps the programs (`keep_running = "quit"`) — under the other values ⌘Q
-/// already ends them, and a second item would promise a difference that is
-/// not there.
-pub(crate) fn shows_end_programs(keep: KeepRunning) -> bool {
-    keep == KeepRunning::Quit
-}
-
-/// Shows or hides Quit and End Programs for `keep` ([`shows_end_programs`]):
-/// at launch and on every settings save. Hidden, its shortcut is dead too
-/// (AppKit ignores a hidden item's key equivalent), so ⌥⌘Q does nothing
-/// outside `"quit"`. Set by hand: a hidden item is not validated.
-pub(crate) fn set_end_programs_visible(mtm: MainThreadMarker, keep: KeepRunning) {
-    let app_menu = NSApplication::sharedApplication(mtm)
-        .mainMenu()
-        .and_then(|bar| bar.itemAtIndex(0))
-        .and_then(|holder| holder.submenu());
-    if let Some(item) = app_menu.and_then(|menu| menu.itemWithTag(END_PROGRAMS_TAG)) {
-        item.setHidden(!shows_end_programs(keep));
-    }
-}
-
 /// Quit bateri's alternate (⌥ held, ⌥⌘Q): `quitAndEndPrograms:` on the app
-/// delegate — today's quit with its question, the programs end. Hidden until
-/// [`set_end_programs_visible`] says otherwise.
+/// delegate — the quit that ends the programs, after a question of its own.
 fn end_programs_item(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
     let item = item(mtm, "Quit and End Programs", sel!(quitAndEndPrograms:));
     item.setAlternate(true);
     item.setTag(END_PROGRAMS_TAG);
-    item.setHidden(true);
     item
 }
 
@@ -1074,13 +1049,6 @@ mod tests {
             assert_eq!(shortcuts::by_name(command).map(|c| c.id), Some(id.as_str()));
         }
         assert_eq!(MARKS.len(), 4);
-    }
-
-    #[test]
-    fn quit_and_end_programs_shows_only_while_quit_keeps_the_programs() {
-        assert!(shows_end_programs(KeepRunning::Quit));
-        assert!(!shows_end_programs(KeepRunning::Crash));
-        assert!(!shows_end_programs(KeepRunning::Update));
     }
 
     #[test]

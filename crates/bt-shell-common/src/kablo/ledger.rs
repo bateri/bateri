@@ -33,8 +33,8 @@
 //!   been seen to. A connection that is down cannot carry the request, and a quit
 //!   does not wait for a server that does not answer: the row waits for the next
 //!   connection to the account, which ends the terminal before anything else
-//!   ([`Ledger::ending`]). It is also what `keep_running = "update"` makes of every
-//!   live terminal after a crash.
+//!   ([`Ledger::ending`]). It is also what Quit and End Programs makes of every live
+//!   terminal.
 //!
 //! A terminal row may say the pane it carries has a program's **view** open (`view`, after
 //! the state; version 2): the view lives on messages the terminal's bytes carry, and a bateri
@@ -706,8 +706,8 @@ impl Ledger {
         })
     }
 
-    /// Every terminal meant to live is marked to end (`keep_running = "update"`
-    /// after a launch that carried nothing over): how many there were.
+    /// Every terminal meant to live is marked to end (Quit and End Programs): how many there
+    /// were.
     pub fn end_all(&self) -> usize {
         self.change(|rows| {
             let mut count = 0;

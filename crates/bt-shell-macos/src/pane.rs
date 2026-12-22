@@ -6183,7 +6183,7 @@ impl TerminalPane {
     /// The user is closing this pane: the terminal a server keeps for it ends
     /// with it ([`PaneHost::end_kept_terminal`]). Called by the paths that close
     /// a pane because the user asked to — and not by [`Self::begin_close`], which
-    /// a quit uses too, where the terminals' fate is `keep_running`'s.
+    /// a quit uses too, where the terminals' fate is the quit table's.
     ///
     /// A pane the user chose to leave running ([`TerminalPane::leave_running`]) lets its
     /// terminal run on instead: this close is the one the choice was for, and spends it.

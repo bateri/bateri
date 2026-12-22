@@ -895,8 +895,8 @@ install: kablo-rev bundle
 # `target/dev/` — and opened. Its session is its own (`restore_dir` names it by the bundle), its
 # settings too (`BateriProfile`: `~/.config/bateri-dev/`, a copy of the installed bateri's the
 # first time). It never updates itself (no Sparkle) and does not answer `bateri://` links (the
-# installed bateri does). A copy that is open is not quit for you: ⌘Q ends its terminals unless
-# `keep_running = "quit"`, so quit it yourself and run this again.
+# installed bateri does). A copy that is open is not quit for you: quit it yourself (⌘Q, which
+# leaves its terminals running; Quit and End Programs ends them) and run this again.
 # `make dev DEV_NAME=dev2` makes a second copy beside the first, to be another computer of the
 # same person (a profile's roaming between two Macs is tried with it): its own name `bateri-dev2`,
 # bundle `dev2.bateri.dev`, `BateriProfile` `dev2`, `target/dev2/`, `~/.config/bateri-dev2/` and

@@ -127,8 +127,7 @@ fn copy_of(mtm: MainThreadMarker, primary: &NSMenuItem, chord: &Chord) -> Retain
 }
 
 /// Quit and End Programs is Quit's alternate (⌥ held) only while its key is Quit's key with
-/// other modifiers; with a key of its own it is an item like the others (hidden or not by
-/// `keep_running`). AppKit wants an alternate to share its key with the item before it.
+/// other modifiers; with a key of its own it is an item like the others. AppKit wants an alternate to share its key with the item before it.
 fn align_alternate(menu: &NSMenu, item: &NSMenuItem, index: isize) {
     let key = item.keyEquivalent().to_string();
     // The item before it, but for the hidden copies of the one it follows.
@@ -211,9 +210,7 @@ pub(crate) fn run(mtm: MainThreadMarker, id: &str) -> bool {
         return false;
     };
     menu.update();
-    // A hidden item is not validated, so what it stood for is asked: Quit and End Programs is
-    // hidden under every `keep_running` but "quit" and then is not there to run.
-    if !item.isEnabled() || (item.isHidden() && item.tag() == END_PROGRAMS_TAG) {
+    if !item.isEnabled() {
         return false;
     }
     let Some(action) = item.action() else {

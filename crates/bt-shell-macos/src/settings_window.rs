@@ -28,11 +28,11 @@ use block2::RcBlock;
 use bt_core::{
     CURSOR_BLINK_RANGE, CURSOR_GLOW_RANGE, CURSOR_RADIUS_RANGE, CaretShape, CommandLevel,
     ConfirmClose, ContentEdge, CursorBlink, CursorMotion, DockArrival, DownloadConflict, Erase,
-    HOTKEY_SIZE_RANGE, HotkeyPosition, HotkeyScreen, HotkeySpaces, IconColors, KeepRunning,
-    Keypress, LETTER_SPACING_RANGE, LINE_HEIGHT_RANGE, MinimizedPanes, Osc52, ReduceMotion,
-    RemoteIntegration, RemoteStatsMode, RestoreWindows, SCROLLBACK_MAX, STATS_INTERVAL_RANGE,
-    SYSTEM_THEME, ScrollBounce, Scrollbar, Settings, SettingsEdit, ShellIntegration, SmoothScroll,
-    SplitStyle, TabDetails, TabPosition, TabRunning, Theme, UnfocusedCaret,
+    HOTKEY_SIZE_RANGE, HotkeyPosition, HotkeyScreen, HotkeySpaces, IconColors, Keypress,
+    LETTER_SPACING_RANGE, LINE_HEIGHT_RANGE, MinimizedPanes, Osc52, ReduceMotion,
+    RemoteIntegration, RemoteStatsMode, SCROLLBACK_MAX, STATS_INTERVAL_RANGE, SYSTEM_THEME,
+    ScrollBounce, Scrollbar, Settings, SettingsEdit, ShellIntegration, SmoothScroll, SplitStyle,
+    TabDetails, TabPosition, TabRunning, Theme, UnfocusedCaret,
 };
 use bt_gpu::{FontNotice, ScrollbarMode};
 use objc2::rc::{Retained, Weak};
@@ -310,8 +310,6 @@ enum Key {
     RemoteStats,
     StatsInterval,
     RemoteIntegration,
-    RestoreWindows,
-    KeepRunning,
     Scrollbar,
     ContentEdge,
     CompletionList,
@@ -349,7 +347,7 @@ enum Key {
 
 impl Key {
     /// The order is the `tag` itself: `ALL[tag]`.
-    const ALL: [Key; 67] = [
+    const ALL: [Key; 65] = [
         Key::ConfirmClose,
         Key::Clipboard,
         Key::Scrollback,
@@ -382,8 +380,6 @@ impl Key {
         Key::RemoteStats,
         Key::StatsInterval,
         Key::RemoteIntegration,
-        Key::RestoreWindows,
-        Key::KeepRunning,
         Key::Scrollbar,
         Key::ContentEdge,
         Key::CompletionList,
@@ -433,8 +429,6 @@ impl Key {
     fn path(self) -> &'static str {
         match self {
             Key::ConfirmClose => "terminal.confirm_close",
-            Key::RestoreWindows => "terminal.restore_windows",
-            Key::KeepRunning => "terminal.keep_running",
             Key::Scrollbar => "terminal.scrollbar",
             Key::Clipboard => "clipboard.osc52",
             Key::Scrollback => "terminal.scrollback",
@@ -614,32 +608,6 @@ impl Choice for ConfirmClose {
     }
 }
 
-impl Choice for RestoreWindows {
-    fn names() -> &'static [(&'static str, Self)] {
-        Self::NAMES
-    }
-    fn title(self) -> &'static str {
-        match self {
-            RestoreWindows::All => "Windows and scrollback",
-            RestoreWindows::Layout => "Windows only",
-            RestoreWindows::Off => "Nothing",
-        }
-    }
-}
-
-impl Choice for KeepRunning {
-    fn names() -> &'static [(&'static str, Self)] {
-        Self::NAMES
-    }
-    fn title(self) -> &'static str {
-        match self {
-            KeepRunning::Update => "Only during updates",
-            KeepRunning::Crash => "Also after a crash",
-            KeepRunning::Quit => "Also after quitting",
-        }
-    }
-}
-
 /// A choice that is shown as pictures: what each option looks like.
 trait Pictured: Choice {
     fn picture(self) -> Picture;
@@ -698,20 +666,6 @@ impl Pictured for TabRunning {
             TabRunning::Tail => Picture::Tail,
             TabRunning::TailRing => Picture::TailRing,
             TabRunning::Breathe => Picture::Breathe,
-        }
-    }
-}
-
-/// The description under "Keep programs running" for the file's value: under
-/// `quit` it says, for as long as the value stands, that quitting leaves the
-/// programs behind and how to get back to them or end them — the reminder
-/// that does not depend on a notification permission. Pure.
-fn keep_running_note(keep: KeepRunning) -> &'static str {
-    match keep {
-        KeepRunning::Update | KeepRunning::Crash => "Restarting the computer ends them.",
-        KeepRunning::Quit => {
-            "Programs keep running after you quit; open bateri to return to them, \u{2325}\u{2318}Q \
-             ends them. Restarting the computer ends them."
         }
     }
 }
@@ -919,16 +873,6 @@ pub(crate) struct Resolved {
 /// that explains itself has none. The window keeps no state of its own.
 fn row_description(key: Key, settings: &Settings, resolved: Resolved) -> Option<&'static str> {
     match key {
-        Key::RestoreWindows => Some(match settings.restore_windows {
-            RestoreWindows::All => {
-                "Windows, tabs and splits come back with what each pane showed. Scrollback is saved as plain text on disk."
-            }
-            RestoreWindows::Layout => {
-                "Windows, tabs and splits come back. Nothing you saw is written to disk."
-            }
-            RestoreWindows::Off => "bateri opens with a new window and deletes what was saved.",
-        }),
-        Key::KeepRunning => Some(keep_running_note(settings.keep_running)),
         Key::ConfirmClose => match settings.confirm_close {
             ConfirmClose::Running => {
                 Some("Asks while a program other than the shell runs, and names it.")
@@ -1352,8 +1296,6 @@ fn choice_titles<T: Choice>() -> Vec<&'static str> {
 fn choice_labels(key: Key) -> Vec<&'static str> {
     match key {
         Key::ConfirmClose => choice_titles::<ConfirmClose>(),
-        Key::RestoreWindows => choice_titles::<RestoreWindows>(),
-        Key::KeepRunning => choice_titles::<KeepRunning>(),
         Key::HotkeyPosition => choice_titles::<HotkeyPosition>(),
         Key::HotkeyScreen => choice_titles::<HotkeyScreen>(),
         Key::HotkeySpaces => choice_titles::<HotkeySpaces>(),
@@ -1911,8 +1853,6 @@ struct AgentWhere {
 /// The window's controls — what `refresh` writes and the actions read.
 struct Controls {
     confirm_close: Retained<NSPopUpButton>,
-    restore_windows: Retained<NSPopUpButton>,
-    keep_running: Retained<NSPopUpButton>,
     clipboard: Retained<ThemeSwitch>,
     scrollback: Number,
     shell_integration: Retained<NSPopUpButton>,
@@ -2961,8 +2901,6 @@ impl SettingsWindow {
             choice.set_palette(palette);
         }
         select_choice(&c.confirm_close, settings.confirm_close);
-        select_choice(&c.restore_windows, settings.restore_windows);
-        select_choice(&c.keep_running, settings.keep_running);
         set_switch(&c.clipboard, osc52_on(settings.osc52));
         set_number(
             &c.scrollback,
@@ -3565,8 +3503,6 @@ impl SettingsWindow {
     fn choice_edit(&self, key: Key, index: NSInteger) -> Option<SettingsEdit> {
         match key {
             Key::ConfirmClose => choice_at(index).map(SettingsEdit::ConfirmClose),
-            Key::RestoreWindows => choice_at(index).map(SettingsEdit::RestoreWindows),
-            Key::KeepRunning => choice_at(index).map(SettingsEdit::KeepRunning),
             Key::HotkeyPosition => choice_at(index).map(SettingsEdit::HotkeyPosition),
             Key::HotkeyScreen => choice_at(index).map(SettingsEdit::HotkeyScreen),
             Key::HotkeySpaces => choice_at(index).map(SettingsEdit::HotkeySpaces),
@@ -4391,8 +4327,6 @@ impl SettingsWindow {
         let mtm = self.mtm();
 
         let confirm_close = self.popup::<ConfirmClose>(Key::ConfirmClose);
-        let restore_windows = self.popup::<RestoreWindows>(Key::RestoreWindows);
-        let keep_running = self.popup::<KeepRunning>(Key::KeepRunning);
         let clipboard = self.switch(Key::Clipboard);
         let scrollback = self.number(Key::Scrollback, 0.0, SCROLLBACK_MAX as f64, 1000.0, 76.0);
         let shell_integration = self.popup::<ShellIntegration>(Key::ShellIntegration);
@@ -4515,8 +4449,6 @@ impl SettingsWindow {
 
         let mut controls = Controls {
             confirm_close,
-            restore_windows,
-            keep_running,
             clipboard,
             scrollback,
             shell_integration,
@@ -5043,8 +4975,6 @@ impl Controls {
         };
         match key {
             Key::ConfirmClose => Parts::of(&self.confirm_close),
-            Key::RestoreWindows => Parts::of(&self.restore_windows),
-            Key::KeepRunning => Parts::of(&self.keep_running),
             Key::Clipboard => Parts::of(&self.clipboard),
             Key::Scrollback => number(&self.scrollback),
             Key::ShellIntegration => Parts::of(&self.shell_integration),
@@ -6157,7 +6087,7 @@ mod tests {
         let text = "[terminal]\nscrollback = []\ncursor = []\ncursor_blink = []\n\
                     cursor_radius = []\ncursor_glow = []\ncursor_unfocused = []\n\
                     cursor_blink_interval = []\nconfirm_close = []\n\
-                    restore_windows = []\nkeep_running = []\nscrollbar = []\n\
+                    scrollbar = []\n\
                     [appearance]\ntheme = []\nlight_theme = []\ndark_theme = []\n\
                     content_edge = []\nminimum_contrast = []\ndim_unfocused_splits = []\n\
                     focus_frame = []\nsplit_style = []\ntab_details = []\nminimized_panes = []\nresize_in_steps = []\ntab_icons = []\ntab_icon_colors = []\ntab_running = []\ntab_position = []\n\
@@ -6186,8 +6116,6 @@ mod tests {
         for key in Key::ALL {
             let edit = match key {
                 Key::ConfirmClose => SettingsEdit::ConfirmClose(ConfirmClose::Never),
-                Key::RestoreWindows => SettingsEdit::RestoreWindows(RestoreWindows::Off),
-                Key::KeepRunning => SettingsEdit::KeepRunning(KeepRunning::Quit),
                 Key::Scrollbar => SettingsEdit::Scrollbar(Scrollbar::Never),
                 Key::ContentEdge => SettingsEdit::ContentEdge(ContentEdge::Cut),
                 Key::MinimumContrast => SettingsEdit::MinimumContrast(4.5),
@@ -6315,8 +6243,6 @@ mod tests {
     #[test]
     fn popup_titles_cover_every_name() {
         check::<ConfirmClose>();
-        check::<RestoreWindows>();
-        check::<KeepRunning>();
         check::<Scrollbar>();
         check::<ContentEdge>();
         check::<SplitStyle>();
@@ -6336,47 +6262,6 @@ mod tests {
         check::<DockArrival>();
         check::<DownloadConflict>();
         check::<RemoteStatsMode>();
-    }
-
-    /// "Keep programs running"'s description follows the value: under `quit` it says what
-    /// quitting leaves behind and how to end it, under the others only what ends the programs
-    /// anyway; no other row's description moves with it.
-    #[test]
-    fn keep_running_note_follows_the_value() {
-        let with = |keep| Settings {
-            keep_running: keep,
-            ..Settings::default()
-        };
-        let resolved = Resolved {
-            reduce: false,
-            scrollbar: ScrollbarMode::Auto,
-        };
-        assert_eq!(
-            row_description(Key::KeepRunning, &with(KeepRunning::Update), resolved),
-            Some("Restarting the computer ends them.")
-        );
-        assert_eq!(
-            row_description(Key::KeepRunning, &with(KeepRunning::Crash), resolved),
-            Some("Restarting the computer ends them.")
-        );
-        let quit = row_description(Key::KeepRunning, &with(KeepRunning::Quit), resolved)
-            .expect("the row has a note");
-        assert!(
-            quit.starts_with("Programs keep running after you quit"),
-            "{quit}"
-        );
-        assert!(quit.contains("\u{2325}\u{2318}Q ends them"), "{quit}");
-        assert!(
-            quit.ends_with("Restarting the computer ends them."),
-            "{quit}"
-        );
-        for key in Key::ALL.into_iter().filter(|key| *key != Key::KeepRunning) {
-            assert_eq!(
-                row_description(key, &with(KeepRunning::Quit), resolved),
-                row_description(key, &with(KeepRunning::Update), resolved),
-                "{key:?}"
-            );
-        }
     }
 
     /// "Scroll bar"'s description says what "Follow System Settings" gives right
@@ -6901,7 +6786,7 @@ mod tests {
                 })
                 .expect("the key has a page")
         };
-        assert_eq!(page_of(Key::KeepRunning), Category::General);
+        assert_eq!(page_of(Key::ConfirmClose), Category::General);
         assert_eq!(page_of(Key::MinimumContrast), Category::Appearance);
         assert_eq!(page_of(Key::FontSmoothing), Category::Font);
         assert_eq!(page_of(Key::FontFeatures), Category::Font);
@@ -7276,21 +7161,6 @@ mod tests {
             settings
         };
         let of = |key, settings: &Settings| row_description(key, settings, resolved(false));
-        let restore = |v| say(&|s: &mut Settings| s.restore_windows = v);
-        assert_eq!(
-            of(Key::RestoreWindows, &restore(RestoreWindows::All)),
-            Some(
-                "Windows, tabs and splits come back with what each pane showed. Scrollback is saved as plain text on disk."
-            )
-        );
-        assert_eq!(
-            of(Key::RestoreWindows, &restore(RestoreWindows::Layout)),
-            Some("Windows, tabs and splits come back. Nothing you saw is written to disk.")
-        );
-        assert_eq!(
-            of(Key::RestoreWindows, &restore(RestoreWindows::Off)),
-            Some("bateri opens with a new window and deletes what was saved.")
-        );
         let confirm = |v| say(&|s: &mut Settings| s.confirm_close = v);
         assert_eq!(
             of(Key::ConfirmClose, &confirm(ConfirmClose::Running)),

@@ -219,8 +219,7 @@ pub const COMMANDS: &[Command] = &[
     command("hide_others", "hideOtherApplications", &["option+cmd+h"]),
     command("show_all", "unhideAllApplications", &[]),
     command("quit", "terminate", &["cmd+q"]),
-    // The alternate of Quit, shown while keep_running is "quit"; the id's tag is the menu
-    // item's marker.
+    // The alternate of Quit; the id's tag is the menu item's marker.
     command(
         "quit_and_end_programs",
         "quitAndEndPrograms:56",

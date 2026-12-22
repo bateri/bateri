@@ -4,13 +4,13 @@
 //! sends.
 //!
 //! bateri leans on both halves. The quit's own work is in `applicationWillTerminate:`
-//! (`AppDelegate::shutdown`): it decides by `keep_running` what becomes of the programs and of
+//! (`AppDelegate::shutdown`): it decides by the kind of quit what becomes of the programs and of
 //! the terminals servers keep, and when it keeps them it leaves every window open with its panes.
 //! Then AppKit closes those windows, and `TerminalWindow`'s `windowWillClose:` — which ends the
 //! terminals servers keep when the *user* closes a window — must know the close is the quit's.
 //! It asks `AppDelegate::is_terminating`, which `shutdown` sets first; that only works because
 //! the close comes **after** `applicationWillTerminate:`. Had nobody known that AppKit closes
-//! the windows at all, every update and every ⌘Q under `keep_running = "quit"` ended the
+//! the windows at all, every update and every ⌘Q ended the
 //! programs on the servers. This test holds AppKit to the order; the source guard in `app.rs`
 //! (`the_paths_that_close_a_pane_for_the_user_end_the_terminal_a_server_keeps`) holds bateri
 //! to the gate.

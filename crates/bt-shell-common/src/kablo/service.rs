@@ -43,8 +43,8 @@
 //! ([`Service::end`]), which ends the terminal on the server: `SIGHUP` at once,
 //! and when the terminal is still there after a grace, the kill. A pane that goes
 //! with the application says it only when the quit is one that ends the terminals
-//! ([`Service::end_all`], `keep_running`'s table); a crash and an update never do,
-//! because the pane's closing alone lets go of the terminal and it lives on.
+//! (Quit and End Programs, [`Service::end_all`]); any other quit, a crash and an update never
+//! do, because the pane's closing alone lets go of the terminal and it lives on.
 //!
 //! **What runs in the background.** The terminals the account keeps that no pane of this Mac shows
 //! ([`Service::background`]) are the server's own list less the ones a holder is bound to
@@ -95,8 +95,8 @@
 //!
 //! **What survives bateri, for the panes of this Mac.** The terminal outlives the pane's
 //! session like a server's: the stream closing detaches it, and the ending of it is a request —
-//! the user's close ([`Service::end`]), a quit that ends the programs ([`Service::end_all`]), and
-//! the launch after a crash under `keep_running = "update"` (the ledger marks it to end). The
+//! the user's close ([`Service::end`]) and a quit that ends the programs
+//! ([`Service::end_all`]). The
 //! ledger has it with its pane, and the bateri that comes next, asked for a terminal by that pane,
 //! finds it again ([`Service::submit_local`]): attached from the first byte the server has, the
 //! stream starts with the terminal's past ([`bt_core::Silence`]) — the bytes the server answered
@@ -2280,13 +2280,14 @@ impl Service {
         });
     }
 
-    /// A quit that ends the terminals: every terminal the panes have — the one of this Mac
-    /// that carries a pane's bytes and the one a server keeps that it shows — is asked to end
-    /// (a hang-up; the ledger remembers the request until it is seen to have been carried out,
-    /// so a server that cannot be reached ends it at the next connection), and this waits for
-    /// them to have — at most `wait`, so a server that does not answer does not hold the quit. A
-    /// pane that has none, and a connection that is down, are not waited for. Say it **before**
-    /// the panes' programs are signalled, as [`Service::end`] must be said.
+    /// Quit and End Programs: every terminal the ledger keeps — the ones the `panes` have (the
+    /// one of this Mac that carries a pane's bytes and the one a server keeps that it shows) and
+    /// the ones no pane shows — is asked to end (a hang-up; the ledger remembers the request
+    /// until it is seen to have been carried out, so a server that cannot be reached ends it at
+    /// the next connection), and this waits for them to have — at most `wait`, so a server that
+    /// does not answer does not hold the quit. A terminal left running on a server is not in the
+    /// ledger and stays, and a connection that is down is not waited for. Say it **before** the
+    /// panes' programs are signalled, as [`Service::end`] must be said.
     pub fn end_all(&self, panes: &[PaneUuid], wait: Duration) {
         let (done, finished) = mpsc::channel();
         let message = Msg::EndAll {
@@ -4336,10 +4337,19 @@ impl Core {
         self.write_background();
     }
 
-    /// A quit that ends the terminals ([`Service::end_all`]).
+    /// Quit and End Programs ([`Service::end_all`]).
     fn end_all(&mut self, panes: &[PaneUuid], done: Sender<()>, now: Instant) {
         let mut pending = BTreeSet::new();
-        for pane in panes {
+        // A terminal still being made is ended as it comes, never asked for before it exists:
+        // every pane that waits for one is told of the end, the quit's and any other.
+        let mut coming_all = BTreeSet::new();
+        let mut panes = panes.to_vec();
+        for awaiting in self.awaiting.values() {
+            if !panes.contains(&awaiting.parts.pane) {
+                panes.push(awaiting.parts.pane.clone());
+            }
+        }
+        for pane in &panes {
             let (coming, unbound) = self.end_coming(pane);
             // A terminal found again that the pane chose an ordinary shell over was left running:
             // a quit that ends the programs ends it.
@@ -4360,6 +4370,22 @@ impl Core {
                 }
                 if self.finish_off(&account, &terminal, now) {
                     pending.insert((account, terminal));
+                }
+            }
+            coming_all.extend(coming);
+        }
+        // What no pane shows ends too: the whole ledger is marked, and every account whose
+        // connection is up is asked now.
+        self.shared.ledger.end_all();
+        let accounts: Vec<String> = self.accounts.keys().cloned().collect();
+        for account in accounts {
+            for terminal in self.shared.ledger.ending(&account) {
+                let key = (account.clone(), terminal);
+                if coming_all.contains(&key.1) || pending.contains(&key) {
+                    continue;
+                }
+                if self.finish_off(&key.0, &key.1, now) {
+                    pending.insert(key);
                 }
             }
         }
