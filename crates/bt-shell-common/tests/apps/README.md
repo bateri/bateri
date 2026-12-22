@@ -20,28 +20,30 @@ names (`https://apps.example.test/demo/1.0.0/`).
 | `SHA256SUMS` | the sums, as the tool writes them (the tests do not read it) |
 | `throwaway.key` | the key the fixture is signed with: **a key made for these tests and nothing else**. It guards nothing; it is not bateri's key (whose secret half is never in this repository: only its public half, `BATERI_KEY`) |
 
-The program says what `demo` needs (`protocol` 1, `views` `lua` 0.1) by `--describe-with`:
+The program says what `demo` needs (`protocol` 1, `views` `lua` 0.2) by `--describe-with`:
 the files are shell scripts, which send no `hello`, so the tool asks bateri's own `demopen`
-(`crates/bt-core/examples/demopen.rs`, `make demopen`), which shows a view of the kind `lua` 0.1 —
+(`crates/bt-core/examples/demopen.rs`, `make demopen`), which shows a view of the kind `lua` 0.2 —
 the one kit version `Config.views` offers.
 
 ### Making it again
 
 From the root of the repository, with `pencere` (`cargo install --git https://github.com/bateri/pencere
 pencere-cli --locked`, or one built from a checkout) on the `PATH`. The result is the same bytes:
-the signature is deterministic, so a run that changes `fixture/` has changed an input.
+the signature is deterministic, so a run that changes `fixture/` has changed an input. The tool runs
+in the folder of the files: it reads the version of a `Cargo.toml` it stands beside, and bateri's
+has none of its own.
 
 ```sh
 make demopen
-fixture=crates/bt-shell-common/tests/apps/fixture
+fixture=$PWD/crates/bt-shell-common/tests/apps/fixture
+demopen=$PWD/target/debug/examples/demopen
 work=$(mktemp -d)
 for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
   printf '#!/bin/sh\n# demo 1.0.0 for %s: a stand-in program for the tests of bateri'"'"'s apps (see ../README.md).\necho "demo 1.0.0"\n' "$target" > "$work/demo-1.0.0-$target"
   chmod 755 "$work/demo-1.0.0-$target"
 done
-pencere dist 1.0.0 --name demo --files "$work" --key "$fixture/throwaway.key" \
-  --base https://apps.example.test/demo/1.0.0/ --previous none \
-  --describe-with target/debug/examples/demopen
+(cd "$work" && pencere dist 1.0.0 --name demo --files "$work" --key "$fixture/throwaway.key" \
+  --base https://apps.example.test/demo/1.0.0/ --previous none --describe-with "$demopen")
 cp "$work"/* "$fixture"/
 rm -r "$work"
 ```

@@ -2,7 +2,7 @@
   "name": "demo",
   "version": "1.0.0",
   "protocol": [1],
-  "views": [{"kind":"lua","versions":["0.1"]}],
+  "views": [{"kind":"lua","versions":["0.2"]}],
   "key": "ed25519:Np4OxpmoWVDn6zzjifM9DlAGY66VerYiu0xshePYu9g=",
   "files": {
     "aarch64-apple-darwin": {

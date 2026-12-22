@@ -2,7 +2,7 @@
 //! done.
 //!
 //! An agent's request is a person's act for the page, but the person is not there: a copy is not
-//! written to the pasteboard that is theirs, a link is not opened, a panel is not shown (the page
+//! written to the pasteboard that is theirs, a link or a file is not opened, a panel is not shown (the page
 //! hears the person turned it away), and a menu is not popped up (a pop-up holds the main thread
 //! until somebody picks from it): it is held, and the agent reads it and picks from it. The
 //! keyboard of the system stays where it is: the page's own idea of where the keyboard is moves,
@@ -22,7 +22,8 @@ use std::rc::Rc;
 use crate::native_view::haptic::{self, Haptic, Pattern};
 use crate::native_view::sound::{Ask as SoundAsk, Source};
 use crate::native_view::{
-    CarryOut, Cursor, Fault, FileSource, Fill, Host, Id, Keyboard, Menu, PageHandle, Panel, Point,
+    CarryOut, Cursor, Fault, FileSource, Fill, Host, Id, Keyboard, Menu, Open, OpenTarget,
+    PageHandle, Panel, Point,
 };
 
 /// What the page asked of its host during a request that the host did not do, to be told to the
@@ -31,8 +32,8 @@ use crate::native_view::{
 pub struct Effects {
     /// Text the page copied: not written to the pasteboard.
     pub copies: Vec<String>,
-    /// Links the page asked to open: not opened.
-    pub links: Vec<String>,
+    /// What the page asked to open, an address, a file or a folder: not opened.
+    pub opened: Vec<Open>,
     /// How many panels it asked for: each was turned away.
     pub panels: usize,
     /// Anything else the request did not do, a sentence each.
@@ -49,8 +50,13 @@ impl Effects {
                 super::words(text, 200)
             ));
         }
-        for url in &self.links {
-            said.push(format!("link not opened: {}", super::words(url, 300)));
+        for open in &self.opened {
+            let (kind, what) = match &open.target {
+                OpenTarget::Url(url) => ("link", url),
+                OpenTarget::File { path, .. } => ("file", path),
+                OpenTarget::Folder(path) => ("folder", path),
+            };
+            said.push(format!("{kind} not opened: {}", super::words(what, 300)));
         }
         if self.panels > 0 {
             said.push("a file panel was asked for and turned away".to_owned());
@@ -204,8 +210,8 @@ impl Host for Held<'_> {
         None
     }
 
-    fn link(&mut self, url: String) {
-        self.session.borrow_mut().effects.links.push(url);
+    fn open(&mut self, open: Open, _by_person: bool) {
+        self.session.borrow_mut().effects.opened.push(open);
     }
 
     /// Turned away as the person's Cancel is: the page hears no files, or no place.

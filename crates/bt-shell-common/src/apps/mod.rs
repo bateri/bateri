@@ -236,7 +236,7 @@ mod tests {
         // `pencere-host`'s reader refuses a `key` that is not a point of the curve in the text
         // the specification gives.
         let json = format!(
-            r#"{{"name":"demo","version":"1.0.0","protocol":[1],"views":[{{"kind":"lua","versions":["0.1"]}}],"key":"{key}","files":{{"aarch64-apple-darwin":{{"url":"https://example.test/demo","sha256":"{}"}}}},"previous":[]}}"#,
+            r#"{{"name":"demo","version":"1.0.0","protocol":[1],"views":[{{"kind":"lua","versions":["0.2"]}}],"key":"{key}","files":{{"aarch64-apple-darwin":{{"url":"https://example.test/demo","sha256":"{}"}}}},"previous":[]}}"#,
             "0".repeat(64)
         );
         let manifest = apps::parse(json.as_bytes()).expect("a release naming that key");

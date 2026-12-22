@@ -175,7 +175,7 @@ impl Release {
             name: name.to_owned(),
             version: version.to_owned(),
             protocol: "[1]".to_owned(),
-            views: r#"[{"kind":"lua","versions":["0.1"]}]"#.to_owned(),
+            views: r#"[{"kind":"lua","versions":["0.2"]}]"#.to_owned(),
             previous: "[]".to_owned(),
             opens: None,
             targets: vec![TARGET, OTHER_TARGET],

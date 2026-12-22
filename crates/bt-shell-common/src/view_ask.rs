@@ -287,8 +287,9 @@ could reach what runs there.",
 }
 
 /// The question about a link a view asks to open, and the link to open when the person agrees;
-/// `None` for one that is not asked about ([`web_target`]).
-pub fn link(origin: &Origin, url: &str) -> Option<Link> {
+/// `None` for one that is not asked about ([`web_target`]). `outside`: the view asks for the browser
+/// of this Mac, and not for wherever the person has their links open.
+pub fn link(origin: &Origin, url: &str, outside: bool) -> Option<Link> {
     let target = web_target(url)?;
     let shown = if target.len() > LINK_SHOWN {
         format!(
@@ -303,8 +304,13 @@ pub fn link(origin: &Origin, url: &str) -> Option<Link> {
         question: Question {
             title: "Open this link?".to_owned(),
             text: format!(
-                "{} opened a view that asks to open this link in your browser on this Mac:\n\n{shown}",
-                subject(origin, origin.said.as_deref())
+                "{} opened a view that asks to open this link{}:\n\n{shown}",
+                subject(origin, origin.said.as_deref()),
+                if outside {
+                    " in your browser on this Mac"
+                } else {
+                    ""
+                }
             ),
             no: "Cancel",
             yes: "Open",
@@ -1007,7 +1013,7 @@ network it is on, not on the server “prod”."
             said: Some("Docker UI".to_owned()),
             ..origin(None, Some("node"))
         };
-        let ask = link(&at, "https://example.com/").expect("a link");
+        let ask = link(&at, "https://example.com/", false).expect("a link");
         assert!(
             ask.question
                 .text
@@ -1022,6 +1028,7 @@ network it is on, not on the server “prod”."
         let ask = link(
             &origin(Some("prod"), Some("docker-ui")),
             "https://example.com/docs?q=1#top",
+            true,
         )
         .expect("a link");
         assert_eq!(ask.target, "https://example.com/docs?q=1#top");
@@ -1030,6 +1037,16 @@ network it is on, not on the server “prod”."
             ask.question.text,
             "“docker-ui” on the server “prod” opened a view that asks to open this link in \
 your browser on this Mac:\n\nhttps://example.com/docs?q=1#top"
+        );
+        // Where it opens is the person's setting, unless the view asked for the browser.
+        let plain = link(&Origin::default(), "https://example.com/", false).expect("a link");
+        assert!(
+            plain
+                .question
+                .text
+                .contains("asks to open this link:\n\nhttps://example.com/"),
+            "{}",
+            plain.question.text
         );
         assert_eq!((ask.question.no, ask.question.yes), ("Cancel", "Open"));
         for url in [
@@ -1064,7 +1081,7 @@ your browser on this Mac:\n\nhttps://example.com/docs?q=1#top"
             "",
         ] {
             assert_eq!(web_target(url), None, "{url:?}");
-            assert_eq!(link(&Origin::default(), url), None, "{url:?}");
+            assert_eq!(link(&Origin::default(), url, false), None, "{url:?}");
         }
         // The `@` after the host is the path's.
         assert!(web_target("https://example.com/@user").is_some());
@@ -1075,7 +1092,7 @@ your browser on this Mac:\n\nhttps://example.com/docs?q=1#top"
     #[test]
     fn a_long_link_is_shown_cut_and_counted_and_opens_whole() {
         let url = format!("https://example.com/{}", "a".repeat(400));
-        let ask = link(&Origin::default(), &url).expect("a link");
+        let ask = link(&Origin::default(), &url, false).expect("a link");
         assert_eq!(ask.target, url);
         let shown = ask
             .question

@@ -16,7 +16,7 @@ use std::fmt::Debug;
 
 use super::{
     Accessible, Bars, Button, Command, Cursor, Fill, Id, Input, Key, Keyboard, Menu, MenuEntry,
-    Mods, Phase, Point, Press, Route, Scrolling,
+    Mods, Open, OpenTarget, Phase, Point, Press, Route, Scrolling,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -83,8 +83,18 @@ impl Transcript {
             self.say(format!("copy {text:?} (not the person's act)"));
         }
     }
-    pub(super) fn link(&mut self, url: &str) {
-        self.say(format!("link {url}"));
+    pub(super) fn open(&mut self, open: &Open, by_person: bool) {
+        let mut line = match &open.target {
+            OpenTarget::Url(url) => format!("open {url}"),
+            other => format!("open {other:?}"),
+        };
+        if open.outside {
+            line.push_str(" outside");
+        }
+        if !by_person {
+            line.push_str(" (not the person's act)");
+        }
+        self.say(line);
     }
     pub(super) fn menu(&mut self, menu: &Menu) {
         if self.up.raise(menu) {
@@ -146,25 +156,36 @@ return {
             local k = event.key
             note("key " .. k)
             if k == "l" then
-                return { redraw = true, keyboard = { field = "e" }, editor = { e = { load = "hello\nworld" } } }
+                pencere.focus("e")
+                pencere.tell_editor("e", { load = "hello\nworld" })
+                return true
             elseif k == "c" then
-                return { redraw = true, copy = "copied words", cursor = "grab" }
+                pencere.copy("copied words")
+                pencere.cursor("grab")
+                return true
             elseif k == "o" then
-                return { redraw = true, link = "https://example.com/a?b=c" }
+                pencere.open("https://example.com/a?b=c")
+                return true
             elseif k == "m" then
-                return { redraw = true, menu = { at = { x = 10, y = 20 }, entries = {
-                    { title = "One", keys = "1", enabled = true }, "-", { title = "Two", enabled = false } } } }
+                pencere.menu({ at = { x = 10, y = 20 }, entries = {
+                    { title = "One", keys = "1", enabled = true }, "-", { title = "Two", enabled = false } } })
+                return true
             elseif k == "f" then
-                return { redraw = true, keyboard = { field = "q" }, fill = { q = "filled" } }
+                pencere.focus("q")
+                pencere.fill("q", "filled")
+                return true
             elseif k == "p" then
-                return { redraw = true, keyboard = "page" }
+                pencere.focus(nil)
+                return true
             elseif k == "w" then
-                return { wake = 0.5 }
+                pencere.time.wake(0.5)
+                return false
             elseif k == "s" then
                 pencere.send({ said = "hi" })
                 return true
             elseif k == "x" then
-                return { redraw = true, close = true }
+                pencere.close()
+                return true
             elseif k == "z" then
                 error("the page gave up")
             end
@@ -172,10 +193,12 @@ return {
         elseif t == "key_up" then
             note("up " .. event.key)
         elseif t == "move" then
-            return { cursor = "pointer" }
+            pencere.cursor("pointer")
+            return false
         elseif t == "press" then
             note("press " .. (event.place and (event.place.editor .. "@" .. event.place.at) or at(event)))
-            return { redraw = true, cursor = "text" }
+            pencere.cursor("text")
+            return true
         elseif t == "release" then
             note("release " .. at(event))
         elseif t == "wheel" then
@@ -568,7 +591,7 @@ fn a_reply_is_done_in_the_panes_order_and_what_the_person_does_back_is_told() {
             "outline fields [Field { id: Id(12638204792741693372), kind: Line, rect: Rect { x: 0.0, y: 32.0, w: 200.0, h: 20.0 }, padding_box: Rect { x: 0.0, y: 32.0, w: 200.0, h: 20.0 }, text: Rect { x: 0.0, y: 32.0, w: 200.0, h: 20.0 }, font: Font { family: Terminal, size: 12.5, weight: 400, italic: false }, hint: Some(\"Filter\"), label: None, covered: false }] accessible [Accessible { role: Field(Line), id: Some(Id(12638204792741693372)), rect: Rect { x: 0.0, y: 32.0, w: 200.0, h: 20.0 }, words: \"Filter\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Button, id: Some(Id(763668877872884410)), rect: Rect { x: 200.0, y: 32.0, w: 40.0, h: 20.0 }, words: \"Help\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: Some(\"?\"), role_description: None, actions: [] } }, Accessible { role: Editor, id: Some(Id(12638182802509129152)), rect: Rect { x: 0.0, y: 72.0, w: 400.0, h: 100.0 }, words: \"\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 172.0, w: 200.0, h: 16.0 }, words: \"row 1\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 188.0, w: 200.0, h: 15.0 }, words: \"row 2\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 203.0, w: 200.0, h: 16.0 }, words: \"row 3\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 219.0, w: 200.0, h: 16.0 }, words: \"row 4\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 235.0, w: 200.0, h: 15.0 }, words: \"row 5\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 250.0, w: 200.0, h: 16.0 }, words: \"row 6\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 266.0, w: 200.0, h: 15.0 }, words: \"row 7\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }] tips [Tip { rect: Rect { x: 200.0, y: 32.0, w: 40.0, h: 20.0 }, words: \"Help (?)\" }] commands [Command { id: Id(9922177756001819210), title: \"Run\", keys: [Shortcut { key: Enter, mods: Mods { shift: false, control: false, alt: false, command: true } }], enabled: true }]",
             "route Character('o') NotEditor",
             "redraw",
-            "link https://example.com/a?b=c",
+            "open https://example.com/a?b=c",
             "redraw",
             "outline fields [Field { id: Id(12638204792741693372), kind: Line, rect: Rect { x: 0.0, y: 32.0, w: 200.0, h: 20.0 }, padding_box: Rect { x: 0.0, y: 32.0, w: 200.0, h: 20.0 }, text: Rect { x: 0.0, y: 32.0, w: 200.0, h: 20.0 }, font: Font { family: Terminal, size: 12.5, weight: 400, italic: false }, hint: Some(\"Filter\"), label: None, covered: false }] accessible [Accessible { role: Field(Line), id: Some(Id(12638204792741693372)), rect: Rect { x: 0.0, y: 32.0, w: 200.0, h: 20.0 }, words: \"Filter\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Button, id: Some(Id(763668877872884410)), rect: Rect { x: 200.0, y: 32.0, w: 40.0, h: 20.0 }, words: \"Help\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: Some(\"?\"), role_description: None, actions: [] } }, Accessible { role: Editor, id: Some(Id(12638182802509129152)), rect: Rect { x: 0.0, y: 72.0, w: 400.0, h: 100.0 }, words: \"\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 172.0, w: 200.0, h: 16.0 }, words: \"row 1\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 188.0, w: 200.0, h: 15.0 }, words: \"row 2\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 203.0, w: 200.0, h: 16.0 }, words: \"row 3\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 219.0, w: 200.0, h: 16.0 }, words: \"row 4\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 235.0, w: 200.0, h: 15.0 }, words: \"row 5\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 250.0, w: 200.0, h: 16.0 }, words: \"row 6\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 266.0, w: 200.0, h: 15.0 }, words: \"row 7\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }] tips [Tip { rect: Rect { x: 200.0, y: 32.0, w: 40.0, h: 20.0 }, words: \"Help (?)\" }] commands [Command { id: Id(9922177756001819210), title: \"Run\", keys: [Shortcut { key: Enter, mods: Mods { shift: false, control: false, alt: false, command: true } }], enabled: true }]",
             "route Character('m') NotEditor",
@@ -608,7 +631,7 @@ fn a_reply_is_done_in_the_panes_order_and_what_the_person_does_back_is_told() {
             "redraw",
             "outline fields [Field { id: Id(12638204792741693372), kind: Line, rect: Rect { x: 0.0, y: 32.0, w: 200.0, h: 20.0 }, padding_box: Rect { x: 0.0, y: 32.0, w: 200.0, h: 20.0 }, text: Rect { x: 0.0, y: 32.0, w: 200.0, h: 20.0 }, font: Font { family: Terminal, size: 12.5, weight: 400, italic: false }, hint: Some(\"Filter\"), label: None, covered: false }] accessible [Accessible { role: Field(Line), id: Some(Id(12638204792741693372)), rect: Rect { x: 0.0, y: 32.0, w: 200.0, h: 20.0 }, words: \"Filter\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Button, id: Some(Id(763668877872884410)), rect: Rect { x: 200.0, y: 32.0, w: 40.0, h: 20.0 }, words: \"Help\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: Some(\"?\"), role_description: None, actions: [] } }, Accessible { role: Editor, id: Some(Id(12638182802509129152)), rect: Rect { x: 0.0, y: 72.0, w: 400.0, h: 100.0 }, words: \"\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 172.0, w: 200.0, h: 16.0 }, words: \"row 1\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 188.0, w: 200.0, h: 15.0 }, words: \"row 2\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 203.0, w: 200.0, h: 16.0 }, words: \"row 3\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 219.0, w: 200.0, h: 16.0 }, words: \"row 4\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 235.0, w: 200.0, h: 15.0 }, words: \"row 5\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 250.0, w: 200.0, h: 16.0 }, words: \"row 6\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }, Accessible { role: Text, id: None, rect: Rect { x: 0.0, y: 266.0, w: 200.0, h: 15.0 }, words: \"row 7\", state: State { checked: None, selected: false, expanded: None, disabled: false, value: None, mixed: false, level: None, setsize: None, posinset: None, rowcount: None, colcount: None, rowindex: None, colindex: None, sort: None }, pressable: false, parent: None, detail: Detail { description: None, keys: None, role_description: None, actions: [] } }] tips [Tip { rect: Rect { x: 200.0, y: 32.0, w: 40.0, h: 20.0 }, words: \"Help (?)\" }] commands [Command { id: Id(9922177756001819210), title: \"Run\", keys: [Shortcut { key: Enter, mods: Mods { shift: false, control: false, alt: false, command: true } }], enabled: true }]",
             "route Character('z') NotEditor",
-            "ended page.lua:43: the page gave up",
+            "ended page.lua:54: the page gave up",
         ],
     );
 }
@@ -795,11 +818,9 @@ return {
     handle = function(event)
         if event.type == "key" and event.key == "f" then
             open = true
-            return {
-                redraw = true,
-                keyboard = { field = "find" },
-                fill = { find = { text = "needle", select = { from = 2, to = 5 } } },
-            }
+            pencere.focus("find")
+            pencere.fill("find", { text = "needle", select = { from = 2, to = 5 } })
+            return true
         end
         return true
     end,
@@ -872,7 +893,8 @@ return {
     end,
     handle = function(event)
         if event.type == "editor_ready" then
-            return { editor = { code = { { load = text } } } }
+            pencere.tell_editor("code", { { load = text } })
+            return false
         elseif event.type == "edit" then
             version = event.version
         elseif event.type == "target" then
@@ -882,11 +904,12 @@ return {
                 marks[1] = { from = event.from, to = event.to, color = "accent", underline = "accent",
                     held = "mod", over = true }
             end
-            return { redraw = true, editor = { code = { { decorate = "links", version = version, from = 1,
-                to = #text + 1, decorations = marks } } } }
+            pencere.tell_editor("code", { { decorate = "links", version = version, from = 1,
+                to = #text + 1, decorations = marks } })
+            return true
         elseif event.type == "hover" then
             told[#told + 1] = "hover:" .. event.kind
-            return { redraw = true }
+            return true
         end
         return true
     end,
@@ -1058,7 +1081,8 @@ return {
     handle = function(event)
         local t = event.type
         if t == "editor_ready" then
-            return { editor = { e = { { load = "alpha beta\ngamma delta" } } } }
+            pencere.tell_editor("e", { { load = "alpha beta\ngamma delta" } })
+            return false
         elseif t == "key" then
             if event.key == "w" then mode = "menu" elseif event.key == "k" then mode = "keyboard" end
             return true
@@ -1071,20 +1095,25 @@ return {
                 if mode == "menu" and asked == 2 then
                     entries = { { paste = "e" }, { paste = "e" }, { paste = "e" }, { paste = "e" } }
                 end
-                return { redraw = true, wake = mode ~= "" and 0.5 or nil, menu = { at = { x = event.x, y = event.y }, entries = entries } }
+                if mode ~= "" then pencere.time.wake(0.5) end
+                pencere.menu({ at = { x = event.x, y = event.y }, entries = entries })
+                return true
             end
         elseif t == "wake" then
             told[#told + 1] = "wake:" .. mode
             if mode == "menu" then
-                return { redraw = true, menu = { at = { x = 5, y = 5 }, entries = {
-                    { paste = "e" }, { paste = "e" }, { paste = "e" }, { paste = "e" } } } }
+                pencere.menu({ at = { x = 5, y = 5 }, entries = {
+                    { paste = "e" }, { paste = "e" }, { paste = "e" }, { paste = "e" } } })
+                return true
             elseif mode == "keyboard" then
-                return { redraw = true, keyboard = "page" }
+                pencere.focus(nil)
+                return true
             end
         elseif t == "menu" then
             told[#told + 1] = "pick:" .. event.index
             if event.index == 2 then
-                return { redraw = true, editor = { e = { { command = "copy" } } } }
+                pencere.tell_editor("e", { { command = "copy" } })
+                return true
             end
         elseif t == "text" then
             told[#told + 1] = "text:" .. event.text
@@ -1555,10 +1584,11 @@ return {
     handle = function(event)
         if event.type == "viewport" and not loaded then
             loaded = true
-            return { editor = { sql = { load = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20" } } }
+            pencere.tell_editor("sql", { load = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20" })
+            return false
         elseif event.type == "key" then
             said[#said + 1] = event.key
-            return { redraw = true }
+            return true
         end
         return true
     end,
@@ -1758,54 +1788,66 @@ return {
     handle = function(event)
         local t = event.type
         if t == "editor_ready" then
-            return { editor = { e = { { load = "hello\nworld" } } } }
+            pencere.tell_editor("e", { { load = "hello\nworld" } })
+            return false
         elseif t == "key" then
             local k = event.key
             note("key " .. k)
             if k == "c" then
-                return { redraw = true, copy = "copied words" }
+                pencere.copy("copied words")
+                return true
             elseif k == "o" then
-                return { redraw = true, link = "https://example.com/a" }
+                pencere.open("https://example.com/a")
+                return true
             elseif k == "u" then
-                return { redraw = true, pick = { multiple = false } }
+                pencere.pick_files({ multiple = false })
+                return true
             elseif k == "h" then
-                return { redraw = true, haptic = "success", sound = { "tap", { name = "snap", pitch = 0.8 } } }
+                pencere.haptic("success")
+                pencere.sound({ "tap", { name = "snap", pitch = 0.8 } })
+                return true
             elseif k == "H" then
-                return { redraw = true, haptic = { events = { { time = 0, kind = "tap", intensity = 1, sharpness = 0.5 } } }, sound = false }
+                pencere.haptic({ events = { { time = 0, kind = "tap", intensity = 1, sharpness = 0.5 } } })
+                pencere.sound(false)
+                return true
             elseif k == "x" then
-                return { redraw = true, haptic = false }
+                pencere.haptic(false)
+                return true
             elseif k == "f" then
-                return { redraw = true, keyboard = { field = "q" }, fill = { q = "filled" } }
+                pencere.focus("q")
+                pencere.fill("q", "filled")
+                return true
             elseif k == "k" then
-                pencere.call("save", nil, function(result, err) note("saved") return { redraw = true } end)
+                pencere.call("save", nil, function(result, err) note("saved") return true end)
                 return true
             end
-            return { redraw = true }
+            return true
         elseif t == "press" then
             if event.place then
                 if event.button == "right" then
-                    return { redraw = true, menu = { at = { x = event.x, y = event.y }, entries = {
-                        { title = "Cut" }, { title = "Copy", enabled = false }, "-", { title = "Whatever" } } } }
+                    pencere.menu({ at = { x = event.x, y = event.y }, entries = {
+                        { title = "Cut" }, { title = "Copy", enabled = false }, "-", { title = "Whatever" } } })
+                    return true
                 end
                 return true
             end
             note("press " .. at(event))
-            return { redraw = true }
+            return true
         elseif t == "release" then
             note("release")
-            return { redraw = true }
+            return true
         elseif t == "menu" then
             note("pick " .. event.index)
-            return { redraw = true }
+            return true
         elseif t == "command" then
             note("command " .. event.id)
-            return { redraw = true }
+            return true
         elseif t == "text" then
             if event.field ~= "pw" then note("text " .. event.field .. " " .. event.text) end
-            return { redraw = true }
+            return true
         elseif t == "scrolled" then
             note("scrolled " .. event.boxes[1].id)
-            return { redraw = true }
+            return true
         end
         return true
     end,
@@ -2239,7 +2281,8 @@ fn a_sound_from_a_file_the_page_asks_for_is_waited_for_and_told_to_the_agent() {
     let source = ACT.replace(
         r#"elseif k == "x" then"#,
         r#"elseif k == "d" then
-                return { redraw = true, sound = { file = "sounds/ding.wav" } }
+                pencere.sound({ file = "sounds/ding.wav" })
+                return true
             elseif k == "x" then"#,
     );
     let mut rig = PaneRig::open_bundled(
@@ -2667,7 +2710,7 @@ return {
     handle = function(event)
         if event.type == "key" and event.key == "d" then
             modal = true
-            return { redraw = true }
+            return true
         end
     end,
 }
@@ -2751,7 +2794,7 @@ return {
     handle = function(event)
         if event.type == "command" then
             said[#said + 1] = event.id .. " on " .. tostring(event.target)
-            return { redraw = true }
+            return true
         end
         return true
     end,

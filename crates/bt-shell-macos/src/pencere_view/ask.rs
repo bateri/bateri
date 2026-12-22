@@ -37,9 +37,12 @@
 //! answer is what the person would call a bug. Only an answer the person gave does this —
 //! Escape is "not now" for the pane it was said in, and the others stay asked.
 //!
-//! **A link** ([`link`]) is opened in the person's browser on this Mac, after the person
-//! agrees, and nothing else is: the question names where the program runs, so a link a
-//! program on a server asked for is not taken to open there. One question at a time per pane;
+//! **A link** ([`link`]) nobody pressed (a page of the kit that asks by itself, and any link of a
+//! web view, whose presses the terminal does not see) is opened after the person agrees: the
+//! question names where the program runs, so a link a program on a server asked for is not taken to
+//! open there. It opens where the addresses the person clicks do, or in the browser of this Mac
+//! where the page asked for that. What the person pressed in a page is not asked about
+//! (`TerminalPane::open_for_page`). One question at a time per pane;
 //! another request while it is up is refused, so a view cannot stack sheets.
 
 use std::cell::{Cell, RefCell};
@@ -58,7 +61,6 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSString, NSURL};
 
-use crate::hyperlink::open_url;
 use crate::pane::{PaneLookup, TerminalPane};
 use crate::sheets::{self, Asker};
 use crate::uploader::{ESCAPE, add_key_monitor, remove_monitor};
@@ -353,18 +355,20 @@ pub(crate) fn withdraw(pane: &TerminalPane, id: u32) {
 
 /// A link the view asked to open, numbered `request` in the conversation. It is asked about
 /// when it is a plain web link ([`view_ask::web_target`]) and nothing else is being asked;
-/// the answer goes to the conversation, and a link the person agrees to opens in their
-/// browser.
+/// the answer goes to the conversation, and a link the person agrees to opens where the
+/// addresses they click do, or in the browser of this Mac where the view asked for that
+/// (`outside`).
 pub(crate) fn link(
     pane: &TerminalPane,
     session: &Arc<Session>,
     request: u32,
     url: &str,
+    outside: bool,
     origin: &Origin,
 ) {
     let asking = pane.view_asking();
     let refuse = || session.view_link_decision(request, false);
-    let Some(link) = view_ask::link(origin, url) else {
+    let Some(link) = view_ask::link(origin, url, outside) else {
         refuse();
         return;
     };
@@ -383,15 +387,15 @@ pub(crate) fn link(
         let mtm = MainThreadMarker::new().expect("a sheet's block is on the main thread");
         // Taken back (the view ended, and the sheet with it) or the pane gone: nobody is
         // asking, and nothing is opened.
-        let up = lookup(mtm, id)
-            .is_some_and(|pane| pane.view_asking().take_back_link(request).is_some());
-        if !up {
+        let Some(pane) =
+            lookup(mtm, id).filter(|pane| pane.view_asking().take_back_link(request).is_some())
+        else {
             return;
-        }
+        };
         let allowed = response == NSAlertSecondButtonReturn;
         answering.view_link_decision(request, allowed);
         if allowed {
-            open_url(&target);
+            pane.open_address(&target, outside);
         }
     });
     match sheet {

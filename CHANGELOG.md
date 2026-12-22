@@ -28,6 +28,9 @@ of every installed copy. A version without a section is not released.
 
 ### Changed
 
+- **What you open in a pen opens where you chose.** A web address or a file you press there opens in the programs of `open_links_with` and `open_with`, as a Command-click in a terminal does, and nothing asks first. A pen that opens an address by itself still asks.
+- **Pens need a version made for this bateri.** An older one says so instead of showing its page; the pens bateri keeps up to date are updated by themselves.
+- **For pen authors: a page asks by calling a function.** `pencere.open`, `pencere.copy`, `pencere.menu` and the rest take the place of the table a handler returned, and the page interface is `lua` 0.2.
 - **A tab says what a program pane shows.** It reads `lspen photos`, the program and then what is open in it, instead of the command that started it, and follows the program as that changes. The pane's header does the same.
 - **Quitting keeps your programs running.** ⌘Q closes the windows without asking, and the next launch shows the same programs again. Quit and End Programs (⌥⌘Q), now always in the menu, is the quit that ends them and forgets the windows.
 - **The settings for reopening and for keeping programs running are gone.** `restore_windows` and `keep_running` are no longer read; windows always come back.

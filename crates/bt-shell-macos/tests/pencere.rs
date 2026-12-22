@@ -57,6 +57,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use block2::DynBlock;
+use bt_core::pencere::LUA_VERSION;
 use bt_core::{Chord, Key, Mods, PaneUuid, Settings, Theme};
 use bt_shell_common::agent::message::{Format, Reply};
 use bt_shell_common::agent::view::{Action, Step, View, Way};
@@ -273,11 +274,11 @@ impl Program {
             .to_owned()
     }
 
-    /// The query of a program that offers a view of `kind` (`lua`), and the token of the answer.
-    fn hello_kind(&mut self, kind: &str) -> String {
+    /// The query of a program that offers a view of the kind `lua`, and the token of the answer.
+    fn hello_lua(&mut self) -> String {
         let id = self.take_id();
         self.say(&format!(
-            "{ESC}_pencere;hello;id={id};{{\"versions\":[1],\"views\":[{{\"kind\":\"{kind}\",\"versions\":[\"0.1\"]}}]}}{ESC}\\{ESC}[c"
+            "{ESC}_pencere;hello;id={id};{{\"versions\":[1],\"views\":[{{\"kind\":\"lua\",\"versions\":[\"{LUA_VERSION}\"]}}]}}{ESC}\\{ESC}[c"
         ));
         let welcome = self.wait_for("pencere;welcome");
         welcome
@@ -294,7 +295,7 @@ impl Program {
         self.send(
             "open",
             &format!(
-                "{{\"token\":\"{token}\",\"view\":\"lua\",\"version\":\"0.1\",\"program\":\"Pencere Test\",\
+                "{{\"token\":\"{token}\",\"view\":\"lua\",\"version\":\"{LUA_VERSION}\",\"program\":\"Pencere Test\",\
 \"title\":\"Keys\",\"bundle\":{{\"entry\":\"page.lua\",\"files\":[{{\"path\":\"page.lua\",\"sha256\":\"{}\",\"size\":{},\"type\":\"text/x-lua\"}}]}}}}",
                 bt_core::pencere::Digest::of(bytes),
                 bytes.len()
@@ -1129,7 +1130,7 @@ fn run(dir: &Path) {
     let text = sheet_text(&sheet);
     for needle in [
         "Open this link?",
-        "on this Mac opened a view that asks to open this link in your browser on this Mac:",
+        "on this Mac opened a view that asks to open this link:",
         "https://example.com/docs",
     ] {
         assert!(text.contains(needle), "{needle:?} is not in:\n{text}");
@@ -3424,9 +3425,11 @@ const KEYS_PAGE: &str = r#"return {
     message = function(m)
         pencere.call("asked", { to = m.to })
         if m.to == "field" then
-            return { redraw = true, keyboard = { field = "q" } }
+            pencere.focus("q")
+            return true
         end
-        return { redraw = true, keyboard = "page" }
+        pencere.focus(nil)
+        return true
     end,
 }"#;
 
@@ -3515,7 +3518,7 @@ fn page_keyboard(mtm: MainThreadMarker, window: &NSWindow, frame_rect: NSRect, d
     holder.set_visibility(true);
     asker.set_visibility(true);
     program.say(&format!("{ESC}[?1049h"));
-    let token = program.hello_kind("lua");
+    let token = program.hello_lua();
     program.open_script(&token, KEYS_PAGE);
     program.supply(&[("page.lua", "text/x-lua", KEYS_PAGE.as_bytes())]);
     // The page is up when its field is a view of the pane.
@@ -3654,7 +3657,7 @@ fn field_text_on_its_baseline(
         );
         pane.set_visibility(true);
         program.say(&format!("{ESC}[?1049h"));
-        let token = program.hello_kind("lua");
+        let token = program.hello_lua();
         program.open_script(&token, FIELDS_PAGE);
         program.supply(&[("page.lua", "text/x-lua", FIELDS_PAGE.as_bytes())]);
         let fields = || {
@@ -3762,7 +3765,7 @@ fn field_rows_stand_in_their_boxes(
         );
         pane.set_visibility(true);
         program.say(&format!("{ESC}[?1049h"));
-        let token = program.hello_kind("lua");
+        let token = program.hello_lua();
         program.open_script(&token, ROWS_PAGE);
         program.supply(&[("page.lua", "text/x-lua", ROWS_PAGE.as_bytes())]);
         // A field of lines is a text view in a scroll view, which is what stands in its box (a search
@@ -3916,7 +3919,7 @@ fn a_screen_reader_reads_a_page_as_the_panes_group(
     );
     pane.set_visibility(true);
     program.say(&format!("{ESC}[?1049h"));
-    let token = program.hello_kind("lua");
+    let token = program.hello_lua();
     program.open_script(&token, GROUPS_PAGE);
     program.supply(&[("page.lua", "text/x-lua", GROUPS_PAGE.as_bytes())]);
     let pane_object: &AnyObject = &pane;
@@ -4094,7 +4097,7 @@ fn the_name_follows_what_the_view_shows(
     program.say(&format!("{ESC}]2;pencere-test ~/photos{BEL}"));
     until("the shell's title", || name() == "pencere-test ~/photos");
     program.say(&format!("{ESC}[?1049h"));
-    let token = program.hello_kind("lua");
+    let token = program.hello_lua();
     program.open_script(&token, FOLLOW_PAGE);
     program.supply(&[("page.lua", "text/x-lua", FOLLOW_PAGE.as_bytes())]);
     until("the view", || pane.view_head().is_some());
@@ -4153,7 +4156,7 @@ fn fields_follow_the_pane_size(
     let (pane, mut program) = open_pane(mtm, window, frame_rect, &dir.join("follow"), PANE + 80);
     pane.set_visibility(true);
     program.say(&format!("{ESC}[?1049h"));
-    let token = program.hello_kind("lua");
+    let token = program.hello_lua();
     program.open_script(&token, FOLLOW_PAGE);
     program.supply(&[("page.lua", "text/x-lua", FOLLOW_PAGE.as_bytes())]);
     until("the page's fields to be over the pane", || {

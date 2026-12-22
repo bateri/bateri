@@ -71,6 +71,12 @@ impl Choice {
         self.opens.contains(&thing.kind())
     }
 
+    /// Whether this computer has the program: the link the installer puts in place for it is there
+    /// ([`bin_here`]). Reads the disk.
+    pub fn is_here(&self) -> bool {
+        crate::child::home().is_some_and(|home| bin_here(&home).join(&self.name).metadata().is_ok())
+    }
+
     /// Whether the machine has the program, by what it said it has (`package state`): `None`, a
     /// machine that has not said, has none that is known.
     pub fn is_on(&self, installed: Option<&[String]>) -> bool {

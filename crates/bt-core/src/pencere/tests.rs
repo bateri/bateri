@@ -279,7 +279,7 @@ pub(crate) fn hello() -> Vec<u8> {
         1,
         None,
         None,
-        r#"{"versions":[1],"views":[{"kind":"lua","versions":["0.1"]},{"kind":"web","versions":["0.1"]}]}"#,
+        r#"{"versions":[1],"views":[{"kind":"lua","versions":["0.2"]},{"kind":"web","versions":["0.1"]}]}"#,
     )
 }
 
@@ -1970,7 +1970,7 @@ fn a_link_the_page_asks_for_is_put_to_the_person_and_the_page_is_never_answered(
         write,
     );
     let asked = handed(desk);
-    let [Action::OpenLink { link, url }] = asked.as_slice() else {
+    let [Action::OpenLink { link, url, .. }] = asked.as_slice() else {
         panic!("one link to ask about, got {asked:?}");
     };
     assert_eq!(url, "https://example.com/docs");
@@ -1987,17 +1987,22 @@ fn a_link_the_page_asks_for_is_put_to_the_person_and_the_page_is_never_answered(
     assert!(lock(&input).is_empty());
     // A web page's link is its message, not a view the terminal draws asking.
     desk.apply(write, |conversation| {
-        conversation.module_link("https://example.com/other")
+        conversation.module_open(
+            Take::Url("https://example.com/other".to_owned()),
+            false,
+            true,
+        )
     });
     assert!(handed(desk).is_empty());
 }
 
-/// The link of a native page's reply is put to the person as a web page's link is, by the same
-/// rule and the same question, and the shell hears of it as of every view's news; the program
-/// is written nothing and the page told nothing. What the session does with a page's reply
-/// (`Session::module_link`) is this, on the pane's desk.
+/// What the person asked a native page to open comes back to be opened with no question, where it is
+/// an address, a file or a folder, and an address nobody pressed is put to the person as a web
+/// page's link is; the shell hears of both as of every view's news, the program is written nothing
+/// and the page told nothing. What the session does with a page's ask (`Session::module_open`) is
+/// this, on the pane's desk.
 #[test]
-fn a_link_a_native_view_asks_for_is_put_to_the_person_as_a_web_pages_is() {
+fn what_a_native_view_asks_to_open_is_opened_for_the_person_and_asked_about_otherwise() {
     let (pane, _, wake) = open_a_script_view();
     let desk = pane.rig.desk.as_ref().expect("a desk");
     handed(desk);
@@ -2006,17 +2011,50 @@ fn a_link_a_native_view_asks_for_is_put_to_the_person_as_a_web_pages_is() {
 
     // Not an address a page may open: nobody is asked, and the shell hears of nothing.
     for url in ["file:///etc/passwd", "javascript:alert(1)", "https://a b"] {
-        desk.apply(&write, |conversation| conversation.module_link(url));
-        assert!(handed(desk).is_empty(), "{url}");
+        for by_person in [true, false] {
+            desk.apply(&write, |conversation| {
+                conversation.module_open(Take::Url(url.to_owned()), false, by_person)
+            });
+            assert!(handed(desk).is_empty(), "{url}");
+        }
+    }
+    let file = Take::File {
+        path: "/srv/app/main.rs".to_owned(),
+        line: Some(12),
+        column: None,
+    };
+    // Nobody pressed anything: a file and a folder are not opened, and not asked about either.
+    for target in [file.clone(), Take::Folder("/srv/app".to_owned())] {
+        desk.apply(&write, |conversation| {
+            conversation.module_open(target, false, false)
+        });
+        assert!(handed(desk).is_empty());
     }
     assert_eq!(wake_count(&wake), before);
 
+    for (target, outside) in [
+        (Take::Url("https://example.com/docs".to_owned()), false),
+        (Take::Url("https://example.com/docs".to_owned()), true),
+        (file, false),
+    ] {
+        let said = target.clone();
+        desk.apply(&write, |conversation| {
+            conversation.module_open(said, outside, true)
+        });
+        assert_eq!(handed(desk), [Action::Open { target, outside }]);
+    }
+    let before = wake_count(&wake);
+
     desk.apply(&write, |conversation| {
-        conversation.module_link("https://example.com/docs")
+        conversation.module_open(
+            Take::Url("https://example.com/docs".to_owned()),
+            false,
+            false,
+        )
     });
     assert_eq!(wake_count(&wake), before + 1, "the shell is told");
     let asked = handed(desk);
-    let [Action::OpenLink { link, url }] = asked.as_slice() else {
+    let [Action::OpenLink { link, url, .. }] = asked.as_slice() else {
         panic!("one link to ask about, got {asked:?}");
     };
     assert_eq!(url, "https://example.com/docs");
@@ -2105,7 +2143,7 @@ fn the_kinds_and_versions_offered_are_what_the_application_can_open_in_the_progr
         None,
         concat!(
             r#"{"versions":[1],"views":[{"kind":"web","versions":["0.2","0.1"]},"#,
-            r#"{"kind":"lua","versions":["0.2"]},{"kind":"wasm","versions":["0.4","3.0"]}]}"#
+            r#"{"kind":"lua","versions":["0.9"]},{"kind":"wasm","versions":["0.4","3.0"]}]}"#
         ),
     ));
     let welcome = pane.rig.written();
@@ -2125,13 +2163,13 @@ fn the_kinds_and_versions_offered_are_what_the_application_can_open_in_the_progr
         None,
         concat!(
             r#"{"versions":[1],"views":[{"kind":"web","versions":["0.1"]},"#,
-            r#"{"kind":"lua","versions":["0.0","0.1"]}]}"#
+            r#"{"kind":"lua","versions":["0.1","0.2"]}]}"#
         ),
     ));
     let welcome = pane.rig.written();
     assert!(
         welcome[0].payload.contains(
-            r#""views":[{"kind":"web","versions":["0.1"]},{"kind":"lua","versions":["0.1"]}]"#
+            r#""views":[{"kind":"web","versions":["0.1"]},{"kind":"lua","versions":["0.2"]}]"#
         ),
         "{}",
         welcome[0].payload
@@ -2143,14 +2181,14 @@ fn the_kinds_and_versions_offered_are_what_the_application_can_open_in_the_progr
     let offer = pane.rig.written();
     assert!(
         offer[0].payload.contains(concat!(
-            r#""views":[{"kind":"lua","versions":["0.1"]},"#,
+            r#""views":[{"kind":"lua","versions":["0.2"]},"#,
             r#"{"kind":"web","versions":["0.1"]}]"#
         )),
         "{}",
         offer[0].payload
     );
     // The versions are the application's constants, and the Lua API's is the prelude's.
-    assert_eq!(LUA_VERSION, "0.1");
+    assert_eq!(LUA_VERSION, "0.2");
     assert_eq!(WEB_BRIDGE_VERSION, "0.1");
 }
 
@@ -2228,7 +2266,7 @@ const SCRIPT: &[u8] = b"return { render = function() end }";
 fn script_open(token: &str) -> Vec<u8> {
     let open = format!(
         concat!(
-            r#"{{"token":"{token}","view":"lua","version":"0.1","program":"demopen","title":"Containers","#,
+            r#"{{"token":"{token}","view":"lua","version":"0.2","program":"demopen","title":"Containers","#,
             r#""bundle":{{"entry":"view.lua","files":[{{"path":"view.lua","sha256":"{digest}","#,
             r#""size":{size},"type":"text/x-lua"}}]}}}}"#
         ),
@@ -2260,7 +2298,7 @@ fn open_a_script_view() -> (Pane, String, Arc<CountingWake>) {
         welcome[0].payload.contains(
             r#""features":["dismiss","probe","folder-write","folder-read","here","lend"],"here":{"token":""#
         ) && welcome[0].payload.contains(
-            r#""views":[{"kind":"lua","versions":["0.1"]},{"kind":"web","versions":["0.1"]}]"#
+            r#""views":[{"kind":"lua","versions":["0.2"]},{"kind":"web","versions":["0.1"]}]"#
         ),
         "{}",
         welcome[0].payload
@@ -2314,19 +2352,19 @@ fn a_script_opens_a_view_of_its_kind_and_its_failure_reaches_the_program_with_it
         1,
         None,
         None,
-        r#"{"versions":[1],"views":[{"kind":"lua","versions":["0.1"]},{"kind":"web","versions":["0.1"]}]}"#,
+        r#"{"versions":[1],"views":[{"kind":"lua","versions":["0.2"]},{"kind":"web","versions":["0.1"]}]}"#,
     ));
     let welcome = pane.rig.written();
     assert!(
         welcome[0].payload.contains(
-            r#""views":[{"kind":"lua","versions":["0.1"]},{"kind":"web","versions":["0.1"]}]"#
+            r#""views":[{"kind":"lua","versions":["0.2"]},{"kind":"web","versions":["0.1"]}]"#
         ),
         "{}",
         welcome[0].payload
     );
     let open = format!(
         concat!(
-            r#"{{"token":"{token}","view":"lua","version":"0.1","program":"demopen","#,
+            r#"{{"token":"{token}","view":"lua","version":"0.2","program":"demopen","#,
             r#""bundle":{{"entry":"view.lua","files":[{{"path":"view.lua","sha256":"{digest}","#,
             r#""size":{size},"type":"text/x-lua"}}]}}}}"#
         ),
@@ -2932,7 +2970,7 @@ fn a_pane_with_a_master_flushes_what_the_program_left_unread_unless_it_is_elsewh
 fn a_release_of_the_lua_kit_opens_by_the_list_a_pane_offers() {
     // `[apps]` selects a release by `offered_views` and the pane offers the same list, so a
     // program the app takes in is one a pane opens — and a program that shows what `pencere new`
-    // makes (textpen's `hello`: protocol 1, `lua` 0.1) is one of them.
+    // makes (textpen's `hello`: protocol 1, `lua` 0.2) is one of them.
     let release = |kind: &str, version: &str| apps::Manifest {
         name: "demo".to_owned(),
         version: apps::Version::parse("1.0.0").expect("a version"),
@@ -2952,9 +2990,9 @@ fn a_release_of_the_lua_kit_opens_by_the_list_a_pane_offers() {
             apps::Selection::Current
         )
     };
-    assert!(opens("lua", "0.1"));
+    assert!(opens("lua", "0.2"));
     assert!(opens("lua", LUA_VERSION));
     assert!(opens("web", WEB_BRIDGE_VERSION));
     assert!(!opens("lua", "9.0"));
-    assert!(!opens("tui", "0.1"));
+    assert!(!opens("tui", "0.2"));
 }

@@ -38,6 +38,7 @@
 use std::cell::{Cell, RefCell, RefMut};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -74,6 +75,10 @@ pub struct Opening {
     /// the module's thread (`pencere.terminal_look()`) and the pane changes when the person's
     /// settings or the terminal's font do: the same slot, the pane's own clone of it.
     pub look: LookSlot,
+    /// Whether the terminal opens a file the person asks a page for (`pencere.has("open.file")`),
+    /// read from the module's thread and changed by the pane as the settings and the installed
+    /// programs do: the same slot, the pane's own clone of it.
+    pub opens_files: Arc<AtomicBool>,
 }
 
 /// The page of a script, held to `limits`, as the link's [`UiPage`], and the handle the pane drives
@@ -124,6 +129,7 @@ impl Opening {
                 flow: self.flow,
                 clock: Arc::new(self.clock),
                 look: self.look,
+                opens_files: self.opens_files,
             },
             assets,
             Box::new(measure),
@@ -194,6 +200,7 @@ struct PaneProgram {
     flow: Option<Flow>,
     clock: Arc<dyn Fn() -> f64 + Send + Sync>,
     look: LookSlot,
+    opens_files: Arc<AtomicBool>,
 }
 
 impl Program for PaneProgram {
@@ -228,6 +235,12 @@ impl Program for PaneProgram {
     /// from the module's thread, so from the slot the pane changes on the main one).
     fn terminal_look(&self) -> TerminalLook {
         self.look.get()
+    }
+
+    /// Whether a file the person asks for is opened: the program they chose for files is on the
+    /// machine the page's own program runs on.
+    fn opens_files(&self) -> bool {
+        self.opens_files.load(Ordering::Relaxed)
     }
 
     /// What this host draws that not every host does: the soft shadow (`Quad::shadow`), which
@@ -1259,8 +1272,8 @@ pub(super) mod tests {
     use pencere_drive::Host;
     use pencere_sandbox::Fault;
     use pencere_view::{
-        Button, Cursor, DrawList, Fill, Input, Key, KeyConvention, Keyboard, Menu, Paint, Phase,
-        ZOOM_TEXT,
+        Button, Cursor, DrawList, Fill, Input, Key, KeyConvention, Keyboard, Menu, Open, Paint,
+        Phase, ZOOM_TEXT,
     };
     use std::sync::Mutex;
     use std::sync::mpsc::{Receiver, channel};
@@ -1318,8 +1331,8 @@ pub(super) mod tests {
         fn copy(&mut self, text: String, by_person: bool) {
             self.0.borrow_mut().copy(&text, by_person);
         }
-        fn link(&mut self, url: String) {
-            self.0.borrow_mut().link(&url);
+        fn open(&mut self, open: Open, by_person: bool) {
+            self.0.borrow_mut().open(&open, by_person);
         }
         fn haptic(&mut self, haptic: crate::native_view::haptic::Haptic) {
             self.0.borrow_mut().say(format!("haptic {haptic:?}"));
@@ -1393,6 +1406,7 @@ pub(super) mod tests {
                 flow: None,
                 clock: Arc::new(move || *clock.lock().unwrap()),
                 look,
+                opens_files: Arc::default(),
             };
             let setup = setup(
                 ModuleLimits::default(),
@@ -1718,6 +1732,7 @@ pub(super) mod tests {
             flow,
             clock: Arc::new(|| 0.0),
             look: LookSlot::default(),
+            opens_files: Arc::default(),
         }
     }
 
@@ -2304,6 +2319,7 @@ return {
             flow: None,
             clock: Arc::new(frames_clock),
             look: LookSlot::default(),
+            opens_files: Arc::default(),
         };
         assert_eq!(program.now(), Some(1234.5));
     }
@@ -2345,6 +2361,7 @@ return {
             clock,
             renderer: Rc::clone(renderer),
             look: LookSlot::default(),
+            opens_files: Arc::default(),
         }
     }
 
@@ -2999,7 +3016,7 @@ return {
         });
         let start = played.started.take().expect("a start");
         assert_eq!(start.kind, bt_core::pencere::ViewKind::Lua);
-        assert_eq!(start.version, "0.1", "the interface that has files");
+        assert_eq!(start.version, "0.2", "the interface that has files");
         let entry = session.view_entry().expect("an entry");
         let (_, entry_bytes) = session.serve_view_file(&entry).expect("the entry is held");
         let assets = crate::native_view::BundleAssets::new(&session).with_files(Arc::clone(&files));

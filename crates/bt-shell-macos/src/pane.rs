@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use bt_core::pencere::{Action, ShellGroup, State, ViewOptions, font_stack};
+use bt_core::pencere::{Action, ShellGroup, State, Take, ViewOptions, font_stack};
 use bt_core::{
     BlockHandle, BlockInfo, Chord, CommandId, CommandPhase, ContentEdge, FontOptions, Osc52,
     PaneUuid, ProgramBar, RemoteFiles, RemoteTarget, ScrollBounce, SearchCover, SearchDirection,
@@ -93,10 +93,11 @@ use bt_shell_common::kablo::service::{Answer, KeptFrom, PaneLink, Shown};
 use bt_shell_common::native_view::{
     Bars, CarryOut, CopyFiles, Cursor as PageCursor, Fault as PageFault, Fill as PageFill,
     GesturePhase, Host as PageDriveHost, Id as PageId, Input, Key as PageKey, Keyboard, LookSlot,
-    Menu as PageMenu, Mods as PageMods, Opening, PageEditors, PageHandle, Panel as PagePanel,
-    Phase, Point as PagePoint, Press as PagePress, Rect as PageRect, Route, Scrolling,
-    TerminalLook, caret_width_pt, copy_key, terminal_look,
+    Menu as PageMenu, Mods as PageMods, Open as PageOpen, OpenTarget as PageTarget, Opening,
+    PageEditors, PageHandle, Panel as PagePanel, Phase, Point as PagePoint, Press as PagePress,
+    Rect as PageRect, Route, Scrolling, TerminalLook, caret_width_pt, copy_key, terminal_look,
 };
+use bt_shell_common::open_with::Thing as OpenThing;
 use bt_shell_common::view_strip;
 use objc2_app_kit::{NSEvent, NSEventType};
 
@@ -141,6 +142,15 @@ pub(crate) enum PaneMachine {
     Server(String),
     /// A machine bateri has no part in: a plain `ssh`.
     Elsewhere,
+}
+
+/// What a page asks to open, as the session takes it.
+fn open_target(target: PageTarget) -> Take {
+    match target {
+        PageTarget::Url(url) => Take::Url(url),
+        PageTarget::File { path, line, column } => Take::File { path, line, column },
+        PageTarget::Folder(path) => Take::Folder(path),
+    }
 }
 
 /// Events the pane hands to its owner: `tab::TabHost`, or a test's fake owner.
@@ -2526,6 +2536,9 @@ pub struct PaneIvars {
     /// editors take.
     look_base: Cell<TerminalLook>,
     look: LookSlot,
+    /// Whether a page of this pane can have a file opened, read by its program on the module's
+    /// thread ([`TerminalPane::refresh_opens_files`]).
+    opens_files: Arc<AtomicBool>,
     /// The clock that wakes the page up while the pane is not seen and draws no frames
     /// ([`TerminalPane::wake_unseen_page`]): the number of the delayed block that is the one, and
     /// the time it was armed for (`None`: none is armed).
@@ -3426,6 +3439,7 @@ impl TerminalPane {
             page_text_size: Cell::new(0),
             look_base: Cell::new(look_base),
             look: LookSlot::new(look_base),
+            opens_files: Arc::default(),
             unseen_wake: Cell::new((0, None)),
             sounds_wake: Cell::new((0, None)),
             view_waits: RefCell::new(Waits::default()),
@@ -3754,6 +3768,44 @@ impl TerminalPane {
     /// hands the address to the system.
     pub(crate) fn open_web_address(&self, url: &str) -> bool {
         self.host().open_web_address(self, url)
+    }
+
+    /// Opens what the person asked a page of this pane for, as a ⌘-click on it in the terminal
+    /// does: an address where `[apps] open_links_with` says (`outside`: in the browser of this Mac,
+    /// whatever the setting is), a file or a folder in the program of `[apps] open_with`, on the
+    /// machine the page's program runs on.
+    fn open_for_page(&self, target: Take, outside: bool) {
+        match target {
+            Take::Url(url) => self.open_address(&url, outside),
+            Take::File { path, line, .. } => {
+                self.view().open_path(path, OpenThing::File, line);
+            }
+            Take::Folder(path) => self.view().open_path(path, OpenThing::Folder, None),
+        }
+    }
+
+    /// Opens an address a view asked for: in the browser of this Mac (`outside`), or where the
+    /// person has the addresses they click open.
+    pub(crate) fn open_address(&self, url: &str, outside: bool) {
+        if outside {
+            crate::hyperlink::open_url(url);
+        } else {
+            self.view().open_web_address(url);
+        }
+    }
+
+    /// Whether a page of this pane can have a file opened (`pencere.has("open.file")`): the person
+    /// chose a program for files, and the machine the page's program is on has it. Said to the page
+    /// that is up through the slot its program reads ([`Opening::opens_files`]).
+    pub(crate) fn refresh_opens_files(&self) {
+        let choice = match self.machine() {
+            PaneMachine::Here => self.open_choice(false).filter(|choice| choice.is_here()),
+            PaneMachine::Server(_) => self.open_choice(true),
+            PaneMachine::Elsewhere => None,
+        };
+        self.ivars()
+            .opens_files
+            .store(choice.is_some(), Ordering::Relaxed);
     }
 
     /// The program this pane was opened for, if it was: what the terminal a server keeps for it
@@ -5551,6 +5603,10 @@ impl TerminalPane {
     pub(crate) fn set_focus_look(&self, focused: bool, veiled: bool) {
         self.ivars().card_frame.set_focused(focused);
         self.ivars().dim.setHidden(!veiled);
+        // The program that opens files may have been installed since the page came.
+        if focused && self.page_handle().is_some() {
+            self.refresh_opens_files();
+        }
     }
 
     /// The radii of the pane's bottom corners, in points: what the window's or the card's
@@ -7598,6 +7654,7 @@ impl TerminalPane {
     fn page_opening(&self, terminal: Option<String>, flow: Option<bt_core::Flow>) -> Opening {
         // The width of the cursor's bar is no setting: the page is opened with it as it is now.
         self.refresh_terminal_look();
+        self.refresh_opens_files();
         Opening {
             terminal,
             // The header over the page is the owner's, outside the pane: the page has all of it.
@@ -7606,6 +7663,7 @@ impl TerminalPane {
             clock: frames_clock,
             renderer: Rc::clone(&self.ivars().renderer),
             look: self.ivars().look.clone(),
+            opens_files: Arc::clone(&self.ivars().opens_files),
         }
     }
 
@@ -7616,6 +7674,9 @@ impl TerminalPane {
     pub(crate) fn set_terminal_look(&self, settings: &Settings) {
         self.ivars().look_base.set(terminal_look(settings));
         self.refresh_terminal_look();
+        if self.page_handle().is_some() {
+            self.refresh_opens_files();
+        }
     }
 
     /// The look to say now: the settings' part and the thickness of the cursor's bar and line,
@@ -8800,9 +8861,11 @@ impl TerminalPane {
                     pencere_view::ask::consent(self, &session, consent, &origin, &app);
                 }
                 Action::WithdrawConsent(id) => pencere_view::ask::withdraw(self, id),
-                Action::OpenLink { link, url } => {
+                // The person's own act in the page (a press, a key): no question.
+                Action::Open { target, outside } => self.open_for_page(target, outside),
+                Action::OpenLink { link, url, outside } => {
                     let origin = self.view_origin();
-                    pencere_view::ask::link(self, &session, link, &url, &origin);
+                    pencere_view::ask::link(self, &session, link, &url, outside, &origin);
                 }
                 // The files beside the view's bundle: the session asks, the pane's files do it
                 // off the main queue and tell the session what came of it.
@@ -10952,17 +11015,17 @@ impl PageDriveHost for PageHost<'_> {
         }
     }
 
-    /// A link the page asks to open goes the way a web view's goes: to the session that holds the
-    /// program's view, which holds it to the same rule and asks the person the same question
-    /// (`Action::OpenLink`, `drain_views`), and opens it in the same browser. A debug demo has no
-    /// program's view to ask for it.
-    fn link(&mut self, url: String) {
+    /// What the page asks to open goes to the session that holds the program's view, which says
+    /// whether it is opened (the person asked for it: `Action::Open`), asked about first (an address
+    /// nobody pressed: `Action::OpenLink`, the question a web view's link gets) or dropped. Both
+    /// come back in `drain_views`. A debug demo has no program's view to ask for it.
+    fn open(&mut self, open: PageOpen, by_person: bool) {
         let pane = self.0;
         if self.up()
             && pane.program_page_up()
             && let Some(session) = pane.session()
         {
-            session.module_link(&url);
+            session.module_open(open_target(open.target), open.outside, by_person);
         }
     }
 
@@ -12905,13 +12968,13 @@ mod tests {
         assert!(due.contains("self.drain_page()"), "{due}");
     }
 
-    /// A link a page of the kit asks to open takes a web view's way: the session holds it to the
-    /// same rule and raises the same question (`Action::OpenLink`), which the pane puts to the
-    /// person by the one path a web view's link takes, and only for the program's page; the web
-    /// view's own link still goes to the session as its message. A source scan: what it guards
+    /// What a page of the kit asks to open goes to the session, only for the program's page: what
+    /// the person asked for comes back as `Action::Open` and is opened, an address nobody pressed
+    /// as `Action::OpenLink`, the question a web view's link gets, by the one path both take. The
+    /// web view's own link still goes to the session as its message. A source scan: what it guards
     /// needs a window server and a program's view.
     #[test]
-    fn a_link_a_page_asks_to_open_is_asked_about_and_opened_as_a_web_views_is() {
+    fn what_a_page_asks_to_open_is_opened_or_asked_about_by_the_session() {
         let pane = include_str!("pane.rs");
         let pane = &pane[..pane.find("#[cfg(test)]").unwrap_or(pane.len())];
         let body = |signature: &str| {
@@ -12920,25 +12983,31 @@ mod tests {
         };
         // (Before the menu, which holds the call until the person has chosen: the drive's order,
         // `Drained::deliver`.)
-        let link = body("    fn link(&mut self, url: String) {");
-        let asked = link
-            .find("session.module_link(&url)")
-            .expect("the page's link");
+        let open = body("    fn open(&mut self, open: PageOpen, by_person: bool) {");
+        let asked = open.find("session.module_open(").expect("the page's ask");
         assert!(
-            link[..asked].contains("&& pane.program_page_up()"),
-            "{link}"
+            open[..asked].contains("&& pane.program_page_up()"),
+            "{open}"
         );
         assert_eq!(
-            pane.matches("module_link(").count(),
+            pane.matches("module_open(").count(),
             1,
-            "nothing else asks for a page's link"
+            "nothing else asks for what a page opens"
         );
         // One question for both kinds of view.
         let views = body("    pub(crate) fn drain_views(");
         assert!(
-            views.contains("pencere_view::ask::link(self, &session, link, &url, &origin)"),
+            views.contains("pencere_view::ask::link(self, &session, link, &url, outside, &origin)"),
             "{views}"
         );
+        // Only what the person asked for is opened with no question.
+        assert!(
+            views.contains(
+                "Action::Open { target, outside } => self.open_for_page(target, outside)"
+            ),
+            "{views}"
+        );
+        assert_eq!(pane.matches("open_for_page(").count(), 2);
         assert_eq!(pane.matches("ask::link(").count(), 1);
         let web = include_str!("pencere_view.rs");
         assert!(web.contains("self.ivars().session.view_message(&text.to_string())"));

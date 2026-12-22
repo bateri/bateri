@@ -6821,7 +6821,7 @@ mod packages {
         let sum = Digest::of(body.as_bytes()).to_string();
         let public = format!("ed25519:{}", base64(key.verifying_key().as_bytes()));
         let json = format!(
-            r#"{{"name":"demo","version":"{version}","protocol":[1],"views":[{{"kind":"lua","versions":["0.1"]}}],"key":"{public}","files":{{"{target}":{{"url":"file://{}","sha256":"{sum}"}}}},"previous":[]}}"#,
+            r#"{{"name":"demo","version":"{version}","protocol":[1],"views":[{{"kind":"lua","versions":["0.2"]}}],"key":"{public}","files":{{"{target}":{{"url":"file://{}","sha256":"{sum}"}}}},"previous":[]}}"#,
             program.display()
         );
         let manifest = dir.join("app.json");

@@ -476,7 +476,7 @@ mod tests {
                 "clipboard",
                 "show_page_menu",
                 "ask_panel",
-                "module_link",
+                "module_open",
                 "module_message",
                 "Pty",
                 "write_to_pty",
@@ -490,7 +490,7 @@ mod tests {
         for method in [
             "fn keyboard",
             "fn copy",
-            "fn link",
+            "fn open",
             "fn panel",
             "fn menu",
             "fn paste",

@@ -86,9 +86,9 @@ pub use tree::Tree;
 pub use pencere_view::{
     Accessible, AccessibleRole, Action, Bars, BrowserAsk, BrowserSlot, BrowserState, Button, Carry,
     CarryFile, Command, CopyFiles, Cursor, FieldKind, FieldState, FileEntry, FileSource, Fill,
-    GesturePhase, Id, Input, Key, KeyConvention, Keyboard, Menu, MenuEntry, Mods, Panel, Payload,
-    Phase, Point, Press, Rect, Role, Saving, Shortcut, Sort, State, TerminalLook, WallTime,
-    copy_key, go_refusal,
+    GesturePhase, Id, Input, Key, KeyConvention, Keyboard, Menu, MenuEntry, Mods, Open, OpenTarget,
+    Panel, Payload, Phase, Point, Press, Rect, Role, Saving, Shortcut, Sort, State, TerminalLook,
+    WallTime, copy_key, go_refusal,
 };
 use pencere_view::{
     Clip, Color, DrawList, Figure, Measure, Metrics, Paint, Picture, Quad, Run, Source,

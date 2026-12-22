@@ -148,7 +148,7 @@ pub const DEFAULT_FONT_MONO: &str = "\"SF Mono\", Menlo, monospace";
 /// opens: the prelude's `pencere.version`. A `lua` view has files beside the bundle
 /// (`pencere.files`, specification §8.8 to §8.10): it is given the pictures its program attaches
 /// and the files the person gives it.
-pub const LUA_VERSION: &str = "0.1";
+pub const LUA_VERSION: &str = "0.2";
 
 /// The kinds of view the application opens, each with the versions of its interface the
 /// application speaks: what a pane lists in its session's `Config::views` and what `[apps]`

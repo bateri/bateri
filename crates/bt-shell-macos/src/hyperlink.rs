@@ -83,6 +83,7 @@ use crate::child;
 use crate::clipboard;
 use crate::launch::{OpenProgram, OpenTarget};
 use crate::links::{self, Entry, LinkAction, Resolved};
+use crate::pane::{PaneMachine, TerminalPane};
 use crate::pointer;
 use crate::remote_files::{self, RemoteEntry};
 use crate::remote_helper::{self, Answer, Query, Request};
@@ -290,6 +291,34 @@ pub(crate) struct LinkState {
     /// Whether the pane's label shows a note in place of a link — why a remote
     /// name is no link; cleared with the hover.
     note: bool,
+}
+
+impl LinkState {
+    /// The serial queue what a path names is looked at on.
+    fn queue(&mut self) -> &DispatchQueue {
+        self.queue
+            .get_or_insert_with(|| DispatchQueue::new("dev.bateri.link", None))
+    }
+}
+
+/// Opens `path` in the program of `choice`, which takes what it is; a path the program does not
+/// take beeps.
+fn open_chosen(
+    pane: &TerminalPane,
+    choice: &Choice,
+    thing: Thing,
+    path: String,
+    line: Option<u32>,
+    server: bool,
+) {
+    if !choice.takes(thing) {
+        return sheets::beep();
+    }
+    pane.open_program(OpenProgram {
+        name: choice.name.clone(),
+        target: OpenTarget::Path { thing, path, line },
+        server,
+    });
 }
 
 /// Whether two hits are the same link — the same cells, target, kind and path
@@ -858,10 +887,7 @@ impl BateriView {
         let (id, lookup) = (pane.id(), pane.lookup());
         let cwd = session.working_directory();
         let mut state = self.link_state().borrow_mut();
-        let queue = state
-            .queue
-            .get_or_insert_with(|| DispatchQueue::new("dev.bateri.link", None));
-        queue.exec_async(move || {
+        state.queue().exec_async(move || {
             // `home` may read the passwd entry: here, off the main thread.
             let home = child::home();
             let found = links::resolve_first(
@@ -874,14 +900,7 @@ impl BateriView {
             // paths are, and not in what this Mac's kablo said it has — which it does not say to a
             // level of `off`. The link is under the home folder where the installer puts it
             // (`open_with::bin_here`), not in the folder of what this copy follows.
-            let here = choice.as_ref().is_some_and(|choice| {
-                home.as_deref().is_some_and(|home| {
-                    bt_shell_common::open_with::bin_here(home)
-                        .join(&choice.name)
-                        .metadata()
-                        .is_ok()
-                })
-            });
+            let here = choice.as_ref().is_some_and(Choice::is_here);
             DispatchQueue::main().exec_async(move || {
                 // audit: a block running on the main queue is on the main thread by definition.
                 let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
@@ -1118,7 +1137,7 @@ impl BateriView {
     /// beside the terminal, in the program the person chose, or the system's browser —
     /// [`bt_shell_common::web_links::route`]); a pane with no owner, and every other address (`ftp`,
     /// `mailto`), goes to the application the system has for it.
-    fn open_web_address(&self, url: &str) {
+    pub(crate) fn open_web_address(&self, url: &str) {
         if links::is_web_address(url)
             && let Some(pane) = self.pane()
             && pane.open_web_address(url)
@@ -1162,6 +1181,47 @@ impl BateriView {
             name,
             target: OpenTarget::Path { thing, path, line },
             server,
+        });
+    }
+
+    /// Opens the path a page of the pane was asked for by the person, in the program a click on it
+    /// in the terminal opens ([`BateriView::open_in_program`]), on the machine the page's program
+    /// runs on: this Mac, where what the path names is looked at first and opened as what it is
+    /// (off the main queue, a disk can hang), or the server whose terminal the pane shows, where
+    /// the page's word is taken for it. What is not there, or no program takes, beeps.
+    pub(crate) fn open_path(&self, path: String, thing: Thing, line: Option<u32>) {
+        let Some(pane) = self.pane() else {
+            return;
+        };
+        let server = match pane.machine() {
+            PaneMachine::Here => false,
+            PaneMachine::Server(_) => true,
+            PaneMachine::Elsewhere => return sheets::beep(),
+        };
+        let Some(choice) = pane.open_choice(server) else {
+            return sheets::beep();
+        };
+        if server {
+            open_chosen(&pane, &choice, thing, path, line, true);
+            return;
+        }
+        let (id, lookup) = (pane.id(), pane.lookup());
+        let mut state = self.link_state().borrow_mut();
+        state.queue().exec_async(move || {
+            let found = stat(Path::new(&path))
+                .and_then(|(entry, target)| Some((thing_of(&entry), target.to_str()?.to_owned())))
+                .filter(|_| choice.is_here());
+            DispatchQueue::main().exec_async(move || {
+                // audit: a block running on the main queue is on the main thread by definition.
+                let mtm = MainThreadMarker::new().expect("the main queue is the main thread");
+                let Some(pane) = lookup(mtm, id) else {
+                    return;
+                };
+                match found {
+                    Some((thing, path)) => open_chosen(&pane, &choice, thing, path, line, false),
+                    None => sheets::beep(),
+                }
+            });
         });
     }
 
@@ -1579,11 +1639,22 @@ mod tests {
     #[test]
     fn the_link_to_a_program_is_looked_for_where_the_installer_puts_it() {
         let hyperlink = include_str!("hyperlink.rs");
-        let check = method(hyperlink, "    fn verify_paths(");
         let app = include_str!("app.rs");
         let start = method(app, "    pub(crate) fn open_program(");
-        for (name, code) in [("verify_paths", check), ("open_program", start)] {
-            assert!(code.contains("bin_here("), "{name} does not use `bin_here`");
+        for (name, code, asks) in [
+            (
+                "verify_paths",
+                method(hyperlink, "    fn verify_paths("),
+                "Choice::is_here",
+            ),
+            (
+                "open_path",
+                method(hyperlink, "    pub(crate) fn open_path("),
+                "choice.is_here()",
+            ),
+            ("open_program", start, "bin_here("),
+        ] {
+            assert!(code.contains(asks), "{name} does not use `{asks}`");
             assert!(
                 !code.contains("apps_root()") && !code.contains("join(\"bin\")"),
                 "{name} looks for the link in the store of what is followed"

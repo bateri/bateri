@@ -334,17 +334,17 @@ return {
 			pencere.call("close", nil, nil)
 			return true
 		end
-		local reply, actions = u:handle(event)
+		local frame, actions = u:handle(event)
 		for _, action in actions do
 			if action.from == "close" and action.kind == "press" then
 				pencere.call("close", nil, nil)
-				reply = pencere.merge(reply, true)
+				frame = true
 			elseif action.from == "tree" and (action.kind == "select" or action.kind == "expand") then
 				-- A press on a row of a folder opens or closes it, and the element is the one
 				-- chosen as well: every element but the leaves of the page is a folder.
-				reply = pencere.merge(reply, choose(action.key))
+				frame = choose(action.key)
 			end
 		end
-		return reply
+		return frame
 	end,
 }

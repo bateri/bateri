@@ -1978,7 +1978,7 @@ mod tests {
             "select_tab",
             "clipboard",
             "NSPasteboard",
-            "module_link",
+            "module_open",
             "module_message",
         ] {
             assert!(!view.contains(person), "{person} in the view request");

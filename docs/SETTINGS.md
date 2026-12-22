@@ -3059,7 +3059,8 @@ not underlined and a click does nothing. A server whose `[commands] level` is `"
 so no path there is a link; that is the server's silence, and the click itself is the person's own act that the level does
 not rule. A value that is not a program's name keeps the value in use, with a warning;
 `ftp` and `mailto` addresses and the links a program writes (OSC 8) are links as ever, and nothing is handed to
-another application on a click of a path; a web address is the next paragraph's.
+another application on a click of a path; a web address is the next paragraph's. A file or a folder you press in a
+program that shows a page (a pen) opens the same way.
 
 **Links.** Command-click on a web address (`http`, `https`) in a terminal opens it in the program `open_links_with`
 names, which is `"browserpen"`, beside the terminal and on the computer the terminal is on: a server's terminal opens it
@@ -3079,7 +3080,8 @@ browser. bateri asks only when it has read, as it checks the programs at launch,
 network, or no release of browserpen, the click opens in your own browser and bateri reads again later. With
 `"browserpen"` written and the download unfinished (it failed, or its files were deleted) the next click opens in your
 own browser and starts it again. Settings ▸ Apps ▸ Links shows the same choice and what a click does now. The context menu of a web address has Open in Your Browser besides
-Open Link, whatever this says. A value that is not a program's name keeps the value in use, with a warning. A file
+Open Link, whatever this says. An address you press in a pen opens by the same choice, with no question; one the pen
+opens by itself is asked about first. A value that is not a program's name keeps the value in use, with a warning. A file
 Command-clicked while a textpen of that machine is open in a pane of the same tab opens as a new tab of that textpen.
 
 The program is started by itself, in the place of a shell: no shell reads the path, and the program reads none of
