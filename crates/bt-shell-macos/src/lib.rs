@@ -205,7 +205,7 @@ pub fn links_note_layout_problems(
     app::note_layout_problems(mtm, shots)
 }
 
-/// Builds the settings window, shows it off the screen before it has a theme, refreshes it in two
+/// Builds the settings window, shows it under the desktop before it has a theme, refreshes it in two
 /// light themes and lists each time the sidebar's "Open settings.toml" is not titled in the
 /// theme's text colour. Only for `tests/settings_window.rs`, before anything else there: a button
 /// keeps the colour its title had when it was first drawn, and a light grey left from before the

@@ -42,6 +42,8 @@
 //! only when `BT_HEAVY` is set (`make test-view`); `make check` passes it
 //! by, as `#[ignore]` does a heavy test that has the harness.
 
+mod on_screen;
+
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io::{Read as _, Write as _};
@@ -54,6 +56,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use block2::DynBlock;
 use bt_core::{Chord, Key, Mods, PaneUuid, Settings, Theme};
 use bt_shell_common::agent::message::{Format, Reply};
 use bt_shell_common::agent::view::{Action, Step, View, Way};
@@ -67,15 +70,15 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSApplication, NSApplicationActivationPolicy,
-    NSBackingStoreType, NSBitmapImageFileType, NSBitmapImageRep, NSButton, NSEvent,
+    NSBackingStoreType, NSBitmapImageFileType, NSBitmapImageRep, NSButton, NSEvent, NSEventMask,
     NSEventModifierFlags, NSEventType, NSGraphicsContext, NSImage, NSMenu, NSMenuItem,
-    NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSTextField,
-    NSTextView, NSView, NSWindow, NSWindowStyleMask,
+    NSModalResponse, NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting,
+    NSTextField, NSTextView, NSView, NSWindow, NSWindowOcclusionState, NSWindowStyleMask,
 };
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
     NSArray, NSData, NSDate, NSDefaultRunLoopMode, NSDictionary, NSObject, NSObjectProtocol,
-    NSPoint, NSRect, NSRunLoop, NSSize, NSString,
+    NSPoint, NSRect, NSSize, NSString,
 };
 
 /// What a host heard: nothing this test is about, but the trait wants an answer to each. The
@@ -137,17 +140,25 @@ const ESC: &str = "\u{1b}";
 /// Ends a title.
 const BEL: &str = "\u{7}";
 
-/// Runs the main run loop for a moment.
+/// Runs the application for a moment, to the first event that comes or for `seconds`. It takes the
+/// events, and not the run loop alone: AppKit hears that a window can be seen with them, and a pane
+/// draws no page before that.
 fn spin(seconds: f64) {
-    NSRunLoop::currentRunLoop().runMode_beforeDate(
+    let mtm = MainThreadMarker::new().expect("a harness-less test runs on the main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    let event = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+        NSEventMask::Any,
+        Some(&NSDate::dateWithTimeIntervalSinceNow(seconds)),
         // SAFETY: a Foundation constant, alive for the process.
         unsafe { NSDefaultRunLoopMode },
-        &NSDate::dateWithTimeIntervalSinceNow(seconds),
+        true,
     );
+    if let Some(event) = event {
+        app.sendEvent(&event);
+    }
 }
 
-/// Runs the main run loop for `seconds` whatever comes in it (one `spin` returns at the first
-/// thing it handled).
+/// Runs the application for `seconds` whatever comes (one `spin` returns at the first event).
 fn spin_for(seconds: f64) {
     let until = Instant::now() + Duration::from_secs_f64(seconds);
     while Instant::now() < until {
@@ -162,6 +173,39 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "timed out: {what}");
         spin(0.05);
     }
+}
+
+/// Whether macOS takes `window` for one that can be seen, and gives it frames.
+fn seen(window: &NSWindow) -> bool {
+    window
+        .occlusionState()
+        .contains(NSWindowOcclusionState::Visible)
+}
+
+/// Puts `window` on screen (`on_screen`) and waits for macOS to say so: a pane told it is seen
+/// before that is not.
+fn show(window: &NSWindow) {
+    on_screen::show(window);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !seen(window) && Instant::now() < deadline {
+        spin(0.05);
+    }
+}
+
+/// Runs the loop until `done`, which comes with a frame of the page in `window`. `false`, and said,
+/// where nobody could see the window (the display is asleep or locked, or another window covers it)
+/// and macOS gives it no frame; a page that is not drawn in a window that can be seen is a failure.
+fn drawn(window: &NSWindow, what: &str, done: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + STEP;
+    while !done() {
+        if !seen(window) {
+            eprintln!("pencere: SKIPPED {what} (macOS gives the window no frame)");
+            return false;
+        }
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        spin(0.05);
+    }
+    true
 }
 
 /// A pencere frame: `ESC _ pencere;<kind>;<control>;<payload> ESC \`.
@@ -732,18 +776,7 @@ fn run(dir: &Path) {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
     let frame_rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(640.0, 400.0));
-    // SAFETY: with `defer` false the window exists at once; the `Retained` is its owner.
-    let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
-            frame_rect,
-            NSWindowStyleMask::Borderless,
-            NSBackingStoreType::Buffered,
-            false,
-        )
-    };
-    // SAFETY: only changes who owns the window; the `Retained` above does.
-    unsafe { window.setReleasedWhenClosed(false) };
+    let window = make_window(mtm, frame_rect);
 
     let (pane, mut program) = open_pane(mtm, &window, frame_rect, dir, PANE);
 
@@ -1533,21 +1566,49 @@ fn assert_close(left: [f64; 4], right: [f64; 4], what: &str) {
     }
 }
 
-/// A window of the test's own kind: borderless, nothing in it.
+define_class!(
+    // SAFETY: NSWindow is designed for subclassing; the class has no ivar and no `Drop`.
+    //
+    // The pane's questions are sheets on this window, and AppKit puts a window on screen with the
+    // sheet it is given: the sheet is as unseen as the window.
+    #[unsafe(super(NSWindow))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PencereTestWindow"]
+    struct UnseenWindow;
+
+    unsafe impl NSObjectProtocol for UnseenWindow {}
+
+    impl UnseenWindow {
+        #[unsafe(method(beginSheet:completionHandler:))]
+        fn begin_sheet(
+            &self,
+            sheet: &NSWindow,
+            ended: Option<&DynBlock<dyn Fn(NSModalResponse)>>,
+        ) {
+            on_screen::unseen(sheet);
+            // SAFETY: the superclass's method, with what it was called with.
+            unsafe { msg_send![super(self), beginSheet: sheet, completionHandler: ended] }
+        }
+    }
+);
+
+/// A window of the test's own kind: borderless, nothing in it, seen by nobody.
 fn make_window(mtm: MainThreadMarker, frame_rect: NSRect) -> Retained<NSWindow> {
-    // SAFETY: with `defer` false the window exists at once; the `Retained` is its owner.
-    let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
-            frame_rect,
-            NSWindowStyleMask::Borderless,
-            NSBackingStoreType::Buffered,
-            false,
-        )
+    // SAFETY: the superclass's designated initializer; with `defer` false the window exists at
+    // once, and the `Retained` is its owner.
+    let window: Retained<UnseenWindow> = unsafe {
+        msg_send![
+            super(UnseenWindow::alloc(mtm).set_ivars(())),
+            initWithContentRect: frame_rect,
+            styleMask: NSWindowStyleMask::Borderless,
+            backing: NSBackingStoreType::Buffered,
+            defer: false
+        ]
     };
     // SAFETY: only changes who owns the window; the `Retained` above does.
     unsafe { window.setReleasedWhenClosed(false) };
-    window
+    on_screen::unseen(&window);
+    window.into_super()
 }
 
 /// What the bars did in a second and a fifth, as the animation has them: how many different
@@ -3449,16 +3510,8 @@ fn page_keyboard(mtm: MainThreadMarker, window: &NSWindow, frame_rect: NSRect, d
         open_pane(mtm, window, frame_rect, &dir.join("holder"), PANE + 3);
     let (asker, mut program) = open_pane(mtm, window, frame_rect, &dir.join("asker"), PANE + 4);
     // A page is drawn, and its fields made, only while its pane is seen: the window is on screen
-    // for this section (it takes no key and no focus from the person's applications) and the host
-    // says the panes are seen.
-    window.setLevel(objc2_app_kit::NSFloatingWindowLevel);
-    window.setCollectionBehavior(
-        objc2_app_kit::NSWindowCollectionBehavior::CanJoinAllSpaces
-            | objc2_app_kit::NSWindowCollectionBehavior::FullScreenAuxiliary
-            | objc2_app_kit::NSWindowCollectionBehavior::Stationary,
-    );
-    window.setFrameOrigin(NSPoint::new(40.0, 120.0));
-    window.orderFrontRegardless();
+    // for this section and the host says the panes are seen.
+    show(window);
     holder.set_visibility(true);
     asker.set_visibility(true);
     program.say(&format!("{ESC}[?1049h"));
@@ -3474,20 +3527,9 @@ fn page_keyboard(mtm: MainThreadMarker, window: &NSWindow, frame_rect: NSRect, d
             })
         })
     };
-    // The page's field is made by the first frame the page is drawn in, and a window that is
-    // covered, or on a display that is asleep, draws none: then the keyboard is asked for the page
-    // alone, which needs no field, and the field's half says so and is left.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !has_field() && Instant::now() < deadline {
-        spin(0.05);
-    }
-    let fields = has_field();
-    if !fields {
-        eprintln!(
-            "pencere: the page was not drawn (window occlusion {:?}): its field is not tried",
-            window.occlusionState()
-        );
-    }
+    // The page's field is made by the first frame the page is drawn in. Where none is, the keyboard
+    // is asked for the page alone, which needs no field.
+    let fields = drawn(window, "the keyboard in a page's field", has_field);
 
     // The person is in the other pane; the page asks in every way it can: nothing moves.
     assert!(holder.focus(), "the keyboard is in the first pane");
@@ -3594,14 +3636,7 @@ fn field_text_on_its_baseline(
     dir: &Path,
 ) {
     // Drawn only while it is seen: on screen, as for the page's keyboard.
-    window.setLevel(objc2_app_kit::NSFloatingWindowLevel);
-    window.setCollectionBehavior(
-        objc2_app_kit::NSWindowCollectionBehavior::CanJoinAllSpaces
-            | objc2_app_kit::NSWindowCollectionBehavior::FullScreenAuxiliary
-            | objc2_app_kit::NSWindowCollectionBehavior::Stationary,
-    );
-    window.setFrameOrigin(NSPoint::new(40.0, 120.0));
-    window.orderFrontRegardless();
+    show(window);
     // The face a terminal is most often in, at a size where the single-line cell stood four points
     // high; and one whose line that cell drew lower, at the kit's own size.
     for (family, size, id) in [("JetBrains Mono", 17.0, 50), ("Cascadia Code", 12.5, 51)] {
@@ -3633,21 +3668,14 @@ fn field_text_on_its_baseline(
             found.sort_by(|a, b| a.frame().origin.y.total_cmp(&b.frame().origin.y));
             found
         };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while fields().len() < 2 && Instant::now() < deadline {
-            spin(0.05);
-        }
-        let found = fields();
-        if found.len() < 2 {
-            // As for the page's keyboard: a covered window, or a display asleep, draws no page.
-            eprintln!(
-                "pencere: the page was not drawn (window occlusion {:?}): its fields are not measured",
-                window.occlusionState()
-            );
+        if !drawn(window, "a page's fields on their baseline", || {
+            fields().len() >= 2
+        }) {
             program.bye(&token);
             pane.close();
             continue;
         }
+        let found = fields();
         let (line, secret) = (&found[0], &found[1]);
         let mut offs = Vec::new();
         let mut look = |what: &str, field: &NSTextField| {
@@ -3717,9 +3745,7 @@ fn field_rows_stand_in_their_boxes(
     frame_rect: NSRect,
     dir: &Path,
 ) {
-    window.setLevel(objc2_app_kit::NSFloatingWindowLevel);
-    window.setFrameOrigin(NSPoint::new(40.0, 120.0));
-    window.orderFrontRegardless();
+    show(window);
     // Monaco has 16 points to a line at 12.5 (the kit's text, zoom 1) and 31 at 25 (zoom 2).
     for (size, line, id) in [(12.5, 16.0, 70), (25.0, 31.0, 71)] {
         let mut settings = Settings::default();
@@ -3757,16 +3783,7 @@ fn field_rows_stand_in_their_boxes(
             found.sort_by(|a, b| a.1.origin.y.total_cmp(&b.1.origin.y));
             found
         };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while fields().len() < 2 && Instant::now() < deadline {
-            spin(0.05);
-        }
-        let found = fields();
-        if found.len() < 2 {
-            eprintln!(
-                "pencere: the page was not drawn (window occlusion {:?}): its rows are not measured",
-                window.occlusionState()
-            );
+        if !drawn(window, "a page's fields of rows", || fields().len() >= 2) {
             program.bye(&token);
             pane.close();
             continue;
@@ -3887,7 +3904,7 @@ fn a_screen_reader_reads_a_page_as_the_panes_group(
     frame_rect: NSRect,
     dir: &Path,
 ) {
-    window.orderFrontRegardless();
+    show(window);
     let (pane, mut program) = open_hosted_pane(
         mtm,
         window,
@@ -3908,21 +3925,15 @@ fn a_screen_reader_reads_a_page_as_the_panes_group(
             ax_words(child, sel!(accessibilitySubrole)).as_deref() == Some("AXApplicationDialog")
         })
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while dialog().is_none_or(|dialog| held(&dialog).len() < 2) && Instant::now() < deadline {
-        spin(0.05);
-    }
-    let Some(dialog) = dialog() else {
-        // As for the fields' baseline: a covered window, or a display asleep, draws no page.
-        eprintln!(
-            "pencere: the page was not drawn (window occlusion {:?}): its tree is not read",
-            window.occlusionState()
-        );
+    if !drawn(window, "a page's tree", || {
+        dialog().is_some_and(|dialog| held(&dialog).len() >= 2)
+    }) {
         program.bye(&token);
         pane.close();
         window.orderOut(None);
         return;
-    };
+    }
+    let dialog = dialog().expect("the page's dialog");
     // SAFETY: NSAccessibility's `isAccessibilityElement`, which takes nothing.
     let element: bool = unsafe { msg_send![pane_object, isAccessibilityElement] };
     assert!(element, "the pane is an element while a page is up");
@@ -4138,9 +4149,7 @@ fn fields_follow_the_pane_size(
     frame_rect: NSRect,
     dir: &Path,
 ) {
-    window.setLevel(objc2_app_kit::NSFloatingWindowLevel);
-    window.setFrameOrigin(NSPoint::new(40.0, 120.0));
-    window.orderFrontRegardless();
+    show(window);
     let (pane, mut program) = open_pane(mtm, window, frame_rect, &dir.join("follow"), PANE + 80);
     pane.set_visibility(true);
     program.say(&format!("{ESC}[?1049h"));
@@ -4175,4 +4184,5 @@ fn fields_follow_the_pane_size(
     program.bye(&token);
     until("the view to go", || !covered(&pane));
     pane.close();
+    window.orderOut(None);
 }

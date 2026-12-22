@@ -5,8 +5,9 @@
 //! again; the list's own rules are sampled without a window (`bt_shell_common::complete`).
 //!
 //! The window is on screen for as long as this runs: the card opens when the frame that shows
-//! the line is drawn. It takes no key and no focus from the person's applications. Heavy: it runs
-//! with `BT_HEAVY`.
+//! the line is drawn. The person sees nothing of it (`on_screen`). Heavy: it runs with `BT_HEAVY`.
+
+mod on_screen;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,7 +21,7 @@ use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSBitmapImageFileType,
     NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSTextField, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowStyleMask,
+    NSWindowOcclusionState, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSDate, NSDefaultRunLoopMode, NSDictionary, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
@@ -330,15 +331,7 @@ fn main() {
         .addSubview(&pane);
     pane.observe_frame();
     // The person's clicks go to what is under it; the test's own are handed to it.
-    window.setIgnoresMouseEvents(true);
-    window.setLevel(objc2_app_kit::NSFloatingWindowLevel);
-    window.setCollectionBehavior(
-        NSWindowCollectionBehavior::CanJoinAllSpaces
-            | NSWindowCollectionBehavior::FullScreenAuxiliary
-            | NSWindowCollectionBehavior::Stationary,
-    );
-    window.setFrameOrigin(NSPoint::new(40.0, 120.0));
-    window.orderFrontRegardless();
+    on_screen::show(&window);
     pane.start(mtm).expect("the shell starts");
     pane.set_visibility(true);
     let bench = Bench {

@@ -250,8 +250,9 @@ HEAVY = $(if $(strip $(AREA)),(none()$(foreach a,$(AREA), | test($(a)))),all())$
 demopen:
 	$(CARGO) build -p bt-core --example demopen
 
-# The tests that go end to end in a window on screen (tens of seconds, one at a time): the
-# program view in a real web view, and the completion list over a real zsh.
+# The tests that go end to end in a window on screen, which the person does not see (tens of
+# seconds, one at a time): the program view in a real web view, and the completion list over a real
+# zsh.
 test-view:
 	$(TEST_ENV) BT_HEAVY=1 $(CARGO) test --workspace --test pencere --test completion_card
 

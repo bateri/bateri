@@ -21,7 +21,7 @@ use objc2_app_kit::{
     NSAppearanceCustomization, NSBitmapImageFileType, NSBitmapImageRep, NSBox, NSView, NSWindow,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::CGImage;
+use objc2_core_graphics::{CGImage, CGWindowLevelForKey, CGWindowLevelKey};
 use objc2_foundation::{
     NSDate, NSDictionary, NSIndexSet, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, ns_string,
 };
@@ -33,6 +33,16 @@ use crate::settings::{self, FileState};
 /// How far two frames may run into each other before it is an overlap: the hairline rounding of
 /// a backing scale.
 const SLACK: f64 = 0.5;
+
+/// Shows `window` under the desktop's picture, where the person sees nothing of it, no click
+/// reaches it and the window server draws it all the same. (Beyond the screen's edge is no place
+/// for it: AppKit brings a window with a title back.) At the lowest level there is: the picture is
+/// itself a step or two under the desktop's.
+fn show_under_desktop(window: &NSWindow) {
+    let lowest = CGWindowLevelForKey(CGWindowLevelKey::MinimumWindowLevelKey);
+    window.setLevel(lowest as isize);
+    window.orderFront(None);
+}
 
 impl SettingsWindow {
     /// Lays out every page and lists what overlaps; with `shots`, writes `{page}.png` (the whole
@@ -49,11 +59,10 @@ impl SettingsWindow {
         ) else {
             return vec!["the window was not built".to_owned()];
         };
-        // Shown, off the screen's edge, as the application shows it: a shown window grows to
-        // what its pages need and keeps that width from page to page, and a scroller that is
-        // not an overlay makes that wider than the design's on a page tall enough to scroll.
-        window.setFrameTopLeftPoint(NSPoint::new(-4000.0, -4000.0));
-        window.orderFront(None);
+        // Shown, as the application shows it: a shown window grows to what its pages need and
+        // keeps that width from page to page, and a scroller that is not an overlay makes that
+        // wider than the design's on a page tall enough to scroll.
+        show_under_desktop(window);
         let settings = Settings::default();
         let embedded = Theme::embedded_groups();
         let (light, _) = settings::load_theme(None, &settings.light_theme).or_embedded(false);
@@ -1139,14 +1148,13 @@ impl SettingsWindow {
         specimens.stop_blink();
     }
 
-    /// [`Self::hotkey_problems`] on its own, for `tests/hotkey_row.rs`: the window is shown off
-    /// the screen's edge as the application shows it, and refreshed with the defaults first.
+    /// [`Self::hotkey_problems`] on its own, for `tests/hotkey_row.rs`: the window is shown as the
+    /// application shows it, and refreshed with the defaults first.
     pub(crate) fn hotkey_row_problems(&self, shots: Option<&Path>) -> Vec<String> {
         let Some(window) = self.ivars().window.get() else {
             return vec!["the window was not built".to_owned()];
         };
-        window.setFrameTopLeftPoint(NSPoint::new(-4000.0, -4000.0));
-        window.orderFront(None);
+        show_under_desktop(window);
         let settings = Settings::default();
         let embedded = Theme::embedded_groups();
         let (light, _) = settings::load_theme(None, &settings.light_theme).or_embedded(false);
@@ -1489,7 +1497,7 @@ impl SettingsWindow {
     /// button reads its title's colour when it is first drawn on the screen and keeps it: drawing
     /// it again does not read it again, nor does a title in the same colour object. A title left
     /// from before the theme came is a light grey on a light button, which reads as a button that
-    /// is off. The window is shown off the screen and the window server's copy of it is read:
+    /// is off. The window is shown under the desktop and the window server's copy of it is read:
     /// drawing the sidebar into a bitmap draws its button afresh, in the right colour whatever the
     /// screen shows. The light themes keep the window's light appearance, so only the theme
     /// changes. Runs before anything else in the process sets the window's palette. `None` when
@@ -1517,8 +1525,7 @@ impl SettingsWindow {
         };
 
         window.setAppearance(super::look::appearance(&first).as_deref());
-        window.setFrameTopLeftPoint(NSPoint::new(-4000.0, -4000.0));
-        window.orderFront(None);
+        show_under_desktop(window);
         let settle = || {
             NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.3));
         };
