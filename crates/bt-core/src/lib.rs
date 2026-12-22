@@ -81,6 +81,7 @@ mod settings;
 mod shell;
 mod skim;
 mod snapshot;
+mod terminal;
 mod theme;
 mod wake;
 

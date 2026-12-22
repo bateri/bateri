@@ -61,7 +61,7 @@ impl Ordinary {
             env,
             ..Default::default()
         };
-        let pty = tty::new(&options, window(launch.size), 0)?;
+        let pty = crate::terminal::open(&options, window(launch.size))?;
         let pid = pty.child().id();
         // The PTY is made for a poll loop and is not blocking; the reader and the writer here
         // each have a thread of their own, and wait in the read and the write.

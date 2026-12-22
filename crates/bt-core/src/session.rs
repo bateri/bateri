@@ -5860,7 +5860,7 @@ impl Session {
             env,
             ..Default::default()
         };
-        let pty = tty::new(&pty_options, size, 0)?;
+        let pty = crate::terminal::open(&pty_options, size)?;
         let child_pid = ChildPid::known(pty.child().id());
         let master = pty.file().try_clone().ok();
         let replay = options.replay.take();

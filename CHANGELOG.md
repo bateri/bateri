@@ -49,6 +49,7 @@ of every installed copy. A version without a section is not released.
 - **A program is recognized after bateri restarts.** A terminal that came back could show a shell's icon, or the prompt bar under a running program such as Claude Code, for as long as the program ran. It happened most beside a terminal that was slow to answer, and a terminal that did not answer at all now waits for it.
 - **No empty rows above a program after bateri restarts.** A terminal with a long history came back with a blank strip above Claude Code and other programs that read the keyboard themselves. Its earlier lines are there again.
 - **A program's view asks for what it needs as soon as it is laid out.** Small pictures in a view could stay missing until you pressed a key.
+- **Many terminals can be opened at once.** One of them now and then failed to open.
 
 ## [0.36.0] - 2026-12-14
 
