@@ -1222,9 +1222,12 @@ same processes again with their screens. Nothing is asked.
   `bateri: resuming claude` line, then a command like one you typed, with its
   block, its status, ⌃Z and `fg`, and nothing in the shell's history. A pane
   opened for a program (`bateri split -- claude`) starts it again itself. On a
-  server the same happens when the server restarts. A program that ends by
-  itself or that you end is not brought back, and one that fails to start is
-  not tried again. `bateri ls --json` names it (`resume`).
+  server the same happens when the server restarts, with the rights of the
+  account you log in as: root's programs start as root again. Where you give a
+  terminal of root to another user or to a program you do not trust, use `su -`
+  or `sudo -u`, which do not pass on the token such a command is signed with. A
+  program that ends by itself or that you end is not brought back, and one that
+  fails to start is not tried again. `bateri ls --json` names it (`resume`).
 - **A terminal that cannot be started again** says why in a dim line; its pane
   gets a new shell, and what was kept of the old one stays on disk.
 - **A pane in ssh whose terminal did not survive** (the terminal ended while
