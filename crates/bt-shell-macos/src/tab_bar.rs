@@ -3137,7 +3137,7 @@ pub(crate) struct ChipIvars {
     /// The tab's ground is its transfer's fill now (`Look::glowing`): the title is in full ink.
     glowing: Cell<bool>,
     /// How much of the title's end is its place (`Look::place_len`), the colour it says it in
-    /// (`Look::server_tone`) and the whole title's (`Look::title_tone`), as they were last written.
+    /// (`Look::server_tone`) and the whole title's (`Look::marked`), as they were last written.
     place_len: Cell<(usize, Option<u32>, Option<u32>)>,
     /// The indicator, left of the title.
     glyph: Retained<Glyph>,
@@ -3516,7 +3516,8 @@ impl Chip {
             view,
             server_tone,
             server_dot,
-            title_tone,
+            marked,
+            colourless,
             server,
         } = look;
         let (style, side) = (*style, *side);
@@ -3647,34 +3648,37 @@ impl Chip {
             // SAFETY: as above.
             (CHIP_TEXT, unsafe { NSFontWeightMedium }, color, CHIP_PAD)
         };
-        let color = title_tone.unwrap_or(color);
+        // Without icons the small indicator takes the place, and only while the tab reports
+        // something; with them the icon is always there (a deck widens it).
+        let bare = !style.icons;
         // What a view shows is no server's name.
         let place_tone = server_tone.filter(|_| !*view);
-        let written = (place_len, place_tone, *title_tone);
-        let replaced = iv.place_len.replace(written) != written;
-        if changed || replaced || text.stringValue().to_string() != *title {
-            let font = NSFont::systemFontOfSize_weight(size_pt, weight);
-            text.setFont(Some(&font));
-            text.setTextColor(Some(&Tint::of(color, 1.0).color()));
-            let cut = title.len().checked_sub(place_len);
-            match cut.filter(|cut| place_len > 0 && title.is_char_boundary(*cut)) {
-                Some(cut) => {
-                    let (who, place) = title.split_at(cut);
-                    text.setAttributedStringValue(&placed_title(
-                        who, place, place_tone, &font, color, palette,
-                    ));
+        let write = |title_tone: Option<u32>, again: bool| {
+            let written = (place_len, place_tone, title_tone);
+            let replaced = iv.place_len.replace(written) != written;
+            if again || replaced || text.stringValue().to_string() != *title {
+                let color = title_tone.unwrap_or(color);
+                let font = NSFont::systemFontOfSize_weight(size_pt, weight);
+                text.setFont(Some(&font));
+                text.setTextColor(Some(&Tint::of(color, 1.0).color()));
+                let cut = title.len().checked_sub(place_len);
+                match cut.filter(|cut| place_len > 0 && title.is_char_boundary(*cut)) {
+                    Some(cut) => {
+                        let (who, place) = title.split_at(cut);
+                        text.setAttributedStringValue(&placed_title(
+                            who, place, place_tone, &font, color, palette,
+                        ));
+                    }
+                    None => text.setStringValue(&NSString::from_str(title)),
                 }
-                None => text.setStringValue(&NSString::from_str(title)),
             }
-        }
+        };
+        write(marked.filter(|_| bare && *colourless), changed);
         // The frame the whole title draws in, not `intrinsicContentSize`:
         // that is the alignment rect, 2 pt in from each side, and a frame
         // that narrow truncates the text it was measured for to "…".
         let natural = text.fittingSize();
         let inner = (size.width - 2.0 * pad).max(0.0);
-        // Without icons the small indicator takes the place, and only while the tab reports
-        // something; with them the icon is always there (a deck widens it).
-        let bare = !style.icons;
         let lead = if side || !bare {
             row_lead(style, *emblem)
         } else {
@@ -3684,18 +3688,31 @@ impl Chip {
         // at the right end, the title after the icon); the one-tab title's in the strip's
         // arithmetic (a title centred in what the padding leaves).
         let crowded = hovered || hint.is_some();
-        let row = if side {
-            // The title gives way to the `×` while it shows and to the key while that does.
-            Some(tabs::Row::of(size.width, lead, natural.width, crowded))
-        } else if !single {
-            Some(tabs::Row::chip(size.width, lead, natural.width, crowded))
-        } else {
-            None
+        let row_of = |crowded| {
+            if side {
+                // The title gives way to the `×` while it shows and to the key while that does.
+                Some(tabs::Row::of(size.width, lead, natural.width, crowded))
+            } else if !single {
+                Some(tabs::Row::chip(size.width, lead, natural.width, crowded))
+            } else {
+                None
+            }
         };
+        let row = row_of(crowded);
         let (glyph_x, text_x, text_width) = match &row {
             Some(row) => (row.lead.map(|lead| lead.x), row.title.x, row.title.width),
             None => tabs::title_row(inner, natural.width, lead),
         };
+        // A marked host's name that the end of the title has no room for says no colour either:
+        // the icon does then, or the whole title. Read with nothing in the title's way, so that
+        // the pointer does not bring the dot and take it.
+        let hidden = marked.filter(|_| {
+            let room = row_of(false).map_or(text_width, |row| row.title.width);
+            tabs::title_overflows(natural.width, room)
+        });
+        if bare && hidden.is_some() {
+            write(hidden, false);
+        }
         let pad = if row.is_some() { 0.0 } else { pad };
         iv.title.place(
             NSRect::new(
@@ -3733,7 +3750,7 @@ impl Chip {
             .map(|emblem| GlyphLook {
                 emblem,
                 style,
-                dot: *server_dot,
+                dot: server_dot.or(hidden),
                 indicator,
                 down: *down,
             });
@@ -3852,8 +3869,11 @@ struct Look<'a> {
     server_tone: Option<u32>,
     /// That colour as a dot on the icon, where the title does not say it ([`Label::server_dot`]).
     server_dot: Option<u32>,
-    /// That colour for the whole title, with no icon to say it ([`Label::colourless`]).
-    title_tone: Option<u32>,
+    /// That colour where the host is a marked one, which the tab is never without: where neither
+    /// the title nor the icon says it, the whole title is in it.
+    marked: Option<u32>,
+    /// The title does not say it ([`Label::colourless`]).
+    colourless: bool,
     /// The server the tab stands on (`Label::server`), which a title may not name.
     server: Option<&'a str>,
     /// What the icon before the title is of; `None` while the tab is being named.
@@ -3951,7 +3971,8 @@ impl Seen {
             view: label.view,
             server_tone: label.server.as_ref().map(|_| tone),
             server_dot: label.server_dot(place_len).then_some(tone),
-            title_tone: (!self.style.icons && label.colourless(place_len)).then_some(tone),
+            marked: label.marked().then_some(tone),
+            colourless: label.colourless(place_len),
             server: label.server.as_deref(),
             emblem: (!naming || side).then_some(label.emblem),
             indicator: label.indicator.filter(|_| !naming || side),
@@ -5398,7 +5419,12 @@ impl Label {
     /// without it.
     fn colourless(&self, place_len: usize) -> bool {
         let named = place_len > 0 && !self.view;
-        self.server.is_some() && self.mark != HostMark::None && !named
+        self.marked() && !named
+    }
+
+    /// Its server is one the user marked with a colour.
+    fn marked(&self) -> bool {
+        self.server.is_some() && self.mark != HostMark::None
     }
 
     /// The percentage said beside its indicator (`tabs::percent_of`).
