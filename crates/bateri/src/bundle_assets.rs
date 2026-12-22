@@ -296,13 +296,13 @@ fn font_inventory_is_exactly_what_the_sums_list() {
     }
 }
 
-/// The fish wrapper's inventory is **exactly** three files, `vendor_conf.d/bateri.fish` and the
-/// dock's and the agents' functions it reads, `dock.fish` and `agents.fish`, one level above
+/// The fish wrapper's inventory is **exactly** four files, `vendor_conf.d/bateri.fish` and the
+/// functions it reads, `dock.fish`, `complete.fish` and `agents.fish`, one level above
 /// `vendor_conf.d` (fish reads every file of that directory by itself, and these are for the
 /// wrappers alone).
 ///
 /// For the reasons of the zsh test above: `make bundle` copies the files by name
-/// and `cmp`s them, so a third file added to the directory never enters the
+/// and `cmp`s them, so a file added to the directory never enters the
 /// package while everything stays green. fish makes it matter more than zsh
 /// does — the package's `shell/` directory is an `XDG_DATA_DIRS` entry, and fish
 /// reads a `functions/` or `completions/` directory in it just as it reads
@@ -331,18 +331,23 @@ fn fish_wrapper_inventory_is_exactly_what_the_bundle_copies() {
     found.sort();
     assert_eq!(
         found,
-        ["agents.fish", "dock.fish", "vendor_conf.d/bateri.fish"],
+        [
+            "agents.fish",
+            "complete.fish",
+            "dock.fish",
+            "vendor_conf.d/bateri.fish"
+        ],
         "the assets/shell/fish inventory changed; `make bundle`'s copy and cmp \
          lists must be updated too"
     );
 }
 
-/// The bash wrapper's inventory is **exactly** three files, `bateri.bash` and the dock's and the
-/// agents' functions it reads, `dock.bash` and `agents.bash`.
+/// The bash wrapper's inventory is **exactly** four files, `bateri.bash` and the functions it
+/// reads, `dock.bash`, `complete.bash` and `agents.bash`.
 ///
 /// For the reasons of the zsh test above: `make bundle` copies the files by name and `cmp`s them,
-/// so a third file added to the directory never enters the package while everything stays
-/// green. `ENV` names the first; the second is read by it and by nothing else.
+/// so a file added to the directory never enters the package while everything stays
+/// green. `ENV` names the first; the others are read by it and by nothing else.
 #[test]
 fn bash_wrapper_inventory_is_exactly_what_the_bundle_copies() {
     let mut found: Vec<String> = std::fs::read_dir(bash_asset_dir())
@@ -359,7 +364,7 @@ fn bash_wrapper_inventory_is_exactly_what_the_bundle_copies() {
     found.sort();
     assert_eq!(
         found,
-        ["agents.bash", "bateri.bash", "dock.bash"],
+        ["agents.bash", "bateri.bash", "complete.bash", "dock.bash"],
         "the assets/shell/bash inventory changed; `make bundle`'s copy and cmp \
          lists must be updated too"
     );

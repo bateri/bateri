@@ -490,7 +490,8 @@ def llvm_exception_notices(pkgs, crates):
 # (title, copyright line, address, what follows it).
 SHELL_CODE = [
     ("tern", "Copyright (c) 2026 Stencil Labs, Inc.", "https://github.com/stencil-hq/tern",
-     "zsh/complete.zsh: how the matches are recorded and put back on the line"),
+     "zsh/complete.zsh, bash/complete.bash, fish/complete.fish: how the matches are\n"
+     "  gathered and put back on the line"),
 ]
 
 

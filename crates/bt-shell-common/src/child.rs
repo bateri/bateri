@@ -971,9 +971,9 @@ pub(crate) mod tests {
     use std::sync::Arc;
 
     use bt_core::{
-        Blocks, CaretShape, CellHalf, Click, CursorBlink, DockState, DockStatus, MouseModifiers,
-        Osc52, ScrollGlide, SelectionPoint, Session, SessionOptions, ShellPhase, ShellState,
-        TerminalOptions, Theme,
+        Blocks, CaretShape, CellHalf, Click, CompletionAnswer, CompletionKind, Completions,
+        CursorBlink, DockState, DockStatus, MouseModifiers, Osc52, ScrollGlide, SelectionPoint,
+        Session, SessionOptions, ShellPhase, ShellState, TerminalOptions, Theme,
     };
 
     use super::*;
@@ -2797,6 +2797,212 @@ pub(crate) mod tests {
         state
     }
 
+    /// The row the prompt `USER> ` stands on, without its trailing blanks.
+    fn typed_row(session: &Session) -> String {
+        screen(session, &mut Blocks::default())
+            .iter()
+            .rev()
+            .find(|row| row.starts_with("USER>"))
+            .map(|row| row.trim_end().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// Tab where the shell's line stands on the grid behind the user's prompt, `USER> `, in a
+    /// folder with `src/` and `site/`.
+    fn a_tab_without_a_dock(name: &str, session: &Session) {
+        at_the_prompt(session);
+        if name != "fish" {
+            session.write(b"__bateri_cmp_wait=20\n");
+        }
+        session.write(b"ls s\t");
+        wait_until(&format!("{name}: no request"), || {
+            session.completion().is_some()
+        });
+        let all = session.completion().expect("the request").asked;
+        assert!(session.answer_completion(all.id, CompletionAnswer::Shown));
+        // (fish draws its line behind the request, and what it suggests behind the line.)
+        wait_until(&format!("{name}: the line went"), || {
+            typed_row(session).starts_with("USER> ls s")
+        });
+        let src = all.items.iter().find(|item| item.word == "src/");
+        let pick = CompletionAnswer::Pick(src.expect("the folder").number);
+        assert!(session.answer_completion(all.id, pick));
+        wait_until(&format!("{name}: the pick is not on the line"), || {
+            typed_row(session) == "USER> ls src/"
+        });
+    }
+
+    /// Tab where the user's configuration binds it to write `mine`.
+    fn a_tab_of_the_users_own(name: &str, session: &Session) {
+        at_the_prompt(session);
+        session.write(b"\t");
+        wait_until(&format!("{name}: the user's Tab is gone"), || {
+            typed_row(session) == "USER> mine"
+        });
+        assert!(session.completion().is_none(), "{name}");
+    }
+
+    /// Tab in a shell whose matches the terminal shows, end to end with a real shell: the matches
+    /// arrive with their kinds, the line stays in the dock while the list is open (bash's readline
+    /// takes it off the screen, `complete.bash` draws it), a terminal of another size does not end
+    /// it, and each answer does what it says. The session is at a prompt with a dock.
+    pub(crate) fn tab_is_chosen_from_the_terminals_list(name: &str, session: &Session) {
+        let blocks = std::cell::RefCell::new(Blocks::default());
+        let line = |text: &str| {
+            wait_until(&format!("{name}: the line is not {text:?}"), || {
+                let dock = read_dock(session, &blocks);
+                dock.status == DockStatus::Live && dock.buffer.trim_end() == text
+            });
+        };
+        let asked = |typed: &str| {
+            session.write(b"\x15");
+            line("");
+            session.write(typed.as_bytes());
+            session.write(b"\t");
+            wait_until(&format!("{name}: no request for {typed:?}"), || {
+                session.completion().is_some()
+            });
+            session.completion().expect("the request").asked
+        };
+        let pick = |all: &Completions, word: &str| {
+            let item = all.items.iter().find(|item| item.word == word);
+            let number = item.expect("the match").number;
+            assert!(session.answer_completion(all.id, CompletionAnswer::Shown));
+            assert!(session.answer_completion(all.id, CompletionAnswer::Pick(number)));
+        };
+        line("");
+        if name != "fish" {
+            // A shell that waits gives a busy machine time; fish does not wait.
+            session.write(b"__bateri_cmp_wait=20\n");
+        }
+        // (In the test's own home: a server's shell opens in the folder the test runs in.)
+        session.write(b"mkdir -p ~/work/src ~/work/site; cd ~/work; touch 's p.txt'; echo made\n");
+        wait_until(&format!("{name}: no folder to complete in"), || {
+            screen(session, &mut blocks.borrow_mut())
+                .iter()
+                .any(|row| row == "made")
+        });
+
+        let all = asked("ls s");
+        assert_eq!((&*all.typed, &*all.word), ("s", "s"), "{name}");
+        let mut words: Vec<_> = all
+            .items
+            .iter()
+            .map(|item| (&*item.word, item.kind))
+            .collect();
+        words.sort_by_key(|(word, _)| *word);
+        assert_eq!(
+            words,
+            [
+                ("s p.txt", CompletionKind::File),
+                ("site/", CompletionKind::Folder),
+                ("src/", CompletionKind::Folder),
+            ],
+            "{name}"
+        );
+        assert!(session.answer_completion(all.id, CompletionAnswer::Shown));
+        for cols in [60, 80] {
+            assert!(session.resize(cols, 20, (9, 18)));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            line("ls s");
+            assert!(session.completion().is_some(), "{name}: a resize ended it");
+        }
+        assert_eq!(read_dock(session, &blocks).cursor, 4, "{name}: the caret");
+        pick(&all, "src/");
+        line("ls src/");
+
+        pick(&asked("cat s"), "s p.txt");
+        line("cat s\\ p.txt");
+
+        let all = asked("ls s");
+        assert!(session.answer_completion(all.id, CompletionAnswer::Shown));
+        assert!(session.answer_completion(all.id, CompletionAnswer::Keep("r")));
+        line("ls sr");
+        session.write(b"\t");
+        line("ls src/");
+        assert!(session.completion().is_none(), "{name}: one match");
+
+        // A line of three rows at the bottom of the screen, with more behind the caret: it is
+        // whole while the list is open, and what stands above it does not move when it goes.
+        session.write(b"\x15seq 30\n");
+        let above = || {
+            let rows = screen(session, &mut blocks.borrow_mut());
+            rows.into_iter()
+                .filter(|row| row.starts_with(['2', '3']))
+                .collect::<Vec<_>>()
+        };
+        wait_until(&format!("{name}: no output"), || {
+            above().last().is_some_and(|row| row == "30")
+        });
+        let long = format!("ls s{}  {}", " tail".repeat(12), "\u{5199}".repeat(50));
+        session.write(b"\x15");
+        line("");
+        session.write(long.as_bytes());
+        line(&long);
+        session.write(b"\x01\x1b[C\x1b[C\x1b[C\x1b[C\t");
+        wait_until(&format!("{name}: no request in a long line"), || {
+            session.completion().is_some()
+        });
+        line(&long);
+        assert_eq!(read_dock(session, &blocks).cursor, 4, "{name}: the caret");
+        let all = session.completion().expect("the request").asked;
+        assert!(session.answer_completion(all.id, CompletionAnswer::Shown));
+        let before = above();
+        // (Two letters: the wide ones after them still end where the row does.)
+        assert!(session.answer_completion(all.id, CompletionAnswer::Keep("rc")));
+        line(&long.replacen("ls s", "ls src", 1));
+        assert_eq!(above(), before, "{name}: the screen moved");
+        session.write(b"\x05\x15");
+
+        // An answer nobody waits for is read and dropped, not typed into the line.
+        session.write(b"ls src/");
+        if name == "fish" {
+            // `c;1;none;late`, two keys a byte.
+            for digit in "633b313b6e6f6e653b6c617465".chars() {
+                let key = 57664 + digit.to_digit(16).expect("a digit");
+                session.write(format!("\x1b[{key}u").as_bytes());
+            }
+            session.write(b"\x1b[57651u");
+        } else {
+            session.write(b"\x1b[8133~c;1;none;late\x07");
+        }
+        session.write(b"m");
+        line("ls src/m");
+
+        // ⌫ in an empty filter is typed right behind the answer (`Close::Erase`).
+        let all = asked("ls s");
+        assert!(session.answer_completion(all.id, CompletionAnswer::Shown));
+        assert!(session.answer_completion(all.id, CompletionAnswer::Keep("")));
+        session.write(b"\x7f");
+        line("ls");
+
+        // A ^C in the list is a ^C and no answer (`Close::Interrupt`): the line goes. (After a
+        // moment, as a person's would come: one in the same instant as the `ok` can be lost.)
+        let all = asked("ls s");
+        assert!(session.answer_completion(all.id, CompletionAnswer::Shown));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        session.write(b"\x03");
+        line("");
+        wait_until(&format!("{name}: the request outlived its line"), || {
+            session.completion().is_none()
+        });
+
+        // A terminal that does not show it leaves the matches to the shell's own list.
+        let all = asked("ls s");
+        assert!(session.answer_completion(all.id, CompletionAnswer::Declined));
+        line("ls s");
+        if name == "bash" {
+            // readline lists at the second Tab in a row.
+            session.write(b"\t");
+        }
+        wait_until(&format!("{name}: the shell did not list"), || {
+            screen(session, &mut blocks.borrow_mut())
+                .iter()
+                .any(|row| row.contains("site/"))
+        });
+        assert!(session.completion().is_none(), "{name}: asked again");
+    }
+
     /// A command whose output does not end its last line, in a shell whose dock line is read
     /// from the grid: the output stays on the grid, on a row of its own, the next prompt's line
     /// starts empty, and the next command is a block of its own on the row after the output. A
@@ -2885,6 +3091,40 @@ pub(crate) mod tests {
         let root = TempRoot::new("fish-no-newline");
         let session = spawn_fish_dock(&fish, &root);
         output_without_a_final_newline_stays_on_the_grid("fish", &session);
+        session.shutdown();
+    }
+
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_fish_tab_is_chosen_from_the_terminals_list() {
+        let Some(fish) = fish() else { return };
+        let root = TempRoot::new("fish-complete");
+        let session = spawn_fish_dock(&fish, &root);
+        tab_is_chosen_from_the_terminals_list("fish", &session);
+        session.shutdown();
+    }
+
+    /// Without a dock the list stands all the same, over the line on the grid; a Tab the user
+    /// bound to something is theirs.
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_fish_tab_without_a_dock_and_a_fish_tab_of_the_users_own() {
+        let Some(fish) = fish() else { return };
+        let root = TempRoot::new("fish-complete-own");
+        let home = root.0.join("home");
+        write_fish_config(&home, "function fish_prompt\n  echo -n 'USER> '\nend\n");
+        for folder in ["src", "site"] {
+            std::fs::create_dir_all(home.join(folder)).expect("a folder");
+        }
+        let session = spawn_fish(&fish, &home, None, &[("BATERI_DOCK", "off".to_owned())]);
+        a_tab_without_a_dock("fish", &session);
+        session.shutdown();
+        write_fish_config(
+            &home,
+            "function fish_prompt\n  echo -n 'USER> '\nend\nbind \\t 'commandline -i mine'\n",
+        );
+        let session = spawn_fish(&fish, &home, None, &[("BATERI_DOCK", "off".to_owned())]);
+        a_tab_of_the_users_own("fish", &session);
         session.shutdown();
     }
 
@@ -3627,6 +3867,41 @@ pub(crate) mod tests {
                 .shell_state()
                 .is_some_and(|state| state.phase == ShellPhase::Input)
         });
+    }
+
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_bash_tab_is_chosen_from_the_terminals_list() {
+        let Some(bash) = bash() else { return };
+        let root = TempRoot::new("bash-complete");
+        let session = spawn_bash_dock(&bash, &root.0.join("home"), &[]);
+        at_the_prompt(&session);
+        tab_is_chosen_from_the_terminals_list("bash", &session);
+        session.shutdown();
+    }
+
+    /// The fish test's claims for bash.
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_bash_tab_without_a_dock_and_a_bash_tab_of_the_users_own() {
+        let Some(bash) = bash() else { return };
+        let root = TempRoot::new("bash-complete-own");
+        let home = root.0.join("home");
+        write_home_file(&home, ".bash_profile", "PS1='USER> '\n");
+        for folder in ["src", "site"] {
+            std::fs::create_dir_all(home.join(folder)).expect("a folder");
+        }
+        let session = spawn_bash(&bash, &home, &[]);
+        a_tab_without_a_dock("bash", &session);
+        session.shutdown();
+        write_home_file(
+            &home,
+            ".bash_profile",
+            "PS1='USER> '\nmine() { READLINE_LINE+=mine; }\nbind -x '\"\\t\": mine'\n",
+        );
+        let session = spawn_bash(&bash, &home, &[]);
+        a_tab_of_the_users_own("bash", &session);
+        session.shutdown();
     }
 
     #[test]

@@ -5254,7 +5254,8 @@ MIT License; the license text follows the list.
 tern
   Copyright (c) 2026 Stencil Labs, Inc.
   https://github.com/stencil-hq/tern
-  zsh/complete.zsh: how the matches are recorded and put back on the line
+  zsh/complete.zsh, bash/complete.bash, fish/complete.fish: how the matches are
+  gathered and put back on the line
 
 MIT License
 

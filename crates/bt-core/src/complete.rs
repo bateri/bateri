@@ -6,6 +6,7 @@
 //!
 //! ```text
 //! ESC ] 8134 ; q ; ID ; MORE ; TYPED ; WORD ; G ; <G heads> ; KINDS ; NUMBERS ; GROUPS ; <N words> ; <N descriptions> BEL
+//! ESC ] 8134 ; k ; ID ; …                                            the same, answered with keys
 //! ESC ] 8134 ; f ; ID ; MORE ; FILTER ;     ; G ; <the same> BEL     the answer to `find`
 //! ESC ] 8134 ; x ; ID BEL                                            nobody reads an answer any more
 //! ```
@@ -32,8 +33,14 @@
 //!
 //! The answers ([`CompletionAnswer`]) travel on the sequence the shell's edit
 //! widget is bound to, so one that comes too late is read and dropped by it
-//! instead of being typed into the line.
+//! instead of being typed into the line. **A shell that asks with `k` does not
+//! wait**: its line editor (fish's) reads the answer itself, so all of it is keys
+//! no keyboard has, in the kitty protocol's form. Each byte of `c;ID;…` is two of
+//! them, its hexadecimal digits from `CSI 57664 u` (U+E140) to `CSI 57679 u`, and
+//! `CSI 57651 u` (U+E133) ends it. Text behind a key would not do: the editor
+//! reads ahead, and what it has read by then is typed into the line.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use crate::cluster::Walk;
@@ -44,6 +51,12 @@ pub(crate) const MAX_ITEMS: usize = 2000;
 /// The longest text an answer carries, in characters: what a person types to
 /// filter a list. The shell reads an answer up to a bound of its own, above it.
 const MAX_ANSWER_TEXT: usize = 256;
+
+/// The key that is the digit 0 of an answer to a shell that takes it as keys;
+/// the other fifteen follow it.
+const KEYED_DIGITS: u32 = 57664;
+/// The key that ends such an answer.
+const KEYED_END: &str = "\x1b[57651u";
 
 /// The matches of one request, or those of a `find`, in the order the shell gave them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -59,6 +72,8 @@ pub struct Completions {
     /// There are matches the request does not carry
     /// ([`CompletionAnswer::Find`] asks for them).
     pub more: bool,
+    /// The shell takes the answers as keys (`k` on the wire).
+    pub keyed: bool,
     pub groups: Vec<CompletionGroup>,
     pub items: Vec<Completion>,
 }
@@ -174,8 +189,8 @@ impl CompletionAnswer<'_> {
         matches!(self, Self::Pick(_) | Self::Keep(_))
     }
 
-    /// The bytes that answer request `id`.
-    pub(crate) fn bytes(&self, id: u32) -> Vec<u8> {
+    /// The bytes that answer `asked`.
+    pub(crate) fn bytes(&self, asked: &Completions) -> Vec<u8> {
         let said = match self {
             Self::Shown => "ok".to_owned(),
             Self::Declined => "no".to_owned(),
@@ -183,7 +198,18 @@ impl CompletionAnswer<'_> {
             Self::Pick(number) => format!("pick;{number}"),
             Self::Keep(text) => format!("none;{}", plain(text)),
         };
-        format!("\x1b[8133~c;{id};{said}\x07").into_bytes()
+        let said = format!("c;{};{said}", asked.id);
+        if !asked.keyed {
+            return format!("\x1b[8133~{said}\x07").into_bytes();
+        }
+        let mut keys = String::new();
+        for byte in said.bytes() {
+            for digit in [byte >> 4, byte & 0xf] {
+                let _ = write!(keys, "\x1b[{}u", KEYED_DIGITS + u32::from(digit));
+            }
+        }
+        keys.push_str(KEYED_END);
+        keys.into_bytes()
     }
 }
 
@@ -213,7 +239,7 @@ pub(crate) fn parse(payload: &[u8]) -> Option<CompletionEvent> {
     let letter = fields.next()?;
     let id = number(fields.next()?)?;
     let wrap = match letter {
-        b"q" => CompletionEvent::Asked,
+        b"q" | b"k" => CompletionEvent::Asked,
         b"f" => CompletionEvent::Found,
         b"x" => return Some(CompletionEvent::Over(id)),
         _ => return None,
@@ -261,6 +287,7 @@ pub(crate) fn parse(payload: &[u8]) -> Option<CompletionEvent> {
         typed,
         word,
         more,
+        keyed: letter == b"k",
         groups,
         items,
     }))
@@ -428,7 +455,8 @@ mod tests {
     #[test]
     fn the_answers_are_one_sequence_each() {
         let said = |answer: CompletionAnswer<'_>| {
-            String::from_utf8(answer.bytes(12)).expect("an answer is text")
+            let asked = asked("q;12;0;;;0;;;");
+            String::from_utf8(answer.bytes(&asked)).expect("an answer is text")
         };
         assert_eq!(said(CompletionAnswer::Shown), "\x1b[8133~c;12;ok\x07");
         assert_eq!(said(CompletionAnswer::Declined), "\x1b[8133~c;12;no\x07");
@@ -446,5 +474,26 @@ mod tests {
             said(CompletionAnswer::Keep(&"x".repeat(5000))).len(),
             "\x1b[8133~c;12;none;\x07".len() + MAX_ANSWER_TEXT
         );
+        // To a shell that binds the answer as keys, no byte of it is text.
+        let keys = CompletionAnswer::Keep("ş").bytes(&asked("k;1;0;;;0;;;"));
+        let keys = String::from_utf8(keys).expect("text");
+        let digits: String = keys
+            .strip_suffix("\x1b[57651u")
+            .expect("the end")
+            .split_terminator('u')
+            .map(|key| {
+                let code: u32 = key
+                    .strip_prefix("\x1b[")
+                    .expect("a key")
+                    .parse()
+                    .expect("code");
+                char::from_digit(code - 57664, 16).expect("a digit")
+            })
+            .collect();
+        let want: String = "c;1;none;ş"
+            .bytes()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(digits, want);
     }
 }

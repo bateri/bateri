@@ -8,6 +8,7 @@ fn all(word: &str, words: &[&str]) -> Completions {
         typed: word.to_owned(),
         word: word.to_owned(),
         more: false,
+        keyed: false,
         groups: Vec::new(),
         items: words
             .iter()

@@ -120,7 +120,7 @@ while IFS= read -r f; do
     crates/bt-shell-macos/src/pencere_view* | crates/bt-core/src/pencere* | \
         crates/bt-shell-common/src/view_* | crates/bt-shell-macos/tests/pencere.rs) view=1 ;;
     crates/*/src/complet* | crates/bt-shell-macos/tests/completion_card.rs | \
-        assets/shell/zsh/complete.zsh) view=1 ;;
+        assets/shell/*/complete.*) view=1 ;;
     esac
     case $f in
     assets/shell/* | crates/bt-shell-common/src/agent/* | crates/bt-shell-common/src/ssh_wrap* | \

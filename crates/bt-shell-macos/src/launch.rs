@@ -40,11 +40,12 @@ pub struct Identity {
     /// dock and the command blocks.
     pub zsh_wrapper_dir: Option<PathBuf>,
     /// The same for fish (bateri's `Resources/shell/fish`, the directory that
-    /// holds `vendor_conf.d` and `dock.fish`). `None`: a fish pane gets no integration, as a
-    /// zsh pane without [`Self::zsh_wrapper_dir`].
+    /// holds `vendor_conf.d` and what it reads, `dock.fish` among them). `None`: a fish pane gets
+    /// no integration, as a zsh pane without [`Self::zsh_wrapper_dir`].
     pub fish_wrapper_dir: Option<PathBuf>,
     /// The same for bash (bateri's `Resources/shell/bash`, the directory that holds
-    /// `bateri.bash`, the file `ENV` is pointed at, and `dock.bash`, which it reads). `None`: a bash pane gets no integration.
+    /// `bateri.bash`, the file `ENV` is pointed at, and what it reads). `None`: a bash pane gets
+    /// no integration.
     pub bash_wrapper_dir: Option<PathBuf>,
 }
 

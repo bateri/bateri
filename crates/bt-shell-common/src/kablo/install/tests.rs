@@ -244,7 +244,9 @@ fn the_shells_files_go_with_the_look_for_kablo_and_cost_no_call_of_their_own() {
     );
     for name in [
         "bash/dock.bash",
+        "bash/complete.bash",
         "fish/dock.fish",
+        "fish/complete.fish",
         "zsh/dock.zsh",
         "zsh/complete.zsh",
         "boot.sh",

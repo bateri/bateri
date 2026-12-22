@@ -21,10 +21,12 @@
 #   BATERI_DOCK      `off`: there is no dock in this session (`integration = "blocks"`), so the
 #                    prompt is the user's, with the marks around it. Absent: the terminal draws
 #                    the prompt and shows the line in its dock (`__bateri_prompt`).
+#   BATERI_COMPLETE  `off`: Tab's matches are listed by bash as they always were
+#                    (`[shell] completion_list = false`). Absent: the terminal shows them.
 #   BATERI_BIN, BATERI_SSH_INSTANCE, BATERI_SSH_CWD
 #                    the `ssh` function's inputs, as in the zsh wrapper (the last one is no
 #                    input any more; it is only taken out of the environment).
-# The last four are ours, so they are taken out of the environment too (children have no use
+# The last five are ours, so they are taken out of the environment too (children have no use
 # for them).
 
 # `ENV` is ours only for this start: the user's own value comes back, and without one it goes,
@@ -43,6 +45,11 @@ if [ "${BATERI_DOCK-}" = off ]; then
   __bateri_dock=0
 else
   __bateri_dock=1
+fi
+if [ "${BATERI_COMPLETE-}" = off ]; then
+  __bateri_list=0
+else
+  __bateri_list=1
 fi
 unset BATERI_BIN BATERI_SSH_INSTANCE BATERI_SSH_CWD BATERI_DOCK BATERI_COMPLETE
 
@@ -112,6 +119,17 @@ else
   unset __bateri_dock_file
   return 0
 fi
+
+# The completion list's functions (`complete.bash`, beside this file, shared with the server's
+# wrapper): Tab's matches, shown by the terminal. It stands without a dock too. Without the file
+# Tab is the user's.
+__bateri_list_file=${BASH_SOURCE[0]%/*}/complete.bash
+if (( __bateri_list )) && [[ -r $__bateri_list_file ]]; then
+  . "$__bateri_list_file"
+else
+  __bateri_list=0
+fi
+unset __bateri_list_file
 
 # Percent-encodes `$1` (RFC 3986's unreserved set + `/`) into `REPLY`, byte by byte: `LC_ALL=C`
 # makes every element a byte and `'c` its value.
@@ -321,6 +339,7 @@ __bateri_prompt() {
   __bateri_ps0
   if (( __bateri_dock )); then
     __bateri_dock_ps1 "bateri://block/$__bateri_block"
+    (( __bateri_list )) && __bateri_complete_arm
     return $status
   fi
   if [[ $PS1 != "$__bateri_ps1" ]]; then
@@ -328,6 +347,7 @@ __bateri_prompt() {
   fi
   PS1='\[\e]8;;bateri://block/'$__bateri_block'\a\]'$__bateri_user_ps1'\[\e]133;B\a\]'
   __bateri_ps1=$PS1
+  (( __bateri_list )) && __bateri_complete_arm
   return $status
 }
 

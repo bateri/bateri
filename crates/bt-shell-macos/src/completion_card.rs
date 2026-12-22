@@ -1100,6 +1100,8 @@ fn cut_word(
 pub(crate) struct CompletionSeat {
     card: RefCell<Option<Retained<CompletionCard>>>,
     on: Cell<bool>,
+    /// The request being opened has had the frame a shell that draws late is given.
+    settled: Cell<bool>,
 }
 
 impl CompletionSeat {
@@ -1107,6 +1109,7 @@ impl CompletionSeat {
         Self {
             card: RefCell::new(None),
             on: Cell::new(on),
+            settled: Cell::new(false),
         }
     }
 }
@@ -1141,6 +1144,7 @@ impl TerminalPane {
         };
         // Where the line stands is read from the frame that shows what the shell printed with
         // the request: the start all matches share, the prompt a newer line moved.
+        self.completion_seat().settled.set(false);
         if self.can_list_completions() && self.after_completion_frame() {
             return;
         }
@@ -1196,6 +1200,14 @@ impl TerminalPane {
         let Some(request) = session.completion() else {
             return;
         };
+        // fish draws its line when the function that asks is over, a moment behind the request:
+        // the first frame may show the line without what Tab put on it.
+        if request.asked.keyed
+            && !self.completion_seat().settled.replace(true)
+            && self.after_completion_frame()
+        {
+            return;
+        }
         let id = request.asked.id;
         if let Some(ground) = ground
             && self.can_list_completions()

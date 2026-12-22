@@ -37,6 +37,11 @@ __bateri_dock=1
 if [ "${BATERI_DOCK-}" = off ]; then
   __bateri_dock=0
 fi
+# Tab's list is the Mac's `[shell] completion_list`, read and left in the same way.
+__bateri_list=1
+if [ "${BATERI_COMPLETE-}" = off ]; then
+  __bateri_list=0
+fi
 if [ "${BATERI_HISTFILE-}" = unexport ]; then
   export -n HISTFILE
 fi
@@ -156,6 +161,15 @@ if [[ $__bateri_rblock =~ ^[0-9]+$ ]] &&
     __bateri_dock=0
   fi
   unset __bateri_dock_file
+  # The completion list's functions (`complete.bash`, beside this file, shared with the Mac's own
+  # wrapper). A request carries the blocks' identity too; it stands without a dock.
+  __bateri_list_file=${BASH_SOURCE[0]%/*}/complete.bash
+  if (( __bateri_list )) && [[ -r $__bateri_list_file ]]; then
+    . "$__bateri_list_file"
+  else
+    __bateri_list=0
+  fi
+  unset __bateri_list_file
   # With a dock the line is handed back to the grid first (`8133;e`): Enter has already moved
   # the caret down a row by the time `PS0` is printed, and until `e` arrives the dock would show
   # the new, empty row (the local wrapper says so at length).
@@ -166,7 +180,7 @@ if [[ $__bateri_rblock =~ ^[0-9]+$ ]] &&
   PS0='${__bateri_none[__bateri_ran=1]-}'$__bateri_ps0_end'\e]8;;\a\e]133;C;bt_remote=${__bateri_rshell}.${__bateri_block}\a\e[22t'"${PS0-}"
   unset __bateri_ps0_end
 else
-  __bateri_dock=0
+  __bateri_dock=0 __bateri_list=0
 fi
 
 # Before the prompt: the directory, the finished command's `D`, the next
@@ -189,8 +203,10 @@ __bateri_precmd() {
     printf '\033]133;A;bt_remote=%s.%s\007' "$__bateri_rshell" "$__bateri_block"
     # With a dock the anchor is in the prompt itself (`__bateri_prompt`), so that a prompt readline
     # draws again keeps it.
-    (( __bateri_dock )) ||
+    if (( ! __bateri_dock )); then
       printf '\033]8;;bateri://rblock/%s.%s\007' "$__bateri_rshell" "$__bateri_block"
+      (( __bateri_list )) && __bateri_complete_arm
+    fi
   fi
   return $status
 }
@@ -201,6 +217,7 @@ if (( __bateri_dock )); then
   __bateri_prompt() {
     local status=$?
     __bateri_dock_ps1 "bateri://rblock/$__bateri_rshell.$__bateri_block" "$__bateri_rshell.$__bateri_block"
+    (( __bateri_list )) && __bateri_complete_arm
     return $status
   }
   __bateri_hook_prompt_command

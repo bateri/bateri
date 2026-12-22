@@ -3539,8 +3539,10 @@ impl ShellLog {
         // A shell that waits for an answer runs nothing: a mark, or the line's end, says it
         // waits no more, whatever kept it from saying so itself. The prompt's end alone says
         // nothing: zsh draws the prompt again when the terminal's size changes, waiting or not,
-        // and a new prompt starts with its own mark.
+        // and a new prompt starts with its own mark. Nor does an `A` without our identity from a
+        // shell that prints ours: fish 4 prints one of its own whenever it draws the prompt again.
         let over = match &event {
+            ScanEvent::Mark(Mark::PromptStart { id: None, .. }) => !self.ours,
             ScanEvent::Mark(mark) => !matches!(mark, Mark::PromptEnd),
             ScanEvent::RemoteMark(remote) => !matches!(remote.mark, Mark::PromptEnd),
             ScanEvent::Dock(event) | ScanEvent::RemoteDock { event, .. } => {
@@ -12783,6 +12785,10 @@ mod tests {
         assert!(
             !says(&mut log, b"\r\x1b[J\x1b]133;B\x07"),
             "nor is the prompt zsh draws again in a terminal of another size"
+        );
+        assert!(
+            !says(&mut log, b"\x1b]133;A;click_events=1\x07"),
+            "nor the mark fish 4 draws its prompt again with"
         );
         assert!(log.completion.is_some());
         assert!(says(&mut log, &completion("x;1")));

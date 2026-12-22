@@ -44,14 +44,17 @@
 # the bytes already on the way are read by readline as keys; the same is true of the zsh widget.
 __bateri_dock_edit() {
   local status=$? ch= payload= head
-  local -i only_move=0
+  local -i only_move=0 most=64
   [[ ${1-} == move ]] && only_move=1
   local re='^d;([0-9]{1,9});([0-9]{1,9});([0-9]{1,9})$'
   while IFS= read -r -n1 -t 0.5 ch; do
     [[ $ch == $'\a' ]] && break
     payload+=$ch
-    # A real payload is four short numbers: reading without a limit would swallow the line.
-    (( ${#payload} > 64 )) && break
+    # A real payload is four short numbers: reading without a limit would swallow the line. The
+    # other one is an answer to the completion list that came too late (`complete.bash`): it
+    # carries a line of text, and is read to its end to be dropped.
+    [[ $payload == c ]] && most=512
+    (( ${#payload} > most )) && break
   done
   if [[ $ch == $'\a' && $payload =~ $re ]]; then
     local -i start=10#${BASH_REMATCH[1]} end=10#${BASH_REMATCH[2]} len=10#${BASH_REMATCH[3]}

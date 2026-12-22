@@ -13227,20 +13227,20 @@ impl Session {
     /// reply the dock's freshness gate waits for. The others change nothing, and go
     /// the way of the terminal's own replies.
     pub fn answer_completion(&self, id: u32, answer: CompletionAnswer<'_>) -> bool {
-        {
+        let bytes = {
             let mut log = lock(&self.shell);
-            let waits = log
-                .completion
-                .as_ref()
-                .is_some_and(|request| request.asked.id == id);
-            if !waits {
+            let Some(request) = &log.completion else {
+                return false;
+            };
+            if request.asked.id != id {
                 return false;
             }
+            let bytes = answer.bytes(&request.asked);
             if answer.ends() {
                 log.completion = None;
             }
-        }
-        let bytes = answer.bytes(id);
+            bytes
+        };
         if answer.edits() {
             self.send_input(|_| bytes);
         } else {
@@ -19742,7 +19742,7 @@ mod tests {
         assert!(session.answer_completion(asked.id, pick));
         // An answer that comes when nobody waits is not typed into the line, here as with
         // the dock's widget.
-        session.write(&CompletionAnswer::Shown.bytes(asked.id));
+        session.write(&CompletionAnswer::Shown.bytes(&asked));
         session.write(b"; pwd >~/out\r");
         let out = home.join("out");
         wait_until("the line did not run", Duration::from_secs(5), || {

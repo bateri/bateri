@@ -20,11 +20,13 @@
 #                     painted, and what fish prints as the prompt is only the
 #                     contract below. `off` leaves the user's prompt in place
 #                     and adds the marks around it (the `"blocks"` setting).
+#   BATERI_COMPLETE   if `off`, Tab's matches are listed by fish as they always were
+#                     (`[shell] completion_list = false`). Absent: the terminal shows them.
 #   BATERI_BIN, BATERI_SSH_INSTANCE, BATERI_SSH_CWD
 #                     the `ssh` function's inputs, as in the zsh wrapper (the last one is no
 #                     input any more; it is only taken out of the environment).
 #
-# The three of them are ours, so they are taken out of the environment too
+# All of them are ours, so they are taken out of the environment too
 # (children have no use for them).
 
 if set -q BATERI_FISH_DIR
@@ -53,6 +55,8 @@ if test "$BATERI_DOCK" = off
 else
     set -g __bateri_dock 1
 end
+set -g __bateri_list 1
+test "$BATERI_COMPLETE" = off; and set -g __bateri_list 0
 set -e BATERI_DOCK BATERI_COMPLETE
 
 status is-interactive; or return
@@ -97,6 +101,14 @@ if test $__bateri_dock = 1
     else
         set -g __bateri_dock 0
     end
+end
+
+# The completion list (`complete.fish`, one level above this directory, shared with the server's
+# wrapper): Tab's matches, shown by the terminal. It stands without a dock too. Without the file Tab
+# is the user's.
+if test $__bateri_list = 1
+    set -l __bateri_list_file (status dirname)/../complete.fish
+    test -r $__bateri_list_file; and source $__bateri_list_file
 end
 
 # "Has a command run since the last prompt": `D` is printed only after a

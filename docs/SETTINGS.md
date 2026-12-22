@@ -2215,9 +2215,9 @@ does nothing either and the terminal works as it is.
   - a multi-line command with the caret on one of its upper lines shows the
     lines below the caret on the grid, not in the dock; with the caret on the
     last line (the usual case while typing) all of it is in the dock;
-  - the completion list (Tab) and the history pager (Ctrl-R) are drawn by fish
-    on the grid, above the dock; with Ctrl-R the dock holds the line fish is
-    previewing and the `search:` field under it;
+  - the history pager (Ctrl-R) is drawn by fish on the grid, above the dock,
+    and the dock holds the line fish is previewing and the `search:` field
+    under it; with `completion_list = false` Tab's matches are drawn there too;
   - `fish --no-config` reads no `vendor_conf.d`, so it gets no marks and no
     dock — the line you type stays in the grid.
 - **bash** (4.4 or newer) gets the same: the command blocks, the stripe, the
@@ -2245,8 +2245,7 @@ does nothing either and the terminal works as it is.
     a click does nothing there and the keys go to bash as you type them;
   - in vi mode (`set -o vi`) a click in the dock moves the caret in both
     modes, but deleting a selection works only in insert mode;
-  - the completion list (Tab) is drawn by bash on the grid, above the dock;
-    while Ctrl-R searches the history the dock shows bash's own search line
+  - while Ctrl-R searches the history the dock shows bash's own search line
     with its first two characters cut off, and goes back to your line when the
     search ends;
   - Ctrl-C leaves the line you had typed on the grid with `^C` after it, as
@@ -2346,10 +2345,10 @@ your prompt as it is.
 
 #### Completion list
 
-In zsh, when Tab has more than one match, they open in a list at the cursor
-instead of being printed under the line. zsh finds the matches with its own
-completion, as it always did, so what your setup completes is in the list. A
-single match goes straight on the line.
+When Tab has more than one match, they open in a list at the cursor instead of
+being printed under the line. Your shell finds the matches (zsh's completion
+system, fish's completions, bash's `complete` functions), so what your setup
+completes is in the list. A single match goes straight on the line.
 
 | key | what it does |
 |---|---|
@@ -2361,9 +2360,11 @@ single match goes straight on the line.
 | Ctrl-W, Ctrl-U | empties the filter |
 | Ctrl-C | gives the line up, as at the prompt |
 
-A Tab you gave to something else (fzf-tab, a widget of your own) is not taken.
-Where the list cannot open, for example in a pane too small for it, zsh prints
-the matches as before.
+A Tab you gave to something else (fzf-tab, a widget or a `bind` of your own) is
+not taken, and inside tmux, screen or zellij Tab is the shell's. Where the list
+cannot open, for example in a pane too small for it, the shell shows the matches
+as before; so do bash and fish for a pattern (`*.txt`) and for a command that
+goes on over several lines.
 
 #### Listening ports
 

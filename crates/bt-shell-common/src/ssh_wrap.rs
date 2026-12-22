@@ -808,13 +808,14 @@ const MAGIC: &str = "bateri_boot=1";
 /// **verbatim**, the remote zsh body beside them, bash's `ENV` file and fish's
 /// `vendor_conf.d` file, with the dock's functions each of the three shares with
 /// the Mac's own wrapper (`zsh/dock.zsh`, `bash/dock.bash`, `fish/dock.fish`: the
-/// same bytes, not a copy), what hands zsh's completion to the terminal (`zsh/complete.zsh`) and the agents' function each of the three shares too
-/// (`zsh/agents.zsh`, `bash/agents.bash`, `fish/agents.fish`), the agent's command, the files a
+/// same bytes, not a copy), what hands each one's completion to the terminal
+/// (`zsh/complete.zsh`, `bash/complete.bash`, `fish/complete.fish`) and the agents'
+/// function each of the three shares too (`zsh/agents.zsh`, `bash/agents.bash`, `fish/agents.fish`), the agent's command, the files a
 /// program is started through (`start`, `wrap/claude`), and the bootstrap. The hook that
 /// `wrap/claude` reads (`agents/claude.json`) and the skill it hands to the agent
 /// (`agents/claude-plugin/`) are not here: they are the settings' and are written by
 /// [`files_script_of`] ([`Wants`]).
-const REMOTE_FILES: [(&str, &str); 19] = [
+const REMOTE_FILES: [(&str, &str); 21] = [
     (
         "zsh/.zshenv",
         include_str!("../../../assets/shell/zsh/.zshenv"),
@@ -860,6 +861,10 @@ const REMOTE_FILES: [(&str, &str); 19] = [
         include_str!("../../../assets/shell/bash/dock.bash"),
     ),
     (
+        "bash/complete.bash",
+        include_str!("../../../assets/shell/bash/complete.bash"),
+    ),
+    (
         "bash/agents.bash",
         include_str!("../../../assets/shell/bash/agents.bash"),
     ),
@@ -870,6 +875,10 @@ const REMOTE_FILES: [(&str, &str); 19] = [
     (
         "fish/dock.fish",
         include_str!("../../../assets/shell/fish/dock.fish"),
+    ),
+    (
+        "fish/complete.fish",
+        include_str!("../../../assets/shell/fish/complete.fish"),
     ),
     (
         "fish/agents.fish",
@@ -2956,7 +2965,8 @@ mod tests {
         let argv = kablo_argv(Some(&deepest), Some(u32::MAX), NONCE, None);
         assert_eq!(argv[2], boot_in(Some(&deepest)).as_bytes());
         // Every file the server's shells are set up from is embedded, the shared swap is the
-        // local wrapper's own, and so are the dock's functions of the three shells.
+        // local wrapper's own, and so are the dock's and the completion's functions of the
+        // three shells.
         assert!(REMOTE_FILES.iter().all(|(_, content)| !content.is_empty()));
         for (path, local) in [
             (
@@ -2976,8 +2986,16 @@ mod tests {
                 include_str!("../../../assets/shell/bash/dock.bash"),
             ),
             (
+                "bash/complete.bash",
+                include_str!("../../../assets/shell/bash/complete.bash"),
+            ),
+            (
                 "fish/dock.fish",
                 include_str!("../../../assets/shell/fish/dock.fish"),
+            ),
+            (
+                "fish/complete.fish",
+                include_str!("../../../assets/shell/fish/complete.fish"),
             ),
         ] {
             assert!(
@@ -3272,6 +3290,7 @@ mod remote_shells {
     use super::{boot, boot_in, remote_command};
     use crate::child::tests::{
         click_dock, output_without_a_final_newline_stays_on_the_grid, read_dock, screen,
+        tab_is_chosen_from_the_terminals_list,
     };
     use crate::child::{SilentWake, wait_until};
     use crate::settings::TempRoot;
@@ -4528,6 +4547,25 @@ mod remote_shells {
                 continue;
             };
             output_without_a_final_newline_stays_on_the_grid(name, &session);
+            close(&session);
+        }
+    }
+
+    /// Tab's matches on a server come to the terminal's list from each of the three shells, under
+    /// the identity its prompt carries, and the choice goes back to it.
+    #[test]
+    #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+    fn a_server_tab_is_chosen_from_the_terminals_list() {
+        const COMPINIT: &[(&str, &str)] = &[(".zshrc", "autoload -Uz compinit; compinit -u -D\n")];
+        for (name, files) in [
+            ("bash", BASH_THEME),
+            ("zsh", COMPINIT),
+            ("fish", FISH_THEME),
+        ] {
+            let Some((session, _root)) = docked(name, "complete", files, &[]) else {
+                continue;
+            };
+            tab_is_chosen_from_the_terminals_list(name, &session);
             close(&session);
         }
     }

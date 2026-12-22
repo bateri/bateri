@@ -40,6 +40,9 @@ set -g __bateri_dock 1
 if test "$BATERI_DOCK" = off
     set -g __bateri_dock 0
 end
+# Tab's list is the Mac's `[shell] completion_list`, read and left in the same way.
+set -g __bateri_list 1
+test "$BATERI_COMPLETE" = off; and set -g __bateri_list 0
 
 status is-interactive; or exit
 
@@ -103,6 +106,12 @@ if string match -qr '^[0-9]+$' -- "$__bateri_rblock"; and set -q fish_pid
         else
             set -g __bateri_dock 0
         end
+    end
+    # The completion list (`complete.fish`, beside it, shared in the same way). A request carries
+    # the blocks' identity too; it stands without a dock.
+    if test $__bateri_list = 1
+        set -l __bateri_list_file (status dirname)/../complete.fish
+        test -r $__bateri_list_file; and source $__bateri_list_file
     end
 
     function __bateri_end --on-event fish_postexec
