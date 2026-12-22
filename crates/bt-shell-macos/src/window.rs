@@ -99,7 +99,9 @@ use bt_shell_common::full_screen;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+use objc2::{
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityAnnouncementKey,
     NSAccessibilityAnnouncementRequestedNotification, NSAccessibilityNotificationUserInfoKey,
@@ -108,9 +110,9 @@ use objc2_app_kit::{
     NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType, NSColor, NSControlStateValueOff,
     NSControlStateValueOn, NSCursor, NSEvent, NSFloatingWindowLevel, NSFont, NSFontAttributeName,
     NSMenuItem, NSModalResponse, NSModalResponseCancel, NSStringDrawing, NSTitlebarSeparatorStyle,
-    NSToolbar, NSView, NSWindow, NSWindowButton, NSWindowDelegate, NSWindowDidMoveNotification,
-    NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
-    NSWindowTitleVisibility, NSWindowToolbarStyle,
+    NSToolbar, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowButton,
+    NSWindowDelegate, NSWindowDidMoveNotification, NSWindowOcclusionState, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWindowTabbingMode, NSWindowTitleVisibility, NSWindowToolbarStyle,
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
@@ -2391,9 +2393,16 @@ define_class!(
             false
         }
 
-        #[unsafe(method(resetCursorRects))]
-        fn reset_cursor_rects(&self) {
-            self.addCursorRect_cursor(self.bounds(), &edge_cursor());
+        /// The pointer came onto the edge, or AppKit asks again while it is there (every write of
+        /// the window's title): the edge's own tracking area ([`SideEdge::track`]).
+        #[unsafe(method(cursorUpdate:))]
+        fn cursor_update(&self, _event: &NSEvent) {
+            edge_cursor().set();
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.let_go_of_the_cursor();
         }
 
         #[unsafe(method(mouseDown:))]
@@ -2432,6 +2441,10 @@ define_class!(
             {
                 window.layout_changed();
             }
+            // The column stops at its narrowest and its widest, the pointer does not.
+            if !self.under_the_pointer() {
+                self.let_go_of_the_cursor();
+            }
         }
     }
 );
@@ -2446,7 +2459,49 @@ impl SideEdge {
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         this.setHidden(true);
         this.setAccessibilityElement(false);
+        this.track();
         this
+    }
+
+    /// Follows the pointer onto the edge and off it. Not a cursor rect: AppKit builds the window's
+    /// rects again whenever something in it is laid out, and the tab column is each time the
+    /// pointer leaves a tab — which it has just done where it crosses the edge into a terminal. A
+    /// pointer that was off the edge again by then was told to nobody, and kept the resize cursor
+    /// over the terminal until something else changed it. The area is the edge's, whatever is laid
+    /// out around it.
+    fn track(&self) {
+        let options = NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::CursorUpdate
+            | NSTrackingAreaOptions::ActiveInKeyWindow
+            | NSTrackingAreaOptions::InVisibleRect;
+        // SAFETY: `owner` is the view, which owns the area and outlives it; no user info.
+        // `InVisibleRect` follows the view's bounds, so the rect is ignored.
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::ZERO,
+                options,
+                Some(self),
+                None,
+            )
+        };
+        self.addTrackingArea(&area);
+    }
+
+    /// The resize cursor goes with the pointer: the arrow, unless the edge is held or what the
+    /// pointer is over by now has said its own shape (AppKit may tell it first).
+    fn let_go_of_the_cursor(&self) {
+        if self.ivars().grab.get().is_none() && NSCursor::currentCursor() == edge_cursor() {
+            NSCursor::arrowCursor().set();
+        }
+    }
+
+    fn under_the_pointer(&self) -> bool {
+        self.window().is_some_and(|window| {
+            let at = self.convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
+            let bounds = self.bounds();
+            at.x >= 0.0 && at.x < bounds.size.width && at.y >= 0.0 && at.y < bounds.size.height
+        })
     }
 
     /// The window the edge belongs to, found by its `NSWindow`.
@@ -5791,6 +5846,43 @@ impl TerminalWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The side column's edge follows the pointer by a tracking area of its own, onto it and off
+    /// it. By a cursor rect the resize cursor stayed over the terminal: leaving a tab lays the
+    /// column out, which has AppKit build the window's rects again, and a pointer that crossed the
+    /// edge meanwhile was never told to have left it. A source scan, because what it guards needs
+    /// a window server and a pointer.
+    #[test]
+    fn the_side_columns_edge_takes_its_cursor_back_as_the_pointer_leaves_it() {
+        let source = include_str!("window.rs");
+        let start = source
+            .find("#[name = \"BateriSideEdge\"]")
+            .expect("the class is defined here");
+        let edge = &source[start..];
+        let edge = &edge[..edge.find("\n/// The edge's cursor:").expect("its end")];
+        assert!(!edge.contains("addCursorRect"), "no cursor rect");
+        let body = |signature: &str| {
+            let at = edge.find(signature).expect(signature);
+            let indent = signature.len() - signature.trim_start().len();
+            let end = format!("\n{}}}\n", " ".repeat(indent));
+            &edge[at..at + edge[at..].find(&end).expect("its end")]
+        };
+        assert!(body("        fn cursor_update(").contains("edge_cursor().set()"));
+        assert!(body("        fn mouse_exited(").contains("let_go_of_the_cursor()"));
+        assert!(body("        fn mouse_up(").contains("let_go_of_the_cursor()"));
+        // Held, the edge keeps it; and what the pointer is over by now may have said its own.
+        let let_go = body("    fn let_go_of_the_cursor(");
+        assert!(let_go.contains("grab.get().is_none()"), "{let_go}");
+        assert!(
+            let_go.contains("currentCursor() == edge_cursor()"),
+            "{let_go}"
+        );
+        let track = body("    fn track(");
+        for option in ["MouseEnteredAndExited", "CursorUpdate", "InVisibleRect"] {
+            assert!(track.contains(option), "{track}");
+        }
+        assert!(body("    fn new(").contains("this.track();"));
+    }
 
     /// The window's actions reach it as its `NSWindow`'s delegate, after the window itself: an
     /// action the window answers stops there and never comes here — `toggleSidebar:` did, and

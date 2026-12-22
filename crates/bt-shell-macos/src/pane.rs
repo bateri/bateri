@@ -10899,26 +10899,25 @@ impl PageDriveHost for PageHost<'_> {
         if !self.up() || !self.0.view().page_pointer_is_over() {
             return;
         }
-        match cursor {
-            PageCursor::Pointer => NSCursor::pointingHandCursor().set(),
-            PageCursor::Text => NSCursor::IBeamCursor().set(),
+        let shape = match cursor {
+            PageCursor::Pointer => NSCursor::pointingHandCursor(),
+            PageCursor::Text => NSCursor::IBeamCursor(),
             // The room of a field is all the field's to the pointer, and the writing cursor is the
             // field's: over its padding too, where AppKit's own cursor rects (the text's) do not
             // reach and the page says the arrow.
-            PageCursor::Arrow if self.0.pointer_in_a_field_room() => {
-                NSCursor::IBeamCursor().set();
-            }
-            PageCursor::Arrow => NSCursor::arrowCursor().set(),
+            PageCursor::Arrow if self.0.pointer_in_a_field_room() => NSCursor::IBeamCursor(),
+            PageCursor::Arrow => NSCursor::arrowCursor(),
             // Their replacements are macOS 15's; bateri runs on 14.
             #[allow(deprecated)]
-            PageCursor::ResizeHorizontal => NSCursor::resizeLeftRightCursor().set(),
+            PageCursor::ResizeHorizontal => NSCursor::resizeLeftRightCursor(),
             #[allow(deprecated)]
-            PageCursor::ResizeVertical => NSCursor::resizeUpDownCursor().set(),
-            PageCursor::NotAllowed => NSCursor::operationNotAllowedCursor().set(),
-            PageCursor::Grab => NSCursor::openHandCursor().set(),
-            PageCursor::Grabbing => NSCursor::closedHandCursor().set(),
-            PageCursor::Crosshair => NSCursor::crosshairCursor().set(),
-        }
+            PageCursor::ResizeVertical => NSCursor::resizeUpDownCursor(),
+            PageCursor::NotAllowed => NSCursor::operationNotAllowedCursor(),
+            PageCursor::Grab => NSCursor::openHandCursor(),
+            PageCursor::Grabbing => NSCursor::closedHandCursor(),
+            PageCursor::Crosshair => NSCursor::crosshairCursor(),
+        };
+        self.0.view().set_page_shape(shape);
     }
 
     /// Told before the keyboard, so that a field the keyboard goes to holds what it is to edit (and
@@ -13139,10 +13138,28 @@ mod tests {
         // An answer sets the shape only while the pointer is over the page (the drive tells the
         // shape only for an answer to the pointer).
         let shape = body(pane, "    fn cursor(&mut self, cursor: PageCursor) {");
-        let set = shape.find(".set()").expect("a shape is set");
+        let set = shape.find("set_page_shape(").expect("a shape is set");
         let guard = shape.find("page_pointer_is_over()").expect("the guard");
         assert!(guard < set, "{shape}");
         assert!(body(pane, "    fn take_page_down(").contains("forget_page_pointer()"));
+        // AppKit asks again without a move (a write of the window's title), and `NSView`'s answer
+        // is the arrow: the shape the page gave last is said again, and none once the pointer left.
+        // A browser in the page has the same way.
+        let browser = include_str!("native_browser.rs");
+        assert_eq!(browser.matches("cursor_of(").count(), 2);
+        assert_eq!(
+            browser.matches("set_page_shape(input::cursor_of(").count(),
+            2
+        );
+        let at = view
+            .find("        fn cursor_update(")
+            .expect("cursorUpdate:");
+        let again = &view[at..at + view[at..].find("\n        }\n").expect("its end")];
+        assert!(again.contains("page_pointer_is_over()"), "{again}");
+        assert!(again.contains("page_shape"), "{again}");
+        for gone in [left, body(view, "    pub(crate) fn forget_page_pointer(")] {
+            assert!(gone.contains("page_shape.replace(None)"), "{gone}");
+        }
     }
 
     /// A press on a page ends what an input method composes in the editor with the keyboard: the
@@ -13275,7 +13292,7 @@ mod tests {
             .expect("cursor");
         let shape = &pane[at..at + pane[at..].find("\n    }\n").expect("its end")];
         assert!(
-            shape.find("page_pointer_is_over()") < shape.find(".set()"),
+            shape.find("page_pointer_is_over()") < shape.find("set_page_shape("),
             "{shape}"
         );
         // The drive hands the shape of a modifier to `Host::cursor` as it does a reply's: the pane

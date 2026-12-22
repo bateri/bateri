@@ -42,6 +42,8 @@ of every installed copy. A version without a section is not released.
 
 ### Fixed
 
+- **The resize pointer no longer stays with you after you cross the side column's edge.** Going quickly from the tabs into a terminal could leave it on.
+- **The pointer keeps its shape in a program's view.** It turned into an arrow when a tab's title changed, or for a moment as it came off a divider.
 - **A tab keeps its shape while it fills.** Its corners were rounder than the other tabs' during a file transfer.
 - **A program's view keeps its size while a split opens, closes or zooms.** It was stretched or cut off until the motion ended, and its text fields went blank.
 - **A copy made in a program pane can be pasted as many times as you like**, as in Finder. The second paste used to fail with "the terminal refused the file".

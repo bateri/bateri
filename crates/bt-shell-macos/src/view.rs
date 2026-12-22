@@ -804,6 +804,8 @@ pub(crate) struct ViewIvars {
     /// handle of a divider between panes, the tab column) would set the shape over the
     /// cursor rects of the view that is there.
     page_over: Cell<bool>,
+    /// The shape the page, or the browser in it, gave the pointer last, while it is over the page.
+    page_shape: RefCell<Option<Retained<NSCursor>>>,
     /// How many files the drag that is over the view carries: read once, where it entered, for
     /// the page of a view with files to be told at every move.
     drag_count: Cell<usize>,
@@ -1313,6 +1315,22 @@ define_class!(
         fn reset_cursor_rects(&self) {
             self.program_cursor_rect();
             self.hand_cursor_rects();
+        }
+
+        /// AppKit asks for the pointer's shape again, though the pointer did not move: every write
+        /// of the window's title, the window becoming key, a frame that changed. The arrow is
+        /// `NSView`'s answer, so over a page the shape it was given last is said again: a page says
+        /// one only as the pointer moves.
+        #[unsafe(method(cursorUpdate:))]
+        fn cursor_update(&self, event: &NSEvent) {
+            if self.page_pointer_is_over()
+                && let Some(shape) = self.ivars().page_shape.borrow().as_ref()
+            {
+                shape.set();
+                return;
+            }
+            // SAFETY: `NSResponder`'s method, which takes the event and returns nothing.
+            let _: () = unsafe { msg_send![super(self), cursorUpdate: event] };
         }
 
         /// AppKit's call to rebuild the tracking areas — the view's size or
@@ -2994,6 +3012,7 @@ impl BateriView {
         let this = Self::alloc(mtm).set_ivars(ViewIvars {
             session: OnceCell::new(),
             page_over: Cell::new(false),
+            page_shape: RefCell::new(None),
             drag_count: Cell::new(0),
             drag_told: Cell::new(None),
             page_held: Cell::new(0),
@@ -4149,6 +4168,7 @@ impl BateriView {
     /// The pointer is not over the page any more: it is told once, and its answer sets no pointer.
     fn page_pointer_left(&self, pane: &TerminalPane) {
         if self.ivars().page_over.replace(false) {
+            self.ivars().page_shape.replace(None);
             pane.page_input(Input::Leave);
         }
     }
@@ -4157,6 +4177,13 @@ impl BateriView {
     /// pointer's shape.
     pub(crate) fn page_pointer_is_over(&self) -> bool {
         self.ivars().page_over.get()
+    }
+
+    /// Gives the pointer the shape what it is over asked for, the page or a browser in it, and
+    /// keeps it for AppKit to be told again (`cursorUpdate:`).
+    pub(crate) fn set_page_shape(&self, shape: Retained<NSCursor>) {
+        shape.set();
+        self.ivars().page_shape.replace(Some(shape));
     }
 
     /// The text of `range` of the editor of the page with the keyboard, cut to its document, and
@@ -4193,6 +4220,7 @@ impl BateriView {
     /// The page is gone: the pointer is over nothing of it, whatever it was last over.
     pub(crate) fn forget_page_pointer(&self) {
         self.ivars().page_over.set(false);
+        self.ivars().page_shape.replace(None);
         self.ivars().page_held.set(0);
         self.ivars().page_carrying.set(false);
     }

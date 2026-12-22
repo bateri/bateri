@@ -543,7 +543,7 @@ impl PageBrowsers {
             Effect::Cursor(id, cursor) => {
                 self.shape.set(cursor);
                 if self.over.get() == Some(id) {
-                    input::cursor_of(cursor).set();
+                    pane.view().set_page_shape(input::cursor_of(cursor));
                 }
                 false
             }
@@ -699,7 +699,8 @@ impl PageBrowsers {
                 match self.room_at(pane, at) {
                     Some((id, (x, y))) => {
                         if self.over.replace(Some(id)) != Some(id) {
-                            input::cursor_of(self.shape.get()).set();
+                            pane.view()
+                                .set_page_shape(input::cursor_of(self.shape.get()));
                         }
                         self.send(id, |browser| {
                             mouse(browser, MouseKind::Move, x, y, Button::Left, 0, mods)
