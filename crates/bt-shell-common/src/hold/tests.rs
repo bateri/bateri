@@ -251,13 +251,14 @@ fn pipe() -> (OwnedFd, OwnedFd) {
 /// What is written to a descriptor, collected by a thread.
 struct Capture {
     bytes: Arc<Mutex<Vec<u8>>>,
+    reader: JoinHandle<()>,
 }
 
 impl Capture {
     fn of(read: OwnedFd) -> Capture {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&bytes);
-        std::thread::spawn(move || {
+        let reader = std::thread::spawn(move || {
             let mut file = File::from(read);
             let mut buffer = [0u8; 65536];
             while let Ok(n) = file.read(&mut buffer) {
@@ -267,11 +268,17 @@ impl Capture {
                 sink.lock().expect("lock").extend_from_slice(&buffer[..n]);
             }
         });
-        Capture { bytes }
+        Capture { bytes, reader }
     }
 
     fn bytes(&self) -> Vec<u8> {
         self.bytes.lock().expect("lock").clone()
+    }
+
+    /// Waits until the last writer is gone and all it wrote is in [`Capture::bytes`]: a program
+    /// that has ended may have said something that is still in the pipe.
+    fn whole(&self) {
+        until("the last of what was written", || self.reader.is_finished());
     }
 }
 
@@ -332,12 +339,16 @@ fn run_on_pipes_closing(socket: &Path, target: Target, first: bool, close_at_end
 }
 
 impl Running {
+    /// How it ended, with all it wrote in `shown`.
     fn outcome(&mut self) -> Outcome {
-        self.handle
+        let outcome = self
+            .handle
             .take()
             .expect("running")
             .join()
-            .expect("the pipe did not panic")
+            .expect("the pipe did not panic");
+        self.shown.whole();
+        outcome
     }
 }
 
@@ -1277,6 +1288,7 @@ fn the_process_of_a_pane_that_is_one_terminals_runs_neither_ssh_nor_the_shell() 
         .expect("Enter");
     let status = child.0.take().expect("the child").wait().expect("ended");
     assert_eq!(status.code(), Some(EXIT_REFUSED));
+    shown.whole();
     let text = text();
     assert!(!text.contains("-p 22 rasp"), "no ssh ran: {text:?}");
     assert!(!text.contains("started"), "no shell ran: {text:?}");

@@ -791,13 +791,16 @@ fn pipe() -> (OwnedFd, OwnedFd) {
     }
 }
 
-pub(crate) struct Capture(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Capture {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    reader: JoinHandle<()>,
+}
 
 impl Capture {
     fn of(read: OwnedFd) -> Capture {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&bytes);
-        thread::spawn(move || {
+        let reader = thread::spawn(move || {
             let mut file = File::from(read);
             let mut buffer = [0u8; 65536];
             while let Ok(n) = file.read(&mut buffer) {
@@ -807,11 +810,17 @@ impl Capture {
                 sink.lock().expect("lock").extend_from_slice(&buffer[..n]);
             }
         });
-        Capture(bytes)
+        Capture { bytes, reader }
     }
 
     pub(crate) fn bytes(&self) -> Vec<u8> {
-        self.0.lock().expect("lock").clone()
+        self.bytes.lock().expect("lock").clone()
+    }
+
+    /// Waits until the last writer is gone and all it wrote is in [`Capture::bytes`]: a program
+    /// that has ended may have said something that is still in the pipe.
+    pub(crate) fn whole(&self) {
+        until("the last of what was written", || self.reader.is_finished());
     }
 }
 
@@ -868,15 +877,19 @@ impl Holder {
         )
     }
 
+    /// How it ended, with all it wrote in `shown`.
     pub(crate) fn outcome(&mut self) -> Outcome {
         until("the holder ends", || {
             self.handle.as_ref().is_some_and(JoinHandle::is_finished)
         });
-        self.handle
+        let outcome = self
+            .handle
             .take()
             .expect("running")
             .join()
-            .expect("the pipe did not panic")
+            .expect("the pipe did not panic");
+        self.shown.whole();
+        outcome
     }
 }
 
@@ -4920,15 +4933,17 @@ fn bringing_a_taken_terminal_back_attaches_taking_and_writes_the_ledger_again() 
     until("the ledger names it again", || {
         ledger.keeps(ACCOUNT, &terminal)
     });
-    let attaches = rig.world.bridge().attaches(&terminal);
-    let (_, view) = attaches.last().expect("an attach");
-    let view = view.expect("a view");
-    assert!(view.take, "taking it back");
-    assert!(view.name.is_some(), "under this Mac's name");
-    assert_eq!(
-        rig.world.links().last(),
-        Some(&(pane.clone(), PaneLink::Live))
-    );
+    // The pane is live from the asking on; the server hears of it a moment later, and so does
+    // the application.
+    let last_view = || {
+        let attaches = rig.world.bridge().attaches(&terminal);
+        attaches.last().and_then(|(_, view)| *view).expect("a view")
+    };
+    until("taking it back", || last_view().take);
+    assert!(last_view().name.is_some(), "under this Mac's name");
+    until("the application told", || {
+        rig.world.links().last() == Some(&(pane.clone(), PaneLink::Live))
+    });
 }
 
 /// A terminal moved here from another Mac: said before the pane opens, the pane's first attach
@@ -5857,7 +5872,13 @@ impl Pane {
         let mut read = Vec::new();
         let mut chunk = [0u8; 4096];
         while !read.windows(bytes.len()).any(|window| window == bytes) {
-            let n = self.master.read(&mut chunk).expect("the terminal's bytes");
+            let n = self.master.read(&mut chunk).unwrap_or_else(|error| {
+                panic!(
+                    "waiting for {:?}, read {:?}: {error}",
+                    String::from_utf8_lossy(bytes),
+                    String::from_utf8_lossy(&read)
+                )
+            });
             assert_ne!(n, 0, "the stream ended: {read:?}");
             read.extend_from_slice(&chunk[..n]);
         }
@@ -7993,6 +8014,8 @@ fn a_shown_terminal_that_cannot_be_started_again_leaves_the_pane_a_new_shell() {
             .is_some_and(|terminal| terminal != first)
     });
     let second = ledger.local_terminal_of(&pane).expect("a terminal");
+    // The ledger names it before the server is asked for it.
+    until("the server has it", || world.bridge().has(&second));
     world.bridge().write(&second, b"back\r\n");
     mac.reads(b"back\r\n");
     mac.master.write_all(b"ls\r").expect("typed");

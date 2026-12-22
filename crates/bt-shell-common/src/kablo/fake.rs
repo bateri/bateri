@@ -469,9 +469,10 @@ impl Bridge {
     /// The program writes: kept in the journal and, if a client is attached,
     /// sent to it.
     pub fn write(&mut self, id: &SessionId, bytes: &[u8]) {
-        let Some(session) = self.sessions.get_mut(id) else {
-            return;
-        };
+        let session = self
+            .sessions
+            .get_mut(id)
+            .expect("a program writes in a terminal the server has: wait for it (`Bridge::has`)");
         let at = session.end();
         session.journal.extend_from_slice(bytes);
         if session.attached && session.sent == at {
