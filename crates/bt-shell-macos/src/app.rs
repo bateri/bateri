@@ -615,7 +615,10 @@ fn restored_launch(pane: &SavedPane, keeps: impl Fn(&SavedKept) -> bool) -> Laun
         None => (None, ready(), None),
     };
     Launch {
-        working_directory: pane.dir.clone(),
+        // A pane made for a terminal no saved pane showed knows no directory: a shell that
+        // takes the terminal's place starts at home, as any new one, and not where the app was
+        // started from (`/`, from the Dock).
+        working_directory: pane.dir.clone().or_else(child::working_directory),
         initial_input,
         uuid: Some(pane.uuid.clone()),
         replay,
@@ -9613,6 +9616,13 @@ mod tests {
             ..pane
         };
         assert_eq!(restored_launch(&local, nothing_kept).initial_input, None);
+        // One that knows no directory (made for a terminal no saved pane showed) starts at home,
+        // not where the app was started from.
+        let nowhere = SavedPane { dir: None, ..local };
+        assert_eq!(
+            restored_launch(&nowhere, nothing_kept).working_directory,
+            child::working_directory()
+        );
     }
 
     fn kept_pane() -> SavedPane {

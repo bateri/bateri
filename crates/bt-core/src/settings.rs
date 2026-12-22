@@ -1453,47 +1453,69 @@ impl Default for RemoteStatsSettings {
 /// user would think the line they wrote does something; deleting would be wrong
 /// too, because we don't touch the file. The diagnostic is between the two: the
 /// line stays in place and the subtitle says where to look.
-const RETIRED: &[(&str, &str, &str)] = &[
-    (
-        "shell",
-        "prompt",
+const RETIRED: &[Retired] = &[
+    Retired {
+        section: "shell",
+        key: "prompt",
         // `[shell] prompt` as a separate key produced two prompts on
         // screen; the choice moved to `integration`'s third value.
-        "`shell.prompt` is no longer read; use `shell.integration = \"blocks\"` \
-         to keep your own prompt",
-    ),
-    (
-        "terminal",
-        "restore_windows",
-        "`terminal.restore_windows` is no longer read; windows always come back with their \
-         scrollback",
-    ),
-    (
-        "terminal",
-        "keep_running",
-        "`terminal.keep_running` is no longer read; programs keep running after quitting, and \
-         Quit and End Programs ends them",
-    ),
+        message: "`shell.prompt` is no longer read; use `shell.integration = \"blocks\"` \
+                  to keep your own prompt",
+        settled: &[],
+    },
+    Retired {
+        section: "terminal",
+        key: "restore_windows",
+        message: "`terminal.restore_windows` is no longer read; windows always come back with \
+                  their scrollback, which is kept on disk",
+        settled: &["all"],
+    },
+    Retired {
+        section: "terminal",
+        key: "keep_running",
+        message: "`terminal.keep_running` is no longer read; programs keep running after \
+                  quitting, and Quit and End Programs ends them",
+        // The template wrote "crash" in every file: having it says nothing of what was wanted.
+        settled: &["crash", "quit"],
+    },
 ];
 
-/// Retired keys of `section`: the value isn't read, its presence is reported.
+/// A key that is no longer read. The line stays in the file.
+struct Retired {
+    section: &'static str,
+    key: &'static str,
+    message: &'static str,
+    /// The values nothing is said of: whoever has one of them gets what it asked for, or
+    /// never chose it.
+    settled: &'static [&'static str],
+}
+
+/// Retired keys of `section`: the value isn't acted on, its presence is reported when it asked
+/// for something else than what happens now.
 fn report_retired(
     text: &str,
     section: &str,
     table: &dyn toml_edit::TableLike,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    for (of, key, message) in RETIRED {
-        if *of != section {
+    for retired in RETIRED {
+        if retired.section != section {
             continue;
         }
-        if let Some(item) = table.get(key) {
-            diagnostics.push(Diagnostic {
-                key: None,
-                line: item.span().and_then(|span| line_of(text, span.start)),
-                message: (*message).to_owned(),
-            });
+        let Some(item) = table.get(retired.key) else {
+            continue;
+        };
+        if item
+            .as_str()
+            .is_some_and(|value| retired.settled.contains(&value))
+        {
+            continue;
         }
+        diagnostics.push(Diagnostic {
+            key: None,
+            line: item.span().and_then(|span| line_of(text, span.start)),
+            message: retired.message.to_owned(),
+        });
     }
 }
 
@@ -6805,9 +6827,30 @@ found 1.5; using 0.1"
     /// A file written before the two keys went keeps its lines: they are not read, each is
     /// reported under the title, and `bateri config` does not know them.
     #[test]
+    fn a_retired_key_that_asked_for_what_happens_now_is_not_reported() {
+        // The template wrote the first pair in every file: a warning nobody can act on
+        // would stand under the title for good.
+        for (restore, keep) in [("all", "crash"), ("all", "quit")] {
+            let text =
+                format!("[terminal]\nrestore_windows = \"{restore}\"\nkeep_running = \"{keep}\"\n");
+            let parsed = Settings::parse(&text).expect("parseable text");
+            assert_eq!(parsed.diagnostics, [], "{text}");
+        }
+        for (key, value) in [
+            ("restore_windows", "layout"),
+            ("restore_windows", "off"),
+            ("keep_running", "update"),
+        ] {
+            let parsed = Settings::parse(&format!("[terminal]\n{key} = \"{value}\"\n"))
+                .expect("parseable text");
+            assert_eq!(parsed.diagnostics.len(), 1, "{key} = {value}");
+        }
+    }
+
+    #[test]
     fn the_retired_reopening_keys_are_reported_and_left_alone() {
         let text =
-            "[terminal]\nscrollback = 42\nrestore_windows = \"off\"\nkeep_running = \"quit\"\n";
+            "[terminal]\nscrollback = 42\nrestore_windows = \"off\"\nkeep_running = \"update\"\n";
         let parsed = Settings::parse(text).expect("parseable text");
         assert_eq!(
             parsed.settings,
@@ -6837,7 +6880,7 @@ found 1.5; using 0.1"
         let written = Settings::with_edit(text, &SettingsEdit::ConfirmClose(ConfirmClose::Never))
             .expect("editable text");
         assert!(written.contains("restore_windows = \"off\""), "{written}");
-        assert!(written.contains("keep_running = \"quit\""), "{written}");
+        assert!(written.contains("keep_running = \"update\""), "{written}");
     }
 
     #[test]

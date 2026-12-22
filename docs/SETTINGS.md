@@ -1264,7 +1264,8 @@ same processes again with their screens. Nothing is asked.
   the quit asks about it.
 
 The files that had `restore_windows` or `keep_running` keep their lines; bateri
-no longer reads them and says so under the title.
+no longer reads them, and says so under the title when a line asked for
+something else (`"layout"`, `"off"`, `"update"`).
 
 The section can also be written inline: `terminal = { scrollback = 5000 }`.
 `[[terminal]]` (an array of sections) does not count as a section and gives a
