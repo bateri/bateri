@@ -1077,8 +1077,15 @@ fn cut_word(
             return styled(&letters, marks, letters.len(), &ink.plain, &ink.marked);
         };
         let out = styled(&letters[..lead], marks, lead, &ink.plain, &ink.marked);
+        // The filter's letters are in the part cut out: the ellipsis carries their color, or
+        // nothing would say why the row is here.
+        let sign = if marks.iter().any(|mark| (lead..tail).contains(mark)) {
+            &ink.marked
+        } else {
+            &ink.dim
+        };
         // SAFETY: the attributes are `NSColor`/`NSFont` under AppKit's two keys.
-        let gap = unsafe { NSAttributedString::new_with_attributes(ns_string!("…"), &ink.dim) };
+        let gap = unsafe { NSAttributedString::new_with_attributes(ns_string!("…"), sign) };
         out.appendAttributedString(&gap);
         let rest: Vec<usize> = marks
             .iter()
@@ -1359,6 +1366,8 @@ impl TerminalPane {
 mod tests {
     use super::*;
 
+    use objc2_app_kit::NSForegroundColorAttributeName;
+
     const KINDS: [CompletionKind; 13] = [
         CompletionKind::Folder,
         CompletionKind::File,
@@ -1435,6 +1444,32 @@ mod tests {
         assert!(wide.string().to_string().contains('…'));
         let whole = cut_word("README.md", &[], room, cell, &ink);
         assert_eq!(whole.string().to_string(), "README.md");
+    }
+
+    #[test]
+    fn letters_found_in_the_part_cut_out_color_the_ellipsis() {
+        let font = NSFont::monospacedSystemFontOfSize_weight(rules::WORD_SIZE, 0.0);
+        let ink = RowInk {
+            marked: attributes(&font, Tint::of(0xff_0000, 1.0)),
+            ..ink(&font)
+        };
+        let cell = text_width("0", &ink.plain);
+        let long = "feat/checkout-address-autocomplete-for-guests";
+        // SAFETY: AppKit's constant key.
+        let color = unsafe { NSForegroundColorAttributeName };
+        let marked = ink.marked.objectForKey(color).unwrap();
+        let ellipsis_is_marked = |marks: &[usize]| {
+            let cut = cut_word(long, marks, 20.0 * cell, cell, &ink);
+            let said = cut.string().to_string();
+            let at = said.chars().position(|letter| letter == '…').unwrap();
+            // SAFETY: `at` is inside the text, and no range is asked for.
+            let drawn =
+                unsafe { cut.attribute_atIndex_effectiveRange(color, at, std::ptr::null_mut()) };
+            drawn.is_some_and(|drawn| std::ptr::eq(&*drawn, &*marked))
+        };
+        assert!(ellipsis_is_marked(&[14, 15, 16]), "`add` is cut out");
+        assert!(!ellipsis_is_marked(&[0, 1]), "found in the part that shows");
+        assert!(!ellipsis_is_marked(&[]));
     }
 
     #[test]
