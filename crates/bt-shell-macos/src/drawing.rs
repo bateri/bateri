@@ -163,7 +163,7 @@ pub(crate) fn rounded(rect: NSRect, radius: f64, fill: Tint, line: Option<Tint>)
 /// `shaped`.
 pub(crate) type Corners = fn(NSRect, f64) -> Retained<NSBezierPath>;
 
-fn round_corners(rect: NSRect, radius: f64) -> Retained<NSBezierPath> {
+pub(crate) fn round_corners(rect: NSRect, radius: f64) -> Retained<NSBezierPath> {
     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius)
 }
 

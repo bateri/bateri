@@ -39,6 +39,7 @@ use objc2_foundation::{
     NSRect, NSSize, NSString,
 };
 
+use crate::drawing::round_corners;
 use crate::search_bar::{srgb, surface_colors};
 use crate::tabs::Finish;
 use crate::tint::Tint;
@@ -113,7 +114,7 @@ impl UploadCard {
         surface.setHidden(true);
 
         // The fill's corner is the card's less its line (1 pt): the two are concentric.
-        let fill = TransferFill::new(mtm, RADIUS - 1.0, true);
+        let fill = TransferFill::new(mtm, round_corners, RADIUS - 1.0, true);
         let label = NSTextField::labelWithString(&NSString::new(), mtm);
         label.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
         label.setUsesSingleLineMode(true);

@@ -15,12 +15,13 @@ use objc2::runtime::AnyObject;
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
 };
-use objc2_app_kit::{NSAccessibility, NSGradient, NSView};
+use objc2_app_kit::{NSAccessibility, NSColor, NSGradient, NSView};
 use objc2_foundation::{NSArray, NSNumber, NSObjectProtocol, NSPoint, NSRect, NSSize, ns_string};
 use objc2_quartz_core::{
     CAKeyframeAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CATransaction,
 };
 
+use crate::drawing::Corners;
 use crate::tabs::{self, Ending, Finish};
 use crate::tint::{Tint, paint_in};
 
@@ -71,7 +72,9 @@ enum Filling {
 }
 
 pub(crate) struct FillIvars {
-    /// The corner the fill takes: its holder's, the chip's or the card's it lies in.
+    /// What draws the outline of the face the fill lies in, the chip's or the card's, and the
+    /// radius of its corners: the fill is cut to that same outline.
+    corners: Corners,
     radius: f64,
     /// The fill's leading edge is rounded at [`Self::radius`] too (the upload card's,
     /// [`crate::upload_card`]); a chip's is straight, so the way still to go meets it.
@@ -79,6 +82,10 @@ pub(crate) struct FillIvars {
     state: Cell<Filling>,
     /// Holds the two layers; its opacity carries the end's rest and fade.
     holder: Retained<CALayer>,
+    /// The holder's mask: the face's outline, filled.
+    outline: Retained<CALayer>,
+    /// The size and the screen's scale the outline was last painted for.
+    outlined: Cell<Option<(NSSize, f64)>>,
     /// The way still to go, right of the fill, up to the chip's right edge.
     track: Retained<CALayer>,
     /// The filled part, from the chip's left edge: the accent from [`FILL_TAIL`] to [`FILL_HEAD`].
@@ -121,8 +128,14 @@ define_class!(
 /// arrive ([`Self::follow`]). The pictures the layers hold are painted when their colours
 /// change — layers carry no colour of their own (the module's note on drawing).
 impl TransferFill {
-    /// A fill in a shape whose corner is `radius`; `round_head`: its leading edge is rounded too.
-    pub(crate) fn new(mtm: MainThreadMarker, radius: f64, round_head: bool) -> Retained<Self> {
+    /// A fill in a face whose outline `corners` draws at `radius`; `round_head`: its leading edge
+    /// is rounded too.
+    pub(crate) fn new(
+        mtm: MainThreadMarker,
+        corners: Corners,
+        radius: f64,
+        round_head: bool,
+    ) -> Retained<Self> {
         let holder = CALayer::new();
         let track = CALayer::new();
         let fill = CALayer::new();
@@ -134,11 +147,17 @@ impl TransferFill {
         track.setAnchorPoint(NSPoint::new(1.0, 0.5));
         holder.addSublayer(&track);
         holder.addSublayer(&fill);
+        let outline = CALayer::new();
+        // SAFETY: a mask is any layer; this one is the holder's alone and lives as long as it.
+        unsafe { holder.setMask(Some(&outline)) };
         let this = Self::alloc(mtm).set_ivars(FillIvars {
+            corners,
             radius,
             round_head,
             state: Cell::new(Filling::Idle),
             holder,
+            outline,
+            outlined: Cell::new(None),
             track,
             fill,
             size: Cell::new(NSSize::ZERO),
@@ -154,15 +173,12 @@ impl TransferFill {
         this
     }
 
-    /// Hangs the holder in the view's backing layer, rounded to the chip's corner so the fill
-    /// takes the chip's shape, if it is not there: AppKit makes that layer itself and may make
-    /// it anew (as for the [`Glyph`]'s).
+    /// Hangs the holder in the view's backing layer, if it is not there: AppKit makes that layer
+    /// itself and may make it anew (as for the [`Glyph`]'s).
     fn hang(&self) {
         let Some(layer) = self.layer() else {
             return;
         };
-        layer.setCornerRadius(self.ivars().radius);
-        layer.setMasksToBounds(true);
         let holder = &self.ivars().holder;
         if holder.superlayer().is_none() {
             layer.addSublayer(holder);
@@ -238,6 +254,26 @@ impl TransferFill {
         CATransaction::commit();
     }
 
+    /// Cuts the fill to the outline of the face it lies in, at `scale`; painted again only when the
+    /// size or the scale changed. A layer's own corner is a circle's, which a tab's is not: with it
+    /// the fill's ends stand rounder than the face beside them.
+    fn cut(&self, scale: f64) {
+        let iv = self.ivars();
+        let size = iv.size.get();
+        if iv.outlined.replace(Some((size, scale))) == Some((size, scale)) {
+            return;
+        }
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        iv.outline.setFrame(NSRect::new(NSPoint::ZERO, size));
+        CATransaction::commit();
+        let (corners, radius) = (iv.corners, iv.radius);
+        paint_in(&iv.outline, size, scale, move |rect| {
+            NSColor::blackColor().setFill();
+            corners(rect, radius).fill();
+        });
+    }
+
     /// The pictures of the fill and of the way still to go, in the palette's colours
     /// (`failed`: the error's) and at the scale of the screen the chip is on; painted again only
     /// when one of them changed.
@@ -246,6 +282,7 @@ impl TransferFill {
         let scale = self
             .window()
             .map_or(2.0, |window| window.backingScaleFactor());
+        self.cut(scale);
         let (tail, head) = inks.ends(failed);
         let key = (tail, head, inks.way, scale);
         if iv.inked.replace(Some(key)) == Some(key) {

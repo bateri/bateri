@@ -3299,7 +3299,7 @@ impl Chip {
         let hover = ChipFace::new(mtm, Face::Hovered);
         let pick = ChipFace::new(mtm, Face::Picked);
         let face = ChipFace::new(mtm, Face::Selected);
-        let fill_view = TransferFill::new(mtm, ROW_RADIUS, false);
+        let fill_view = TransferFill::new(mtm, shaped, ROW_RADIUS, false);
         let glyph = Glyph::new(mtm);
         let title = tab_title::Title::new(mtm, NSTextAlignment::Center);
         let hint = label(mtm);
