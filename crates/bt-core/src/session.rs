@@ -28453,7 +28453,8 @@ e\\314\\201.'; sleep 5";
             activity.program,
             Some(ProgramActivity {
                 working: None,
-                blocked: false
+                blocked: false,
+                progress: None,
             }),
             "a program that said `done` and runs on is there, not working"
         );
@@ -28490,7 +28491,8 @@ e\\314\\201.'; sleep 5";
             activity.program,
             Some(ProgramActivity {
                 working: None,
-                blocked: false
+                blocked: false,
+                progress: None,
             }),
             "the program that said done is there and not working"
         );

@@ -4055,18 +4055,13 @@ impl Seen {
                     left: None,
                 }
             },
-            fill: label.upload.map(|upload| upload.fraction),
+            fill: label.fill(),
             glowing,
             reduce: self.reduce,
             hint: self
                 .hints
                 .and_then(|mods| tabs::shortcut_hint(index, self.count, mods)),
-            spoken: tabs::spoken(
-                &label.title,
-                label.indicator,
-                label.upload.map(|upload| upload.percent),
-                label.mark,
-            ),
+            spoken: tabs::spoken(&label.title, label.indicator, label.percent(), label.mark),
             selected,
             hovered,
             picked,
@@ -5465,11 +5460,29 @@ pub(crate) struct Label {
     pub(crate) running: Option<Duration>,
     /// A transfer flowing in it (`TerminalTab::upload`).
     pub(crate) upload: Option<Upload>,
+    /// How far the work of a program in it is, in percent (`TerminalTab::work`).
+    pub(crate) work: Option<u8>,
     /// Its focused pane's marked host (`TerminalTab::host_mark`).
     pub(crate) mark: HostMark,
     /// In the side column's Activity, its panes whose programs report themselves, in tree order
     /// (`TerminalTab::agents`); empty elsewhere.
     pub(crate) agents: Vec<AgentLine>,
+}
+
+impl Label {
+    /// How far the tab's ground is filled, `0..=1`: by a transfer of bateri's own, else by what a
+    /// program in it says of its work. One sign for both: how much of what goes on is over.
+    fn fill(&self) -> Option<f64> {
+        self.upload
+            .map(|upload| upload.fraction)
+            .or_else(|| self.work.map(|percent| f64::from(percent) / 100.0))
+    }
+
+    /// The percentage said beside its indicator (`tabs::percent_of`).
+    fn percent(&self) -> Option<u8> {
+        let upload = self.upload.map(|upload| upload.percent);
+        tabs::percent_of(self.indicator, upload, self.work)
+    }
 }
 
 /// What the side column adds to what the bar shows ([`TabBar::show`]).
@@ -6269,6 +6282,7 @@ impl TabBar {
                         label.indicator,
                         label.running.is_some(),
                         label.upload,
+                        label.work,
                         label.mark,
                     )
                 })
@@ -6601,7 +6615,7 @@ impl TabBar {
             if now.duration_since(told) > END_WAIT {
                 continue;
             }
-            if shown.tabs[index].upload.is_some() {
+            if shown.tabs[index].fill().is_some() {
                 waiting.push((tab, finish, told));
                 continue;
             }
@@ -6619,7 +6633,7 @@ impl TabBar {
         let glowing: Vec<bool> = chips
             .iter()
             .zip(&shown.tabs)
-            .map(|(chip, label)| !single && (label.upload.is_some() || chip.fill_lit(now)))
+            .map(|(chip, label)| !single && (label.fill().is_some() || chip.fill_lit(now)))
             .collect();
         // The fill is lit by the layout's places, which are the gap's too.
         let seats: Vec<bool> = {
@@ -8797,9 +8811,9 @@ mod tests {
         BADGE_DOT, BADGE_HALO, BADGE_SIDE, Badge, CARD_BESIDE, CARD_EDGE, CARD_PAD_X, CARD_RISE,
         CARD_SCALE, CARD_SLIDE, CHIP_ABOVE, CHIP_HEIGHT, DISCS, Emblem, GLYPH_OVERHANG, GlyphLook,
         HOLLOW_ROOM, IconStyle, Label, Motion, Palette, Picks, ROW_LEFT, ROW_RADIUS, Spin,
-        TILE_BADGE_INSET, TILE_ROOM, Tint, TitleAction, badge_centre, card_arrival, card_beside,
-        card_x, contains, content_line, counted, disc_side, glyph_slot, inks, kept_picks,
-        line_span, pick_click, single_label, spin_of, title_double_click,
+        TILE_BADGE_INSET, TILE_ROOM, Tint, TitleAction, Upload, badge_centre, card_arrival,
+        card_beside, card_x, contains, content_line, counted, disc_side, glyph_slot, inks,
+        kept_picks, line_span, pick_click, single_label, spin_of, title_double_click,
     };
     use super::{MAP_SCRIM_NAME_ONLY, TileShot, paint_tile};
     use super::{MARK_TILED, TILE_ROUND, draw_program_face, face};
@@ -9542,9 +9556,40 @@ mod tests {
             },
             running: None,
             upload: None,
+            work: None,
             mark: bt_core::HostMark::None,
             agents: Vec::new(),
         }
+    }
+
+    /// A tab's ground fills with a transfer of bateri's own, else with what a program in it says of
+    /// its work; the number said beside the title is the one its indicator is of.
+    #[test]
+    fn a_tab_fills_with_a_transfer_else_with_a_programs_work() {
+        let upload = Upload {
+            down: false,
+            percent: 7,
+            fraction: 0.07,
+        };
+        let quiet = row(1);
+        assert_eq!((quiet.fill(), quiet.percent()), (None, None));
+        let works = Label {
+            work: Some(42),
+            indicator: Some(Indicator::Running),
+            ..row(1)
+        };
+        assert_eq!((works.fill(), works.percent()), (Some(0.42), Some(42)));
+        let both = Label {
+            upload: Some(upload),
+            ..works
+        };
+        assert_eq!((both.fill(), both.percent()), (Some(0.07), Some(42)));
+        let sends = Label {
+            upload: Some(upload),
+            indicator: Some(Indicator::Uploading),
+            ..row(1)
+        };
+        assert_eq!((sends.fill(), sends.percent()), (Some(0.07), Some(7)));
     }
 
     /// The picks live with the tab on screen they were made from: another tab on screen, a mode

@@ -2245,6 +2245,14 @@ impl TerminalTab {
         })
     }
 
+    /// How far the work of a program in the tab is, in percent, when the program says it
+    /// (`bt_core::ProgramActivity::progress`): the focused pane's, else that of the pane furthest
+    /// behind. The chip fills its ground by it as it does for a transfer.
+    pub(crate) fn work(&self) -> Option<u8> {
+        pane_work(&self.focused_pane())
+            .or_else(|| self.panes().iter().filter_map(|pane| pane_work(pane)).min())
+    }
+
     /// The focused pane's marked host, for the chip's top line and the
     /// card; `HostMark::None` locally and for an unmarked host
     /// (`Session::remote_mark`, the dock's mapping).
@@ -2257,13 +2265,20 @@ impl TerminalTab {
     /// selected marks it ([`Unseen::observe`]), and the bar draws the tab's
     /// indicator again. The selection is the window's
     /// (`TerminalWindow::is_selected`) — a selected tab in a window behind
-    /// another gets no mark.
+    /// another gets no mark. An end is told to the bar as a transfer's is,
+    /// selected or not: a ground that filled with the work ([`Self::work`])
+    /// plays it out, and one that did not has nothing to play. While a
+    /// transfer fills it, the end that counts is the transfer's.
     pub(crate) fn activity_changed(&self) {
         let Some(window) = self.window() else {
             return;
         };
-        self.observe_ends(window.is_selected(self.id()));
-        window.refresh_bar();
+        match self.observe_ends(window.is_selected(self.id())) {
+            Some(finish) if self.upload().is_none() => {
+                window.transfer_ended(self.id(), finish);
+            }
+            _ => window.refresh_bar(),
+        }
     }
 
     /// A transfer queue of pane `pane` ended ([`PaneHost::upload_ended`]): what ended while the
@@ -2342,7 +2357,8 @@ impl TerminalTab {
     /// Reads every pane's ended-command counts against the ones last seen,
     /// marks what ended unseen and keeps the new counts — a closed pane's
     /// entry goes with it.
-    fn observe_ends(&self, selected: bool) {
+    fn observe_ends(&self, selected: bool) -> Option<Finish> {
+        let mut finish = None;
         let mut unseen = self.ivars().unseen.get();
         let mut tallies = self.ivars().tallies.borrow_mut();
         let mut ends = self.ivars().ends.borrow_mut();
@@ -2367,6 +2383,9 @@ impl TerminalTab {
                 pane.ended_kind()
             };
             unseen.observe(seen, now, selected, ended);
+            if finish != Some(Finish::Failed) {
+                finish = now.since(seen).or(finish);
+            }
             let mut mine = ends
                 .iter()
                 .find(|(id, _)| *id == pane.id())
@@ -2378,6 +2397,7 @@ impl TerminalTab {
         *tallies = next;
         *ends = next_ends;
         self.ivars().unseen.set(unseen);
+        finish
     }
 
     /// What the tab's summary card tells, from the focused pane: its title,
@@ -2661,6 +2681,11 @@ impl TerminalTab {
                         .unwrap_or_default(),
                     indicator,
                     exit,
+                    percent: tabs::percent_of(
+                        indicator,
+                        pane.upload_title_prefix().map(|(_, percent)| percent),
+                        pane_work(pane),
+                    ),
                     focused: id == focused,
                     host: pane
                         .session()
@@ -2906,6 +2931,12 @@ fn pane_running(pane: &TerminalPane) -> Option<Duration> {
         activity.program,
         session.on_alternate_screen(),
     )
+}
+
+/// How far the work of the program in `pane` is, in percent, when it says so. A leaf lock
+/// (`Session::activity`).
+fn pane_work(pane: &TerminalPane) -> Option<u8> {
+    pane.session()?.activity().program?.progress
 }
 
 /// A program in `pane` reported itself blocked on the user (`OSC 7501`: a permission, a

@@ -1046,6 +1046,7 @@ mod tests {
             name: format!("pane {id}"),
             indicator: None,
             exit: None,
+            percent: None,
             focused,
             host: None,
             directory: None,

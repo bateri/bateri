@@ -24,6 +24,7 @@ of every installed copy. A version without a section is not released.
 - **A dead key shows the moment you press it.** `~`, `^` or `¨` on a Turkish keyboard, and a word an input method is still composing, stand underlined at the cursor until the next key settles them.
 - **Tab shows its matches in a list at the cursor.** Type to narrow it, Enter or Tab puts one on the line, and Esc closes it. In zsh, fish and bash, on this Mac and on servers; `[shell] completion_list = false` turns it off.
 - **For pen authors: a page names what it shows and says what it is doing.** `pencere.title` and `pencere.status` put the name in the tab, and tell bateri when the program works, waits for an answer or is done.
+- **A tab fills as a program's work goes on.** A copy in lspen, or anything else that says how far it is, fills its tab from the left as a file transfer does. The card has the percentage.
 
 ### Changed
 

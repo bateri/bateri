@@ -2144,24 +2144,37 @@ pub fn host_name(mark: HostMark) -> Option<&'static str> {
     }
 }
 
-/// What VoiceOver says for a chip: its title, its indicator — an upload with its percentage — and
-/// a marked host's kind ("Production host"), the things the chip shows beside its title.
+/// The percentage that belongs to what a tab or a pane reports: a transfer's beside its own
+/// indicator, a program's (`work`, `bt_core::ProgramActivity::progress`) while it runs, and none
+/// beside a question, a failure or a finish.
+pub fn percent_of(
+    indicator: Option<Indicator>,
+    upload: Option<u8>,
+    work: Option<u8>,
+) -> Option<u8> {
+    match indicator? {
+        Indicator::Uploading => upload,
+        Indicator::Running => work,
+        Indicator::Question | Indicator::Failed | Indicator::Finished => None,
+    }
+}
+
+/// What VoiceOver says for a chip: its title, its indicator — with the percentage that is its own
+/// ([`percent_of`]) — and a marked host's kind ("Production host"), the things the chip shows
+/// beside its title.
 pub fn spoken(
     title: &str,
     indicator: Option<Indicator>,
-    upload: Option<u8>,
+    percent: Option<u8>,
     mark: HostMark,
 ) -> String {
     let mut said = title.to_owned();
-    match (indicator, upload) {
-        (Some(Indicator::Uploading), Some(percent)) => {
-            said.push_str(&format!(", uploading {percent}%"));
+    if let Some(indicator) = indicator {
+        said.push_str(", ");
+        said.push_str(indicator.spoken());
+        if let Some(percent) = percent {
+            said.push_str(&format!(" {percent}%"));
         }
-        (Some(indicator), _) => {
-            said.push_str(", ");
-            said.push_str(indicator.spoken());
-        }
-        (None, _) => {}
     }
     if let Some(name) = host_name(mark) {
         said.push_str(&format!(", {name} host"));
@@ -2240,6 +2253,8 @@ pub struct CardPane {
     pub indicator: Option<Indicator>,
     /// The exit code of the failed command, when known.
     pub exit: Option<i32>,
+    /// How far what it reports is, when that is known ([`percent_of`]).
+    pub percent: Option<u8>,
     /// The tab's focused pane.
     pub focused: bool,
     /// The host the pane's shell is on when it is a remote session (as displayed, `user@`
@@ -2261,7 +2276,8 @@ pub struct CardPane {
 impl CardPane {
     /// The word under its name and the role it is drawn in: "Running", "Asking" (a question
     /// waits), "Finished", "Exit 2" (or "Failed" where the code is not known) and "Uploading";
-    /// `None` for a pane with nothing to report.
+    /// work that says how far it is has its number too ("Running · 42%"). `None` for a pane with
+    /// nothing to report.
     pub fn state(&self) -> Option<(String, Tone)> {
         let indicator = self.indicator?;
         let word = match (indicator, self.exit) {
@@ -2271,6 +2287,10 @@ impl CardPane {
             (Indicator::Failed, Some(exit)) => format!("Exit {exit}"),
             (Indicator::Failed, None) => "Failed".to_owned(),
             (Indicator::Uploading, _) => "Uploading".to_owned(),
+        };
+        let word = match self.percent {
+            Some(percent) => format!("{word} · {percent}%"),
+            None => word,
         };
         Some((word, list_dot(indicator)))
     }
@@ -2468,6 +2488,19 @@ pub fn card_lines(card: &Card) -> Vec<(String, Tone)> {
 pub struct Tally {
     pub finished: u64,
     pub failed: u64,
+}
+
+impl Tally {
+    /// How what ended since `seen` came out, a failure before a success; `None` when nothing did.
+    pub fn since(self, seen: Self) -> Option<Finish> {
+        if self.failed != seen.failed {
+            Some(Finish::Failed)
+        } else if self.finished != seen.finished {
+            Some(Finish::Done)
+        } else {
+            None
+        }
+    }
 }
 
 /// A tab's commands that ended while the user was not looking at it: the "finished" tick and the
@@ -4328,6 +4361,17 @@ mod tests {
         }
     }
 
+    /// What ended between two looks, as the fill plays it: a failure is not hidden by a success
+    /// that came with it.
+    #[test]
+    fn an_end_between_two_looks_is_a_failure_before_a_success() {
+        let tally = |finished, failed| Tally { finished, failed };
+        assert_eq!(tally(3, 1).since(tally(3, 1)), None);
+        assert_eq!(tally(4, 1).since(tally(3, 1)), Some(Finish::Done));
+        assert_eq!(tally(3, 2).since(tally(3, 1)), Some(Finish::Failed));
+        assert_eq!(tally(5, 2).since(tally(3, 1)), Some(Finish::Failed));
+    }
+
     /// A transfer that ends while the tab is in the background leaves a tick (success) or a dot
     /// (failure) like a command's end; one that ends while the tab is selected leaves nothing,
     /// and neither does one the user stopped; looking clears the mark.
@@ -4771,7 +4815,13 @@ mod tests {
     fn a_reporting_program_owns_the_ring() {
         let ten = Some(Duration::from_secs(10));
         let five = Some(Duration::from_secs(5));
-        let program = |working, blocked| Some(ProgramActivity { working, blocked });
+        let program = |working, blocked| {
+            Some(ProgramActivity {
+                working,
+                blocked,
+                progress: None,
+            })
+        };
         assert_eq!(
             ring_running(ten, program(five, false), false),
             five,
@@ -4813,16 +4863,37 @@ mod tests {
             "scp, uploading 42%, Production host"
         );
         assert_eq!(
+            spoken("x", Some(Indicator::Failed), None, HostMark::Rgb(0x123456)),
+            "x, failed, Marked host"
+        );
+        assert_eq!(
             spoken(
-                "x",
-                Some(Indicator::Failed),
+                "lspen photos",
+                Some(Indicator::Running),
                 Some(42),
-                HostMark::Rgb(0x123456)
+                HostMark::None
             ),
-            "x, failed, Marked host",
-            "the upload's percentage only beside its own indicator"
+            "lspen photos, running 42%"
         );
         assert_eq!(host_name(HostMark::None), None);
+    }
+
+    /// A percentage is said beside what it is of: a transfer's beside the arrow, a program's
+    /// beside its ring, and a tab that asks, failed or finished says none.
+    #[test]
+    fn a_percentage_stands_beside_what_it_is_of() {
+        let of = |indicator| percent_of(indicator, Some(7), Some(42));
+        assert_eq!(of(Some(Indicator::Uploading)), Some(7));
+        assert_eq!(of(Some(Indicator::Running)), Some(42));
+        for quiet in [Indicator::Question, Indicator::Failed, Indicator::Finished] {
+            assert_eq!(of(Some(quiet)), None, "{quiet:?}");
+        }
+        assert_eq!(of(None), None);
+        assert_eq!(
+            percent_of(Some(Indicator::Running), Some(7), None),
+            None,
+            "a command that runs beside a transfer has no number of its own"
+        );
     }
 
     /// The card's lines in the design's order and roles; a part nobody knows is left out.
@@ -4936,6 +5007,7 @@ mod tests {
             name: format!("pane {id}"),
             indicator,
             exit: None,
+            percent: None,
             focused: id == 1,
             host: None,
             directory: None,
@@ -5123,6 +5195,14 @@ mod tests {
         assert_eq!(
             state(Some(Indicator::Uploading), None),
             Some(("Uploading".to_owned(), Tone::Accent))
+        );
+        let far = CardPane {
+            percent: Some(42),
+            ..pane_on_the_map(1, Rect::new(0.0, 0.0, 1.0, 1.0), Some(Indicator::Running))
+        };
+        assert_eq!(
+            far.state(),
+            Some(("Running · 42%".to_owned(), Tone::Accent))
         );
     }
 

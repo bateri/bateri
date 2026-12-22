@@ -20,9 +20,12 @@
 //! survives the prompt, so its name does too — the program's result is still on show.
 //!
 //! **`msg` is shown only while the record is blocked** ([`ProgramReport::message`]): it is the
-//! question the user cannot see. `kind` and `progress` are validated and kept by the records and
-//! are not shown by any surface yet; a text nobody reads is attack surface for nothing, and
-//! whoever shows one neutralizes bidirectional and invisible formatting characters on the way out.
+//! question the user cannot see. `kind` is validated and kept by the records and is not shown by
+//! any surface yet; a text nobody reads is attack surface for nothing, and whoever shows one
+//! neutralizes bidirectional and invisible formatting characters on the way out.
+//!
+//! **`progress` is the working record's alone** ([`ProgramActivity::progress`]): a tab fills its
+//! ground by it. A number, so there is nothing to neutralize.
 //!
 //! **An agent's last reply** is one more text beside the records, not in one: it does not come in
 //! an `OSC 7501` report but from the agent's hook through the app channel (`bateri message`), so
@@ -80,6 +83,9 @@ pub struct ProgramActivity {
     pub working: Option<Duration>,
     /// A record waits for the user.
     pub blocked: bool,
+    /// How far the work is, `1..=100` ([`ProgramStatus::activity`]); `None` when nothing works, or
+    /// when what works does not say.
+    pub progress: Option<u8>,
 }
 
 /// What a pane's reporting program says of itself ([`ProgramStatus::report`]).
@@ -341,11 +347,18 @@ impl ProgramStatus {
     /// said: working, waiting, blocked, or done or failed with its turn and waiting for its user
     /// (an agent says `done` at the end of every turn and goes on running). Its ring turns only
     /// while it says it works.
+    ///
+    /// How far it is: the root record's own number, which is the program's word for all of its
+    /// work, else that of the piece furthest behind: the work is over when that one is. 0 is no
+    /// number: a program that does not know how far it is says it too (`OSC 9 ; 4 ; 3 ; 0`), and
+    /// the ring says all there is to say of work that has not moved.
     pub(crate) fn activity(&self, now: Instant) -> Option<ProgramActivity> {
         // A live record, or a result reported in the command still open.
         let mut there = false;
         let mut working: Option<Duration> = None;
         let mut blocked = false;
+        let mut whole: Option<u8> = None;
+        let mut behind: Option<u8> = None;
         for record in self.records.iter() {
             there |= record.state.live() || record.updated > self.prompted_at;
             match record.state {
@@ -353,12 +366,22 @@ impl ProgramStatus {
                     let since = self.rows.get(&record.id).map_or(now, |row| row.since);
                     let elapsed = now.saturating_duration_since(since);
                     working = Some(working.map_or(elapsed, |longest| longest.max(elapsed)));
+                    if let Some(progress) = record.progress.filter(|progress| *progress > 0) {
+                        if record.id.is_empty() {
+                            whole = Some(progress);
+                        }
+                        behind = Some(behind.map_or(progress, |least| least.min(progress)));
+                    }
                 }
                 State::Blocked => blocked = true,
                 State::Idle | State::Done | State::Error => {}
             }
         }
-        there.then_some(ProgramActivity { working, blocked })
+        there.then_some(ProgramActivity {
+            working,
+            blocked,
+            progress: whole.or(behind),
+        })
     }
 }
 
@@ -820,7 +843,8 @@ mod tests {
             status.activity(now),
             Some(ProgramActivity {
                 working: None,
-                blocked: false
+                blocked: false,
+                progress: None,
             }),
             "idle: the program is there and not working"
         );
@@ -829,9 +853,52 @@ mod tests {
             status.activity(now),
             Some(ProgramActivity {
                 working: None,
-                blocked: true
+                blocked: true,
+                progress: None,
             })
         );
+    }
+
+    fn at(id: &str, state: State, percent: u8) -> Report {
+        let mut set = Set::new(id, state);
+        set.progress = Some(percent);
+        Report::Set(set)
+    }
+
+    /// How far a program is: its own word for all of the work, else the piece furthest behind, and
+    /// only of what works now.
+    #[test]
+    fn a_program_is_as_far_as_its_root_says_or_as_the_piece_furthest_behind() {
+        let now = Instant::now();
+        let mut status = ProgramStatus::default();
+        let far = |status: &ProgramStatus| status.activity(now).and_then(|now| now.progress);
+        status.apply(set("", State::Working), now);
+        assert_eq!(far(&status), None, "work that says no number");
+        status.apply(at("copy/a", State::Working, 80), now);
+        status.apply(at("copy/b", State::Working, 30), now);
+        assert_eq!(far(&status), Some(30));
+        status.apply(at("", State::Working, 55), now);
+        assert_eq!(far(&status), Some(55), "the root's is of all of it");
+        status.apply(at("", State::Blocked, 55), now);
+        assert_eq!(far(&status), Some(30), "a question is not work");
+        status.apply(at("copy/b", State::Done, 100), now);
+        assert_eq!(far(&status), Some(80));
+        status.apply(at("copy/a", State::Error, 80), now);
+        assert_eq!(far(&status), None);
+    }
+
+    /// 0 is no number. `OSC 9 ; 4 ; 3 ; 0` is what a program that does not know how far it is
+    /// writes, and the tab would stand lit as one whose work never moves.
+    #[test]
+    fn work_that_has_not_moved_has_no_number() {
+        let now = Instant::now();
+        let mut status = ProgramStatus::default();
+        status.apply_progress(progress(b"4;3;0").expect("a report"), now);
+        let there = status.activity(now).expect("it works");
+        assert!(there.working.is_some());
+        assert_eq!(there.progress, None);
+        status.apply_progress(progress(b"4;1;1").expect("a report"), now);
+        assert_eq!(status.activity(now).and_then(|now| now.progress), Some(1));
     }
 
     #[test]
@@ -862,6 +929,7 @@ mod tests {
         let idle = Some(ProgramActivity {
             working: None,
             blocked: false,
+            progress: None,
         });
         let mut status = ProgramStatus::default();
         status.apply(set("", State::Working), now);
@@ -950,7 +1018,8 @@ mod tests {
             status.activity(now),
             Some(ProgramActivity {
                 working: Some(Duration::from_secs(100)),
-                blocked: true
+                blocked: true,
+                progress: None,
             }),
             "the ring turns for as long as the relay says the work has lasted"
         );
@@ -1056,7 +1125,8 @@ mod tests {
             status.activity(now),
             Some(ProgramActivity {
                 working: Some(Duration::ZERO),
-                blocked: false
+                blocked: false,
+                progress: None,
             })
         );
     }

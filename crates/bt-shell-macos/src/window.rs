@@ -5271,6 +5271,7 @@ impl TerminalWindow {
             emblem: tab.emblem(indicator),
             running: tab.running_for(),
             upload: tab.upload(),
+            work: tab.work(),
             mark: tab.host_mark(),
             agents: Vec::new(),
         }
@@ -5434,8 +5435,9 @@ impl TerminalWindow {
         })
     }
 
-    /// A transfer of tab `tab` ended as `finish` says (`TerminalTab::upload_ended`): the bar plays
-    /// the end of the tab's fill, once, in the layout this starts.
+    /// A transfer or a program's work of tab `tab` ended as `finish` says
+    /// (`TerminalTab::upload_ended`, `TerminalTab::activity_changed`): the bar plays the end of the
+    /// tab's fill, once, in the layout this starts.
     pub(crate) fn transfer_ended(&self, tab: u64, finish: Finish) {
         self.bar().transfer_ended(tab, finish);
         self.refresh_bar();

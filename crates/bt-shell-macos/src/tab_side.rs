@@ -1904,6 +1904,7 @@ mod tests {
             },
             running: None,
             upload: None,
+            work: None,
             mark: bt_core::HostMark::None,
             agents,
         }

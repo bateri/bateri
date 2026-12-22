@@ -1446,7 +1446,8 @@ tab_position = "top"
   dot stays for 0.6 s after you look at the tab, then goes. A tab that
   transfers files fills its own ground from the left as the transfer goes; a
   transfer that ends while the tab is away leaves a tick or a dot on it, like
-  a command's end. Hovering over a tab opens a summary card; for a split tab
+  a command's end. A program that says how far its work is fills its tab the
+  same way, and the summary card has the number. Hovering over a tab opens a summary card; for a split tab
   it holds a map of the panes, each in its place with its program's mark, its
   name and what it is doing, the focused one outlined — a press on a pane
   selects that tab and focuses that pane. With Reduce Motion on, the badges
