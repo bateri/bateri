@@ -270,10 +270,13 @@ mod tests {
                 "turned off by the server's administrator",
             ),
         ] {
-            let local = free_local_port(0).expect("a free port");
+            // The port here is taken, and that is not what is said: the server was asked first and
+            // no listener was tried. A free port would not do: any program of this Mac may be
+            // given it before it is looked at again.
+            let taken = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+            let local = taken.local_addr().expect("addr").port();
             let error = forward(&served, local, loopback, 8080).expect_err("no connection");
             assert_eq!(error, why);
-            assert_eq!(free_local_port(local), Some(local), "nothing listens");
         }
     }
 
@@ -288,14 +291,15 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let port = listener.local_addr().expect("addr").port();
         assert!(reachable("127.0.0.1", port, REACH_TIMEOUT));
-        let free = free_local_port(0).expect("a free port");
-        assert!(!reachable("127.0.0.1", free, REACH_TIMEOUT));
+        // A port nobody listens on and nobody can be given meanwhile: this end of a connection.
+        let connection = TcpStream::connect(("127.0.0.1", port)).expect("a connection");
+        let silent = connection.local_addr().expect("addr").port();
+        assert!(!reachable("127.0.0.1", silent, REACH_TIMEOUT));
         // A taken port is not offered; a free preferred one is.
         assert_ne!(free_local_port(port), Some(port));
         drop(listener);
-        // A port that was just let go may be taken by another test of this process that binds
-        // port 0 before it is asked for here: the answer is tried with other ports before it is
-        // called wrong.
+        // A port that was just let go may be given to another program before it is asked for here:
+        // the answer is tried with other ports before it is called wrong.
         let mut port = port;
         for _ in 0..50 {
             if free_local_port(port) == Some(port) {
