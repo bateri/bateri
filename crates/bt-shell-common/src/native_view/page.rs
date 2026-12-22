@@ -122,7 +122,7 @@ impl Opening {
             self.inset,
             PaneProgram {
                 flow: self.flow,
-                clock: Some(self.clock),
+                clock: Arc::new(self.clock),
                 look: self.look,
             },
             assets,
@@ -187,10 +187,12 @@ impl Drawing {
 /// (`Setup::program`): the flow says whether the program has the room for what the page says, and
 /// is told what the page takes of what the program says; a page no program opened has whatever room
 /// it wants. The clock is the frames' own, so that what the person does between frames and the
-/// frames themselves are on one clock (the drive's rule: a debug build stops on two).
+/// frames themselves are on one clock (the drive's rule: a debug build stops on two). Every page has
+/// one: without it the kit adds the time that really passed to the last frame's, which is another
+/// clock wherever the frames' does not go as the system's does (a test's, which it moves by hand).
 struct PaneProgram {
     flow: Option<Flow>,
-    clock: Option<fn() -> f64>,
+    clock: Arc<dyn Fn() -> f64 + Send + Sync>,
     look: LookSlot,
 }
 
@@ -206,7 +208,7 @@ impl Program for PaneProgram {
     }
 
     fn now(&self) -> Option<f64> {
-        self.clock.map(|clock| clock())
+        Some((self.clock)())
     }
 
     /// The time of day with the person's offset from UTC as it is now (daylight saving time
@@ -1260,6 +1262,7 @@ pub(super) mod tests {
         Button, Cursor, DrawList, Fill, Input, Key, KeyConvention, Keyboard, Menu, Paint, Phase,
         ZOOM_TEXT,
     };
+    use std::sync::Mutex;
     use std::sync::mpsc::{Receiver, channel};
     use std::time::Duration;
 
@@ -1355,6 +1358,9 @@ pub(super) mod tests {
         held: Mods,
         /// What the system's pasteboard holds.
         board: Rc<RefCell<Option<String>>>,
+        /// The pane's clock, which the page reads: it stands where the test last put it
+        /// ([`PaneRig::at`]), however long the test takes to get there.
+        now: Arc<Mutex<f64>>,
     }
 
     impl PaneRig {
@@ -1381,9 +1387,11 @@ pub(super) mod tests {
                 source: source.as_bytes().to_vec(),
                 bundle: None,
             };
+            let now = Arc::new(Mutex::new(0.0));
+            let clock = Arc::clone(&now);
             let program = PaneProgram {
                 flow: None,
-                clock: None,
+                clock: Arc::new(move || *clock.lock().unwrap()),
                 look,
             };
             let setup = setup(
@@ -1414,12 +1422,32 @@ pub(super) mod tests {
                 log,
                 held: Mods::default(),
                 board: Rc::new(RefCell::new(None)),
+                now,
             }
+        }
+
+        /// The time is `now` from here on. What the page was told before is done first, at the time
+        /// it was told.
+        #[track_caller]
+        pub(in crate::native_view) fn at(&self, now: f64) {
+            let was = self.now();
+            assert!(now >= was, "the time goes back, from {was} to {now}");
+            if now > was {
+                self.flush();
+                *self.now.lock().unwrap() = now;
+            }
+        }
+
+        /// The time the pane's clock stands at.
+        pub(in crate::native_view) fn now(&self) -> f64 {
+            *self.now.lock().unwrap()
         }
 
         /// A frame of 800 × 600 pixels at a pixel to a point, at `now`, as the link's build of it
         /// ([`PageDrawing`]) takes it: the outline told after the page is let go of.
+        #[track_caller]
         pub(in crate::native_view) fn frame(&mut self, now: f64) {
+            self.at(now);
             let painted = self.handle.page().frame(FrameAt {
                 size: (800, 600),
                 scale: 1.0,
@@ -1452,7 +1480,9 @@ pub(super) mod tests {
 
         /// Waits until the module has done what it was told, does what it said and draws the
         /// frames it wants at `now`, until it wants none.
+        #[track_caller]
         pub(in crate::native_view) fn settle(&mut self, now: f64) {
+            self.at(now);
             for _ in 0..100 {
                 self.flush();
                 let redraw = self.drain();
@@ -1603,6 +1633,7 @@ pub(super) mod tests {
         }
 
         pub(in crate::native_view) fn wake_unseen(&mut self, now: f64) -> Option<f64> {
+            self.at(now);
             self.handle.page().wake_unseen(now)
         }
 
@@ -1681,17 +1712,22 @@ pub(super) mod tests {
         }
     }
 
+    /// A page's program on a clock that stands at 0.
+    fn program_of(flow: Option<Flow>) -> PaneProgram {
+        PaneProgram {
+            flow,
+            clock: Arc::new(|| 0.0),
+            look: LookSlot::default(),
+        }
+    }
+
     /// What a page says is held to its program's flow: told *full* when the program has not read
     /// what it was told (the page is not closed for it), and what the page takes of the program's
     /// words is counted there. A page no program opened has whatever room it wants.
     #[test]
     fn a_pages_program_is_the_flow_of_its_pane() {
         let flow = Flow::new();
-        let held = PaneProgram {
-            flow: Some(flow.clone()),
-            clock: None,
-            look: LookSlot::default(),
-        };
+        let held = program_of(Some(flow.clone()));
         let mut said = 0;
         while held.may_say(64 << 10) {
             said += 1;
@@ -1701,11 +1737,7 @@ pub(super) mod tests {
         // What the module takes goes to the flow too (nothing was counted: it stays at zero).
         held.taken(100);
         assert_eq!(flow.inbox(), 0);
-        let demo = PaneProgram {
-            flow: None,
-            clock: None,
-            look: LookSlot::default(),
-        };
+        let demo = program_of(None);
         assert!((0..1000).all(|_| demo.may_say(64 << 10)));
     }
 
@@ -2158,12 +2190,7 @@ pub(super) mod tests {
     /// and a time of day that is now.
     #[test]
     fn a_pages_time_of_day_has_the_persons_offset_from_utc() {
-        let program = PaneProgram {
-            flow: None,
-            clock: None,
-            look: LookSlot::default(),
-        };
-        let told = program.wall_clock();
+        let told = program_of(None).wall_clock();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("after 1970")
@@ -2257,11 +2284,7 @@ return {
     /// says the system this is built for, and the pane has nothing to say against it).
     #[test]
     fn a_pages_keyboard_is_the_systems() {
-        let program = PaneProgram {
-            flow: None,
-            clock: None,
-            look: LookSlot::default(),
-        };
+        let program = program_of(None);
         let expected = if cfg!(target_os = "macos") {
             KeyConvention::Mac
         } else {
@@ -2271,7 +2294,7 @@ return {
     }
 
     /// The time a page reads between frames is the pane's clock, the frames' own (the drive's one
-    /// clock); a page given none reads none, and counts from its frames.
+    /// clock).
     #[test]
     fn a_page_reads_the_panes_clock_the_one_its_frames_are_on() {
         fn frames_clock() -> f64 {
@@ -2279,16 +2302,10 @@ return {
         }
         let program = PaneProgram {
             flow: None,
-            clock: Some(frames_clock),
+            clock: Arc::new(frames_clock),
             look: LookSlot::default(),
         };
         assert_eq!(program.now(), Some(1234.5));
-        let none = PaneProgram {
-            flow: None,
-            clock: None,
-            look: LookSlot::default(),
-        };
-        assert_eq!(none.now(), None);
     }
 
     /// The limit of one message toward the program is the protocol's, held in one place.
@@ -2785,11 +2802,7 @@ return {
             assert!(boxes(&build(&mut page, &renderer, &theme, 0.1)) >= 2);
         } else {
             eprintln!("no GPU device: the page is not drawn, only started");
-            let program = PaneProgram {
-                flow: Some(session.flow()),
-                clock: None,
-                look: LookSlot::default(),
-            };
+            let program = program_of(Some(session.flow()));
             let setup = setup(ModuleLimits::default(), 32.0, program, None, Box::new(Even));
             let mut page = Page::script(script, setup, || {});
             assert!(page.module().flush(Duration::from_secs(30)));
@@ -5401,17 +5414,19 @@ return {
     #[test]
     fn the_demos_list_is_scrolled_by_the_drive_and_built_where_it_went() {
         let list_id = super::super::containers::LIST;
+        let mut now = 0.0;
+        let time = Arc::new(Mutex::new(now));
+        let clock = Arc::clone(&time);
         let program = PaneProgram {
-            flow: None,
-            clock: None,
-            look: LookSlot::default(),
+            clock: Arc::new(move || *clock.lock().unwrap()),
+            ..program_of(None)
         };
         let setup = setup(ModuleLimits::default(), 0.0, program, None, Box::new(Even));
         let mut page = Page::spawn(|| Ok(Demo::new()), setup, || {});
-        let mut now = 0.0;
         let mut settle = |page: &mut Page| -> Vec<pencere_sandbox::Answer> {
             let mut replies = Vec::new();
             for _ in 0..100 {
+                *time.lock().unwrap() = now;
                 page.frame(FrameAt {
                     size: (1000, 330),
                     scale: 1.0,

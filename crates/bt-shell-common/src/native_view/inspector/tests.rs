@@ -903,6 +903,7 @@ fn a_layout_made_for_a_reader_is_no_frame() {
     target
         .handle()
         .watch_frames(Some(Box::new(move || counted.set(counted.get() + 1))));
+    target.at(3.0);
     target.handle().lay_out_unseen(pencere_drive::FrameAt {
         size: (800, 600),
         scale: 1.0,
