@@ -22206,10 +22206,11 @@ mod tests {
         assert!(cursor.caret_in_dock, "the first shell has the dock");
 
         session.write(b"\n");
-        let (cells, cursor) = frame_until(&session, BUDGET, |cells, _| {
-            (0..10).any(|row| row_glyphs(cells, row).contains("typed"))
+        // A frame reads the dock's state before the grid: output that comes between the two is
+        // in the grid a frame before the dock follows it, so the frame is waited for with both.
+        let (cells, cursor) = frame_until(&session, BUDGET, |cells, cursor| {
+            cursor.input_rows == 0 && (0..10).any(|row| row_glyphs(cells, row).contains("typed"))
         });
-        assert_eq!(cursor.input_rows, 0, "the context row alone: {cursor:?}");
         assert!(
             !cursor.caret_in_dock && cursor.visible,
             "the caret is in the grid, where the line is: {cursor:?}"
@@ -24648,6 +24649,10 @@ mod tests {
             cursor_now(&session).content_rows == 1
         });
         assert!(screen_cleared(&session), "`CSI 2 J` did not set the flag");
+        // The stamp is taken a frame after the flag ([`Session::screen_clear_history`]): the
+        // frame is asked for here, before the rows come. Taken with them the stamp would hold
+        // them and the flag would live on.
+        let _ = cursor_now(&session);
 
         // (2) Twenty rows of output: the scrollback grows, i.e. the history's newest
         // rows no longer belong to before the clear. **The criterion is not the

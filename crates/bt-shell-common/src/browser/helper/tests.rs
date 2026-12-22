@@ -364,8 +364,9 @@ fn the_last_close_ends_the_helper_after_the_linger_and_a_new_browser_starts_anot
     assert!(w.manager.status().running, "one browser is still open");
     drop(second);
     wait_until("the helper is told to quit", || !w.manager.status().running);
-    let seen: Vec<Command> = w.commands.try_iter().collect();
-    assert!(seen.contains(&Command::Quit), "{seen:?}");
+    // The manager lets go of the helper first and tells it to quit after: the word is waited for.
+    let mut said = std::iter::from_fn(|| w.commands.recv_timeout(WAIT).ok());
+    assert!(said.any(|c| c == Command::Quit), "no word to quit came");
     let _third = w.manager.open(&key(None), SIZE, 1.0, sink).unwrap();
     assert_eq!(w.spawned.load(Ordering::SeqCst), 2);
     std::fs::remove_dir_all(&w.root).unwrap();
