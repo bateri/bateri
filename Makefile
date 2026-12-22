@@ -13,7 +13,7 @@ endif
 # Prerequisite order is only guaranteed under serial make; under -j the promises
 # "cheapest gate first" and "version first" break.
 .NOTPARALLEL:
-.PHONY: check prune fmt audit clippy test demopen test-heavy test-view test-one gate gate-push hooks linux-server shader smoke terminfo test-race scan throughput bundle fonts-sums package install dev release publish ship release-gate sparkle dmgbuild
+.PHONY: check prune fmt audit clippy test demopen test-heavy test-view test-one nextest linux-one gate gate-push hooks linux-server shader smoke terminfo test-race scan throughput bundle fonts-sums package install dev release publish ship release-gate sparkle dmgbuild
 
 # Definition of done. Homebrew rustc is not pinned (there is deliberately no
 # rust-toolchain.toml): the version is printed first so a clippy failure that
@@ -184,10 +184,11 @@ audit:
 clippy:
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
 
-# `--all-targets`, not the bare form: the bare form also runs doc-tests, and the
-# workspace has none — yet rustdoc still compiles every crate once more to find
-# that out, and that pass was most of the test step's time. A doc-test added
-# later must not stay silent: put `--doc` back here in the same commit.
+# The tests run under cargo-nextest (`brew install cargo-nextest`): each in a process of its own.
+# In one process a test that starts a program gives it, for a moment, whatever descriptors the
+# tests beside it have open, and a socket or a lock another test has just closed stays held (13 of
+# 100 runs of those tests failed so, none under nextest). `.config/nextest.toml` ends a test that
+# hangs. `--all-targets`: every test there is, the bare form leaves some out.
 # The forks of the parser and of the emulator live in kablo's repository (`vendor/vte`
 # and `vendor/alacritty_terminal` there), and their tests, upstream's and ours, run in
 # kablo's gate: the owner of the code owns its tests. Here only the workspace's own.
@@ -195,9 +196,20 @@ clippy:
 # kablo, or wait seconds on a clock — are `#[ignore = "heavy: …"]`, and the program view's and
 # the completion list's tests (their own `main`) run only with `BT_HEAVY`. `test-heavy` and
 # `test-view` run them; which of them a change needs, `make gate` and `make gate-push` decide.
-# `--no-fail-fast`: a test binary that fails does not hide the ones after it.
-test:
-	$(TEST_ENV) $(CARGO) test --workspace --all-targets --no-fail-fast
+# The tests with a `main` of their own come first: `tools/gate.sh` lets a step stand whose last
+# run is nextest's and failed only in tests that pass alone, so nothing may be left to run after.
+test: nextest
+	$(TEST_ENV) $(CARGO) test --workspace $(addprefix --test ,$(OWN_MAIN)) --no-fail-fast
+	$(TEST_ENV) $(CARGO) nextest run --workspace --all-targets -E 'not ($(OWN_MAIN_BINARIES))'
+
+# The tests that are a program with a `main` of its own (`harness = false`: AppKit wants the main
+# thread), which nextest cannot ask for a list of tests. One that is missing here is no silent
+# loss: nextest asks it, and fails.
+OWN_MAIN = completion_card embed hotkey_panel hotkey_row page_field pencere settings_window terminate
+OWN_MAIN_BINARIES = none()$(foreach t,$(OWN_MAIN), | binary(=$(t)))
+
+nextest:
+	@command -v cargo-nextest >/dev/null 2>&1 || { echo "test: cargo-nextest is missing — brew install cargo-nextest"; exit 1; }
 
 # What every test runs in, whoever started it. The tests start real shells, and what the
 # terminal around them set leaks into those: bateri's own commands on `PATH` and `TERM_PROGRAM`
@@ -224,10 +236,12 @@ NOT_HEAVY = --skip ::race_ --skip census::tests::census --skip raster_digest \
 	--skip reader::throughput --skip kablo::local::tests::measure_file_receive
 
 # The libraries' heavy tests: those whose path holds one of AREA's words
-# (`AREA="child:: kablo::"`), every one without it. Nothing is built again: the same test
-# binaries as `test`, the ignored tests taken.
-test-heavy: demopen
-	$(TEST_ENV) $(CARGO) test --workspace --lib --no-fail-fast -- --ignored $(NOT_HEAVY) $(AREA)
+# (`AREA="child:: kablo::"`), every one without it; an area may have none. Nothing is built again:
+# the same test binaries as `test`, the ignored tests taken.
+test-heavy: nextest demopen
+	$(TEST_ENV) $(CARGO) nextest run --workspace --lib --run-ignored only --no-tests pass -E '$(HEAVY)'
+
+HEAVY = $(if $(strip $(AREA)),(none()$(foreach a,$(AREA), | test($(a)))),all())$(foreach t,$(filter-out --skip,$(NOT_HEAVY)), - test($(t)))
 
 # The program the end-to-end tests of a pane run in it (`crates/bt-core/examples/demopen.rs`,
 # written with pencere's library of the program's side). `cargo test --workspace --all-targets`
@@ -241,10 +255,10 @@ demopen:
 test-view:
 	$(TEST_ENV) BT_HEAVY=1 $(CARGO) test --workspace --test pencere --test completion_card
 
-# One test, by its whole name, alone in its binary: what `tools/gate.sh` asks of a test that
-# failed beside the others. `SELECT` is the targets cargo said failed.
-test-one:
-	$(TEST_ENV) $(CARGO) test $(SELECT) -- --include-ignored --exact $(NAME) --test-threads=1
+# One test alone, by the binary nextest names it in and its whole name: what `tools/gate.sh` asks
+# of a test that failed beside the others.
+test-one: nextest
+	$(TEST_ENV) $(CARGO) nextest run --workspace --all-targets --run-ignored all -E 'binary_id(=$(BINARY)) & test(=$(NAME))'
 
 # What a change needs, picked by the files it touched (`tools/gate.sh` says how): `gate` for
 # a commit — the fast tier and the touched areas' heavy tests; `gate-push` before a push —
@@ -1012,11 +1026,17 @@ LINUX_GIT_COMMON = $(shell git rev-parse --path-format=absolute --git-common-dir
 LINUX_GIT_MOUNT = $(if $(filter-out $(CURDIR)/.git,$(LINUX_GIT_COMMON)),-v "$(LINUX_GIT_COMMON)":"$(LINUX_GIT_COMMON)":ro)
 SERVER_TESTS = agent::relay:: ssh_wrap::remote_shells:: kablo::install:: apps::upload:: paste_folder:: upload::tests::paste
 
+LINUX_TEST = docker run --rm -v "$(CURDIR)":/w $(LINUX_GIT_MOUNT) -v bateri-linux-cargo:/usr/local/cargo/registry \
+		-v bateri-linux-cargo-git:/usr/local/cargo/git \
+		-e CARGO_TARGET_DIR=/w/target/linux $(LINUX_IMAGE) \
+		sh -c 'cargo test -p bt-shell-common --lib --locked -- --include-ignored
+
 linux-server:
 	@if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then \
 		echo "SKIPPED: Docker is missing or the daemon does not answer — make linux-server could not run"; exit 78; fi
 	docker build -q -t $(LINUX_IMAGE) -f $(LINUX_DOCKERFILE) tools/linux
-	docker run --rm -v "$(CURDIR)":/w $(LINUX_GIT_MOUNT) -v bateri-linux-cargo:/usr/local/cargo/registry \
-		-v bateri-linux-cargo-git:/usr/local/cargo/git \
-		-e CARGO_TARGET_DIR=/w/target/linux $(LINUX_IMAGE) \
-		sh -c 'cargo test -p bt-shell-common --lib --locked -- --include-ignored $(NOT_HEAVY) $(SERVER_TESTS)'
+	$(LINUX_TEST) $(NOT_HEAVY) $(SERVER_TESTS)'
+
+# One of them alone, there: a test that fails on Linux is not asked of this Mac.
+linux-one:
+	$(LINUX_TEST) --exact $(NAME) --test-threads=1'

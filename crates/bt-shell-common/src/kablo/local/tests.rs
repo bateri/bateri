@@ -920,6 +920,10 @@ struct StandIn {
     gap: Option<(Vec<u8>, Duration)>,
     /// A holder that connects is in a pane of the app's, and so may be shown a terminal.
     panes: bool,
+    /// How long kablo keeps an ended terminal for a client that asks: ten minutes for a person,
+    /// a moment here ([`Ground::bridge`]), so that a test does not wait for one to go. Set by a
+    /// test whose pane comes back for what an ended terminal wrote.
+    end_keep: Option<Duration>,
 }
 
 /// A line to kablo that is as long as a network's: what is written reaches `to` after `late`,
@@ -1045,9 +1049,14 @@ impl Backend for RealMac {
 
     fn carry(&self, _: &KabloHost, installed: &Installed) -> io::Result<Carried> {
         let mut command = bridge_command(&self.home, installed)?;
-        command
-            .env(sockdir_variable(), &self.sockets)
-            .env("KABLO_TEST_END_KEEP_MS", "200");
+        command.env(sockdir_variable(), &self.sockets).env(
+            "KABLO_TEST_END_KEEP_MS",
+            self.stand_in
+                .end_keep
+                .unwrap_or(Duration::from_millis(200))
+                .as_millis()
+                .to_string(),
+        );
         // The programs the server runs find the files of this machine in the test's home.
         command.env("HOME", &self.home);
         if let Some(shell) = &self.stand_in.shell {
@@ -2286,7 +2295,13 @@ fn a_pane_that_reads_nothing_of_its_terminal_does_not_hold_back_the_ones_beside_
 #[test]
 #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
 fn a_pane_that_takes_nothing_for_some_seconds_is_given_all_its_program_wrote_and_how_it_ended() {
-    let Some(mut mac) = HeldMac::start("resumes") else {
+    // The pane may be let go of again while it is given the rest, once the server has said that the
+    // program ended: it comes back for what is left, and the terminal is kept that long.
+    let keeping = StandIn {
+        end_keep: Some(Duration::from_secs(60)),
+        ..StandIn::default()
+    };
+    let Some(mut mac) = HeldMac::start_as("resumes", keeping) else {
         eprintln!("SKIPPED: there is no kablo release to run (../kablo/dist or KABLO_DIST)");
         return;
     };
@@ -2862,6 +2877,10 @@ struct HeldMac {
 impl HeldMac {
     /// `None` without a kablo release (the caller says `SKIPPED`).
     fn start(name: &str) -> Option<HeldMac> {
+        HeldMac::start_as(name, StandIn::default())
+    }
+
+    fn start_as(name: &str, stand_in: StandIn) -> Option<HeldMac> {
         let bundle = release()?;
         let mut ground = Ground::new(name);
         let service_dir = ground.root.join("svc");
@@ -2877,7 +2896,7 @@ impl HeldMac {
             home: ground.home.clone(),
             sockets: ground.sockets.clone(),
             streams: Default::default(),
-            stand_in: Default::default(),
+            stand_in,
         };
         let ledger = Arc::new(Ledger::memory());
         let service = Service::start(&service_dir, Arc::new(backend), Arc::clone(&ledger))
@@ -2906,18 +2925,16 @@ impl HeldMac {
 }
 
 /// A pane that takes the bytes of a program that never stops writing, `every` of its reading apart,
-/// for `seconds`: every byte of the program must come, in order and as the program wrote it, and no
-/// picture of the screen in place of any. Returns the bytes it was given. Slow is not stuck: what
+/// for `seconds` and until it has `least` bytes: every byte of the program must come, in order and
+/// as the program wrote it, and no picture of the screen in place of any. Slow is not stuck: what
 /// holds the program back is the pane's reading, byte by byte, and the ring of the terminal never
-/// gets past the pane (the program is far faster than the pane, so the pane is always behind: the
-/// premise, checked: at nearly every reading the pane is behind — it finds a whole chunk waiting
-/// for it, or the account holds back more than a chunk for it. The second is what says it on a
-/// busy machine: there the writer that fills the pane's socket may not have run since the last
-/// reading, and the chunk the reading finds is short while what waits for the pane is a megabyte.)
-fn read_slowly(name: &str, every: Duration, seconds: u64) -> Option<usize> {
+/// gets past the pane. The pane is always behind its program, which is the premise: it reads once
+/// the account holds back more than a chunk for it, however slow a busy machine makes the program,
+/// and that it was behind at nearly every reading is checked.
+fn read_slowly(name: &str, every: Duration, seconds: u64, least: usize) {
     let Some(mut mac) = HeldMac::start(name) else {
         eprintln!("SKIPPED: there is no kablo release to run (../kablo/dist or KABLO_DIST)");
-        return None;
+        return;
     };
     let slow = mac
         .open(
@@ -2931,8 +2948,18 @@ fn read_slowly(name: &str, every: Duration, seconds: u64) -> Option<usize> {
     let mut numbered = Numbered::default();
     let (mut reads, mut full, mut behind, mut bytes) = (0u32, 0u32, 0u32, 0usize);
     let began = Instant::now();
-    while began.elapsed() < Duration::from_secs(seconds) {
-        let held = mac.service.queued(ACCOUNT).unwrap_or(0);
+    while began.elapsed() < Duration::from_secs(seconds)
+        || (bytes < least && began.elapsed() < Duration::from_secs(60))
+    {
+        // The wait is no stall: the pane is let go of only when a megabyte is held back.
+        let waited = Instant::now();
+        let held = loop {
+            let held = mac.service.queued(ACCOUNT).unwrap_or(0);
+            if held >= 64 * 1024 || waited.elapsed() >= Duration::from_secs(1) {
+                break held;
+            }
+            thread::sleep(Duration::from_millis(1));
+        };
         let mut chunk = Vec::new();
         take_now(&mut master, &mut chunk, 16 * 1024);
         if let Some(at) = chunk.iter().position(|byte| *byte == 0x1b) {
@@ -2961,10 +2988,14 @@ fn read_slowly(name: &str, every: Duration, seconds: u64) -> Option<usize> {
         behind * 10 >= reads * 9,
         "the pane kept up with its program: behind at {behind} of {reads} readings ({full} full)"
     );
+    assert!(
+        bytes >= least,
+        "only {bytes} bytes in {:?}",
+        began.elapsed()
+    );
     drop(master);
     drop(slow);
     mac.service.stop();
-    Some(bytes)
 }
 
 /// A pane that reads a few megabytes a second of a program that writes without end gets every
@@ -2973,9 +3004,7 @@ fn read_slowly(name: &str, every: Duration, seconds: u64) -> Option<usize> {
 #[test]
 #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
 fn a_pane_that_reads_slowly_is_given_every_byte_of_its_program_in_order_and_no_picture() {
-    if let Some(bytes) = read_slowly("slow", Duration::from_millis(3), 8) {
-        assert!(bytes >= 16 << 20, "only {bytes} bytes in 8 s");
-    }
+    read_slowly("slow", Duration::from_millis(3), 8, 16 << 20);
 }
 
 /// The same for a pane that reads about a megabyte a second (a pane that is busy drawing). The
@@ -2987,9 +3016,7 @@ fn a_pane_that_reads_slowly_is_given_every_byte_of_its_program_in_order_and_no_p
 #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
 fn a_pane_that_reads_a_megabyte_a_second_is_given_every_byte_of_its_program_in_order_and_no_picture()
  {
-    if let Some(bytes) = read_slowly("slower", Duration::from_millis(50), 10) {
-        assert!(bytes >= 6 << 20, "only {bytes} bytes in 10 s");
-    }
+    read_slowly("slower", Duration::from_millis(50), 10, 6 << 20);
 }
 
 #[test]

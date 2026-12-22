@@ -1,0 +1,17 @@
+# cargo-nextest's settings for the test tiers (see the Makefile's `test`).
+
+[profile.default]
+# The longest test takes about 25 s, and a busy machine stretches that; one still running after 3
+# minutes (counted from its start) is hung, and is ended with its name rather than holding the
+# gate for ever.
+slow-timeout = { period = "60s", terminate-after = 3 }
+fail-fast = false
+
+# One fish session at a time: each starts a fish that asks the terminal about itself and waits
+# for the answers. A lock in the test's process does not order tests that have one each.
+[test-groups]
+fish = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(bt-shell-common) & test(/fish/)'
+test-group = 'fish'

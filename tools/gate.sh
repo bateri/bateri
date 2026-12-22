@@ -17,11 +17,14 @@
 #
 # A test that fails beside the others is run again alone, a few times. Passing every time, it
 # lost a race with its neighbours and the step stands; it is named on the screen and in the
-# `bateri-gate-flaky` list under the git directory. Failing once, the step is red.
+# `bateri-gate-flaky` list under the git directory. Failing once, the step is red. A name that
+# comes back to the list is a test to be mended: most of them judge a moment too early, and a
+# short sleep put where the two things it looks at happen makes it fail every time.
 #
-# A test binary that says nothing for `SILENT` seconds is taken for a hang: it is killed with
-# what it started, and the step is red and names the tests it was still running. A hang is
-# never run again alone, and a test that hangs alone is red the same way.
+# A test that hangs is ended by nextest (`.config/nextest.toml`), which names it; the tests with
+# a `main` of their own run under cargo, and one of those that says nothing for `SILENT` seconds
+# is killed here with what it started. Either way the step is red: a hang, or a test that died,
+# is never run again alone.
 #
 # A stamp names the content that passed — the working tree's files as a git tree, the
 # uncommitted and the untracked ones included, the ignored and excluded ones not — so
@@ -221,35 +224,49 @@ watched() {
     return "$status"
 }
 
+# The tests that failed in a log and nothing else, a line each: what `make` runs one alone with.
+# Nothing at all when anything else failed too: a build, a test that hung or died (nextest names
+# those by another word than FAIL), a program with its own `main`, or when the log does not end in
+# as many failed tests as were counted.
+failed_alone() {
+    awk '
+        # nextest: the failures are listed again under its summary.
+        /^ +Summary \[/ {
+            runs++; listed = 1
+            for (i = 2; i <= NF; i++) if ($i ~ /^failed,?$/) counted += $(i - 1)
+            if (/timed out/) other = 1
+            next
+        }
+        listed && /^ +[A-Z][A-Za-z+ -]* \[ *[0-9.]+s\]/ {
+            if ($0 ~ /^ +FAIL( \+ LEAK)? \[/) test[++n] = "test-one BINARY=" $(NF - 1) " NAME=" $NF
+            else if ($1 != "SLOW" && $1 != "LEAK" && $1 != "FLAKY") other = 1
+        }
+        # libtest, in the container.
+        /^test .* \.\.\. FAILED$/ { test[++n] = "linux-one NAME=" $2 }
+        /^test result: FAILED/ { runs++; counted += $6 }
+        END { if (runs == 1 && !other && n > 0 && n == counted) for (i = 1; i <= n; i++) print test[i] }
+    ' "$1" | sort -u
+}
+
 # Whether what failed in the log is only tests that pass alone, every one of them $ALONE_RUNS
-# times, each in its own target. Sets `alone` to their names. Anything else that failed — a
-# build, a binary with its own `main`, a test binary that died, more tests than a race
-# explains — is a failure: cargo names every target that failed, and each must be one whose
-# failed tests are listed.
+# times, where it failed: a test that failed on Linux is run there. Sets `alone` to their names.
+# More tests than a race explains are a failure.
 passes_alone() {
-    local log=$1 names tests targets select t i
+    local log=$1 tests names run i
     alone=""
-    names=$(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$log" | sort -u)
-    # `<target>\t<test>`: cargo says how to run a target again after the tests that failed in it.
-    tests=$(awk '
-        /^test .* \.\.\. FAILED$/ { failed[++n] = $2 }
-        /^error: test failed, to rerun pass `/ {
-            select = $0; sub(/^[^`]*`/, "", select); sub(/`.*$/, "", select)
-            for (i = 1; i <= n; i++) print select "\t" failed[i]
-            n = 0
-        }' "$log" | sort -u)
-    targets=$(sed -n 's/^error: \([0-9]*\) targets\{0,1\} failed:$/\1/p' "$log")
-    [ -n "$names" ] && [ "$(wc -l <<<"$names")" -le "$ALONE_MOST" ] || return 1
-    [ -n "$tests" ] && [ "$(wc -l <<<"$tests")" = "$(wc -l <<<"$names")" ] || return 1
-    [ "$targets" = "$(grep -c '^test result: FAILED' "$log")" ] || return 1
-    while IFS=$'\t' read -r select t; do
+    tests=$(failed_alone "$log")
+    [ -n "$tests" ] && [ "$(wc -l <<<"$tests")" -le "$ALONE_MOST" ] || return 1
+    while IFS= read -r run; do
         for ((i = 0; i < ALONE_RUNS; i++)); do
-            watched "$log.alone" make test-one SELECT="$select" NAME="$t" || return 1
-            grep -qx "test $t \.\.\. ok" "$log.alone" || return 1
+            # The words are the target and its variables: no test's name has a space in it.
+            # shellcheck disable=SC2086
+            watched "$log.alone" make $run </dev/null || return 1
+            grep -qE '^ +Summary .* 1 test run: 1 passed|^test result: ok\. 1 passed' "$log.alone" || return 1
         done
     done <<<"$tests"
+    names=$(sed 's/.* NAME=//' <<<"$tests" | sort -u)
     alone=$(tr '\n' ' ' <<<"$names")
-    while IFS= read -r t; do echo "$(date +%F) $t" >>"$flaky"; done <<<"$names"
+    while IFS= read -r run; do echo "$(date +%F) $run" >>"$flaky"; done <<<"$names"
 }
 
 # A step red for a test binary killed for its silence (its log is `$3`), with what it ran.
