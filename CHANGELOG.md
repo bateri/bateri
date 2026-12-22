@@ -51,6 +51,7 @@ of every installed copy. A version without a section is not released.
 - **A program's view asks for what it needs as soon as it is laid out.** Small pictures in a view could stay missing until you pressed a key.
 - **Many terminals can be opened at once.** One of them now and then failed to open.
 - **What a program writes right before it ends is shown.** On a busy Mac its pane now and then stayed empty.
+- **A download that arrived whole is no longer called failed** when the server was slow to send the end of it.
 
 ## [0.36.0] - 2026-12-14
 

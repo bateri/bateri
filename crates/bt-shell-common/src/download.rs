@@ -163,6 +163,7 @@ fn stream(
     // The full disk is this Mac's: the local tar says so.
     let local_err = collect_stderr(local_tar.stderr.take(), Some(Arc::clone(shared)), None);
     let mut watcher = TarWatcher::default();
+    let mut local_status = None;
     if let (mut source, Some(mut sink)) = (stdout, local_tar.stdin.take()) {
         let mut buffer = vec![0; 64 * 1024];
         let mut last = Instant::now();
@@ -173,9 +174,17 @@ fn stream(
             };
             watcher.feed(&buffer[..read]);
             if sink.write_all(&buffer[..read]).is_err() {
-                // The local tar stopped: the program on the server is not to go on for a reader
-                // that is gone.
-                end.kill();
+                // The local tar stopped. It does when it has read the end of the archive, and
+                // does not wait for padding that comes late: all of it is here, and how the
+                // program on the server ends is still the answer. Stopped by anything else, that
+                // program is not to go on for a reader that is gone.
+                drop(sink);
+                let status = wait_untracked(&mut local_tar, shared);
+                let all_here = status.as_ref().is_ok_and(|status| status.success());
+                local_status = Some(status);
+                if !(all_here && only_padding_is_left(&mut source)) {
+                    end.kill();
+                }
                 break;
             }
             shared.bytes.store(watcher.bytes, Ordering::Release);
@@ -190,7 +199,7 @@ fn stream(
         // for a reader that is gone.
     }
     let remote_status = end.wait();
-    let local_status = wait_untracked(&mut local_tar, shared);
+    let local_status = local_status.unwrap_or_else(|| wait_untracked(&mut local_tar, shared));
     let remote_err = remote_err.join().unwrap_or_default();
     let local_err = local_err.join().unwrap_or_default();
 
@@ -233,6 +242,15 @@ fn stream(
         (_, Some(reason)) | (Some(reason), None) => Outcome::Failed(reason),
         (None, None) => Outcome::Done,
     }
+}
+
+/// The most a tar writes behind the end of an archive: it fills its last record, which is 10 KiB
+/// unless it was told otherwise.
+const PADDING: u64 = 1 << 20;
+
+/// Reads `source` to its end: whether it came within [`PADDING`].
+fn only_padding_is_left(source: &mut impl Read) -> bool {
+    std::io::copy(&mut source.take(PADDING), &mut std::io::sink()).is_ok_and(|read| read < PADDING)
 }
 
 /// Moves the unpacked `item` to `landing` (or its next free name), after `seal`.
@@ -464,6 +482,39 @@ mod tests {
             "{sealed:?}"
         );
         assert_eq!(names(&downloads), ["report.txt"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The Mac's tar ends at the end of the archive, whatever is still to come: what the program
+    /// on the server says of itself after that is the answer.
+    #[test]
+    fn a_tar_that_ended_before_the_padding_came_is_not_a_download_that_failed() {
+        let root = scratch("padding");
+        fs::create_dir_all(root.join("remote")).unwrap();
+        fs::write(root.join("remote/file"), "whole").unwrap();
+        let late = |name: &str, rest: &str| {
+            let temp = root.join(name);
+            fs::create_dir_all(&temp).unwrap();
+            let script = format!(
+                "tar -C '{}' -cf - remote; sleep 0.5; {rest}",
+                root.display()
+            );
+            let shared = Arc::new(Shared::default());
+            let outcome = stream(&local_ssh(), &script, &temp, &shared, || {});
+            assert_eq!(fs::read(temp.join("remote/file")).unwrap(), b"whole");
+            outcome
+        };
+        let padding = "head -c 65536 /dev/zero";
+        assert_eq!(late("done", padding), Outcome::Done);
+        assert_eq!(
+            late("failed", &format!("{padding}; exit 1")),
+            Outcome::Failed("tar on the server exited with 1".to_owned())
+        );
+        // One that never ends is ended.
+        assert!(matches!(
+            late("endless", "cat /dev/zero"),
+            Outcome::Failed(_)
+        ));
         let _ = fs::remove_dir_all(&root);
     }
 
