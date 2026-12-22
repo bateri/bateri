@@ -8681,12 +8681,21 @@ impl TerminalPane {
     /// what it opens, with no icon yet, and the same way out — ⌃C ends the wait as it ends the
     /// program.
     pub fn view_head(&self) -> Option<pencere_view::ViewHead> {
-        let dark = self.session()?.theme().is_dark();
+        let session = self.session()?;
+        let dark = session.theme().is_dark();
+        // A program's view goes on saying what it shows (`Session::view_title`); a page no program
+        // holds is what it was opened as.
+        let now = |mut head: pencere_view::ViewHead| {
+            if let Some(title) = session.view_title() {
+                head.words = view_strip::retitled(&head.words, title.as_deref());
+            }
+            head
+        };
         if let Some(host) = self.view_host() {
-            return Some(host.head(dark));
+            return Some(now(host.head(dark)));
         }
         if let Some(words) = self.ivars().page_words.borrow().as_ref() {
-            return Some(words.head(dark));
+            return Some(now(words.head(dark)));
         }
         // No view yet, in a pane opened for a program: what is on its way.
         self.ivars()

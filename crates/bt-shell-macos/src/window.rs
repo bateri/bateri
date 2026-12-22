@@ -5265,6 +5265,7 @@ impl TerminalWindow {
             tab: tab.id(),
             title: heading.title.unwrap_or_else(|| "bateri".to_owned()),
             place_len: heading.place_len,
+            view: heading.view,
             server: heading.server,
             indicator,
             emblem: tab.emblem(indicator),

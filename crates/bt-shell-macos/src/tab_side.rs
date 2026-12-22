@@ -1894,6 +1894,7 @@ mod tests {
             tab: 1,
             title: "api".to_owned(),
             place_len: 0,
+            view: false,
             server: None,
             indicator: None,
             emblem: Emblem {

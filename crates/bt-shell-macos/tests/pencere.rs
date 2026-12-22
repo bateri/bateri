@@ -134,6 +134,8 @@ const STEP: Duration = Duration::from_secs(60);
 
 /// ESC.
 const ESC: &str = "\u{1b}";
+/// Ends a title.
+const BEL: &str = "\u{7}";
 
 /// Runs the main run loop for a moment.
 fn spin(seconds: f64) {
@@ -1349,6 +1351,9 @@ fn run(dir: &Path) {
     });
     section("a field of rows stands in its box", &mut failures, || {
         field_rows_stand_in_their_boxes(mtm, &window, frame_rect, dir);
+    });
+    section("a tab says what a view shows", &mut failures, || {
+        the_name_follows_what_the_view_shows(mtm, &window, frame_rect, dir);
     });
     section(
         "a page's fields follow the pane's size",
@@ -4057,6 +4062,53 @@ fn fields_host(pane: &TerminalPane) -> Option<NSRect> {
                 .contains("BateriPageFieldsHost")
         })
         .map(|view| view.frame())
+}
+
+/// While a program's view is up, the pane is called by the program and what the view shows: what the
+/// program opened it as, then what the program writes as the terminal's title, which its host
+/// reads although the view covers the screen. The header over the pane says the same, and when the
+/// view is gone the terminal's own title is back.
+fn the_name_follows_what_the_view_shows(
+    mtm: MainThreadMarker,
+    window: &NSWindow,
+    frame_rect: NSRect,
+    dir: &Path,
+) {
+    let (pane, mut program) = open_pane(mtm, window, frame_rect, &dir.join("named"), PANE + 81);
+    pane.set_visibility(true);
+    let session = Arc::clone(pane.session().expect("a session"));
+    let name = || session.pane_title().whole();
+    let header = || pane.view_head().and_then(|head| head.words.title);
+    // The shell's word for the command it runs, as oh-my-zsh writes it.
+    program.say(&format!("{ESC}]2;pencere-test ~/photos{BEL}"));
+    until("the shell's title", || name() == "pencere-test ~/photos");
+    program.say(&format!("{ESC}[?1049h"));
+    let token = program.hello_kind("lua");
+    program.open_script(&token, FOLLOW_PAGE);
+    program.supply(&[("page.lua", "text/x-lua", FOLLOW_PAGE.as_bytes())]);
+    until("the view", || pane.view_head().is_some());
+    assert_eq!(name(), "Pencere Test Keys", "what the view was opened as");
+    assert_eq!(header().as_deref(), Some("Keys"));
+    assert!(session.pane_title().view);
+    // The program says what it shows, for any terminal: its name and the thing.
+    program.say(&format!("{ESC}]2;Pencere Test · Photos{BEL}"));
+    until("the program's title", || name() == "Pencere Test Photos");
+    assert_eq!(header().as_deref(), Some("Photos"));
+    // It takes the title back, and the view is what it was opened as.
+    program.say(&format!("{ESC}]2;{BEL}"));
+    until("the opened name again", || name() == "Pencere Test Keys");
+    program.say(&format!("{ESC}]2;Pencere Test{BEL}"));
+    until("the program's name alone", || name() == "Pencere Test");
+    assert_eq!(header(), None);
+    program.bye(&token);
+    until("the view to go", || pane.view_head().is_none());
+    assert!(!session.pane_title().view);
+    assert_eq!(
+        name(),
+        "Pencere Test",
+        "the terminal's title as it was left"
+    );
+    pane.close();
 }
 
 /// The page's fields are over the pane as the pane is, after every size it is given: a floating

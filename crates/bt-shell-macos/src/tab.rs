@@ -420,8 +420,9 @@ impl PaneHost for TabHost {
     }
 
     fn program_changed(&self, _pane: u64) {
+        // The window's title too: a program's view that comes or goes brings its name or takes it.
         if let Some(window) = self.tab().and_then(|tab| tab.window()) {
-            window.refresh_bar();
+            window.refresh_title();
         }
     }
 
@@ -606,6 +607,8 @@ define_class!(
 pub(crate) struct TabHeading {
     pub(crate) title: Option<String>,
     pub(crate) place_len: usize,
+    /// The place is what a program's view shows, and no server's name (`PaneTitle::view`).
+    pub(crate) view: bool,
     pub(crate) server: Option<String>,
 }
 
@@ -2059,6 +2062,7 @@ impl TerminalTab {
                 own
             }),
             place_len,
+            view: said.view,
             server: said.server,
         }
     }

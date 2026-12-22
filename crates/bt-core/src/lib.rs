@@ -65,6 +65,7 @@ mod history;
 mod identity;
 mod input;
 mod link;
+pub mod names;
 mod notify;
 mod ordinary;
 pub mod pencere;

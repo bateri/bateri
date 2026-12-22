@@ -25,6 +25,7 @@ of every installed copy. A version without a section is not released.
 
 ### Changed
 
+- **A tab says what a program pane shows.** It reads `lspen photos`, the program and then what is open in it, instead of the command that started it, and follows the program as that changes. The pane's header does the same.
 - **Quitting keeps your programs running.** ⌘Q closes the windows without asking, and the next launch shows the same programs again. Quit and End Programs (⌥⌘Q), now always in the menu, is the quit that ends them and forgets the windows.
 - **The settings for reopening and for keeping programs running are gone.** `restore_windows` and `keep_running` are no longer read; windows always come back.
 - **A terminal waiting to be started again is listed as `sleeping`** by `bateri ls`.

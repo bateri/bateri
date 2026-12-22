@@ -797,8 +797,22 @@ pub(crate) struct Desk {
     /// The program of the view runs on another machine: read when the view opened
     /// ([`Discard`]).
     elsewhere: AtomicBool,
+    /// What the running view was opened as, for the pane's name ([`Desk::named`]). A leaf lock:
+    /// the name is read for every tab the bar draws, and `inner` can be busy with a file.
+    named: Mutex<Option<Named>>,
+    /// The program has set the terminal's title since it asked for its view ([`Desk::title_said`]).
+    titled: AtomicBool,
     /// The time ([`QUIT_WINDOW`]).
     clock: Clock,
+}
+
+/// What a running view was opened as ([`Desk::named`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Named {
+    /// What the program calls itself.
+    pub(crate) program: Option<String>,
+    /// What it called the view when it opened it.
+    pub(crate) title: Option<String>,
 }
 
 /// How long after the person asked the program to quit an end mark that the host cannot check
@@ -838,6 +852,8 @@ struct Inner {
     /// session cleaned it: the name a link is handed to a program by ([`Desk::hosted`]). `None`
     /// while no view runs.
     program: Option<String>,
+    /// A view was opening or open when the actions were last taken out ([`lives`]).
+    lived: bool,
 }
 
 /// The program of the view that runs, as a terminal looks for the one to hand something to
@@ -933,6 +949,7 @@ impl Desk {
                 theme,
                 ends: Ends::default(),
                 program: None,
+                lived: false,
             }),
             slots: Mutex::new(Slots {
                 parked: VecDeque::new(),
@@ -947,6 +964,8 @@ impl Desk {
             flow,
             discard,
             elsewhere: AtomicBool::new(false),
+            named: Mutex::new(None),
+            titled: AtomicBool::new(false),
             clock,
         }
     }
@@ -1090,6 +1109,20 @@ impl Desk {
     /// ([`Conversing::page_context`]).
     pub(crate) fn page_context(&self) -> Option<String> {
         lock(&self.inner).conversation.page_context()
+    }
+
+    /// What the view that runs was opened as, and whether the terminal's title is the program's own
+    /// word of it since. `None` while no view runs.
+    pub(crate) fn named(&self) -> Option<(Named, bool)> {
+        let named = lock(&self.named).clone()?;
+        Some((named, self.titled.load(Ordering::Acquire)))
+    }
+
+    /// The terminal's title was set (`true`) or taken back (`false`). Whether that is news of the
+    /// running view's name even where the title reads as it did: the program may say the very words
+    /// the shell had put there. Called under the `Term` lock.
+    pub(crate) fn title_said(&self, set: bool) -> bool {
+        self.titled.swap(set, Ordering::AcqRel) != set && lock(&self.named).is_some()
     }
 
     /// The program of the view that runs and what it takes while it runs; `None` while no view
@@ -1457,6 +1490,10 @@ impl Desk {
                 // the module's frames that wait are dropped (the one under way is finished).
                 Action::StartView(ref start) => {
                     inner.program = start.program.clone();
+                    *lock(&self.named) = Some(Named {
+                        program: start.program.clone(),
+                        title: start.title.clone(),
+                    });
                     self.flow.begin();
                     // Where the program is **now**: the discard that follows its end is told
                     // this, whatever the shell has forgotten of the session by then. The shell's
@@ -1468,6 +1505,7 @@ impl Desk {
                 Action::DestroyView => {
                     self.flow.end();
                     inner.program = None;
+                    *lock(&self.named) = None;
                     kept.push(action);
                 }
                 other => kept.push(other),
@@ -1480,7 +1518,15 @@ impl Desk {
         if !lives(state) {
             inner.ends = Ends::default();
             inner.program = None;
+            *lock(&self.named) = None;
         }
+        // The reader stands behind the `open` that brought the state here, so a title it has read
+        // is from before it (the shell's, that names the command it runs) and one it will read is
+        // the program's.
+        if lives(state) && !mem::replace(&mut inner.lived, lives(state)) {
+            self.titled.store(false, Ordering::Release);
+        }
+        inner.lived = lives(state);
         let waiting = waits(state);
         let mut slots = lock(&self.slots);
         let moved = waiting != slots.waiting;

@@ -655,6 +655,38 @@ fn a_program_that_says_what_it_takes_is_found_and_handed_only_that() {
     assert!(!desk.hand_over(&address, |bytes| pane.rig.reply(bytes)));
 }
 
+/// A tab names the program and what its view shows: what the view was opened as until the program
+/// sets the terminal's title, which a title from before the view (the shell's, that names the
+/// command it runs) is not. Both end with the view.
+#[test]
+fn a_running_view_has_a_name_and_a_title_said_before_it_is_not_its_own() {
+    let (rig, _, _) = Rig::new(true);
+    let mut pane = Pane::new(rig);
+    let rig = Arc::clone(&pane.rig);
+    let desk = rig.desk.as_ref().expect("a desk");
+    // The shell names the command it runs, before there is a view: no news of one.
+    assert!(!desk.title_said(true));
+    assert_eq!(desk.named(), None);
+    pane.feed(ALTERNATE_SCREEN);
+    open_a_view(&mut pane);
+    let named = Named {
+        program: Some("containers".to_owned()),
+        title: Some("Containers".to_owned()),
+    };
+    assert_eq!(desk.named(), Some((named.clone(), false)));
+    // The program's own title is news even in the words the shell had put there, once.
+    assert!(desk.title_said(true));
+    assert_eq!(desk.named(), Some((named.clone(), true)));
+    assert!(!desk.title_said(true));
+    // It takes its title back: the view is what it was opened as again.
+    assert!(desk.title_said(false));
+    assert_eq!(desk.named(), Some((named, false)));
+    desk.title_said(true);
+    desk.apply(|_| {}, |conversation| conversation.close_view());
+    assert_eq!(desk.named(), None);
+    assert!(!desk.title_said(false));
+}
+
 /// A program that says nothing of what it takes is not sent anything, and is not offered as a
 /// program that takes (the terminal opens an address in the system's browser instead).
 #[test]

@@ -3598,6 +3598,7 @@ impl Chip {
             side,
             band,
             place_len,
+            view,
             server_tone,
             server,
         } = look;
@@ -3731,7 +3732,9 @@ impl Chip {
             // SAFETY: as above.
             (CHIP_TEXT, unsafe { NSFontWeightMedium }, color, CHIP_PAD)
         };
-        let written = (place_len, server_tone);
+        // What a view shows is no server's name.
+        let place_tone = server_tone.filter(|_| !*view);
+        let written = (place_len, place_tone);
         let replaced = iv.place_len.replace(written) != written;
         if changed || replaced || text.stringValue().to_string() != *title {
             let font = NSFont::systemFontOfSize_weight(size_pt, weight);
@@ -3742,12 +3745,7 @@ impl Chip {
                 Some(cut) => {
                     let (who, place) = title.split_at(cut);
                     text.setAttributedStringValue(&placed_title(
-                        who,
-                        place,
-                        server_tone,
-                        &font,
-                        color,
-                        palette,
+                        who, place, place_tone, &font, color, palette,
                     ));
                 }
                 None => text.setStringValue(&NSString::from_str(title)),
@@ -3933,6 +3931,8 @@ struct Look<'a> {
     title: &'a str,
     /// How many bytes at the title's end say where (`Label::place_len`): a step quieter.
     place_len: usize,
+    /// The title's end is what a program's view shows (`Label::view`).
+    view: bool,
     /// The server's colour, where the tab stands on one: its name in the title and the dot on a
     /// program's tile.
     server_tone: Option<u32>,
@@ -4030,6 +4030,7 @@ impl Seen {
             title,
             // A notice after the title leaves its end no place of the title's.
             place_len: if noticed { 0 } else { label.place_len },
+            view: label.view,
             server_tone: label
                 .server
                 .as_ref()
@@ -5449,6 +5450,9 @@ pub(crate) struct Label {
     /// How many bytes at the title's end say where the shell is (`TerminalTab::heading`):
     /// a row says them a step quieter than what runs there.
     pub(crate) place_len: usize,
+    /// The title's end is what a program's view shows, and no server's name: it is said in the
+    /// quiet ink and never in the server's colour.
+    pub(crate) view: bool,
     /// The server the tab's focused pane stands on (`TerminalTab::server`); `None` on this
     /// computer.
     pub(crate) server: Option<String>,
@@ -9528,6 +9532,7 @@ mod tests {
             tab,
             title: format!("tab {tab}"),
             place_len: 0,
+            view: false,
             server: None,
             indicator: None,
             emblem: Emblem {

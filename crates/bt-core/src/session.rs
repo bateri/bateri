@@ -2476,6 +2476,7 @@ impl Adapter {
     /// Writes the title slot; **if it changed**, [`Wake::title_changed`] after
     /// the leaf lock is released. Called while the `Term` lock is held.
     fn store_title(&self, title: Option<String>) {
+        let named = (self.0.desk.as_ref()).is_some_and(|desk| desk.title_said(title.is_some()));
         let changed = {
             let mut slot = lock(&self.0.title);
             if *slot == title {
@@ -2486,7 +2487,7 @@ impl Adapter {
                 true
             }
         };
-        if changed {
+        if changed || named {
             self.0.wake.title_changed();
         }
     }
@@ -10853,7 +10854,17 @@ impl Session {
     /// [`Self::title`] in its two parts: what a pane's header says, and where a tab's row goes
     /// quieter.
     ///
+    /// While a program's view covers the pane it is the program's name and what the view shows
+    /// ([`Self::view_title`]), whatever the shell had called the command it runs.
     pub fn pane_title(&self) -> crate::PaneTitle {
+        if let Some((view, shown)) = self.view_named() {
+            let remote = lock(&self.shell).context.remote_label().map(str::to_owned);
+            let title =
+                crate::shell::title_of_view(view.program.as_deref(), shown, remote.as_deref());
+            if let Some(title) = title {
+                return title;
+            }
+        }
         let osc = lock(&self.adapter.0.title).clone();
         let (cwd, remote, shell, server_shell, server_prompt, before) = {
             let log = lock(&self.shell);
@@ -10880,6 +10891,25 @@ impl Session {
                 before_remote: before.as_deref(),
             },
         )
+    }
+
+    /// What the program's view shows now, when one covers the pane (`Some(None)`: it says no more than
+    /// the program's name): the terminal's title if the program has set one since it asked for the
+    /// view, else the title it opened the view with. The program's name at its start is left out.
+    pub fn view_title(&self) -> Option<Option<String>> {
+        self.view_named().map(|(_, shown)| shown)
+    }
+
+    /// The view that runs and what it shows ([`Self::view_title`]).
+    fn view_named(&self) -> Option<(pencere::Named, Option<String>)> {
+        let (view, said) = self.adapter.0.desk.as_ref()?.named()?;
+        let title = lock(&self.adapter.0.title)
+            .clone()
+            .filter(|title| said && !title.trim().is_empty())
+            .or_else(|| view.title.clone());
+        let shown =
+            title.and_then(|title| crate::names::shown_by_view(view.program.as_deref(), &title));
+        Some((view, shown))
     }
 
     /// The name of the shell this pane runs, for its title ([`Self::pane_title`]): `zsh`. Told

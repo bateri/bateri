@@ -30,12 +30,8 @@ pub const QUIT_KEY: &str = "⌃C";
 /// with no words would not say that what is under it is a program's.
 const UNNAMED: &str = "A program's view";
 
-/// The most characters of a title the strip keeps. A design constant, not measured: a
-/// sentence-long title would push the rest off the strip before the width could cut it.
-pub const TITLE_LIMIT: usize = 48;
-
-/// The most characters of a place or a program's name the strip keeps (the same reason).
-pub const NAME_LIMIT: usize = 32;
+pub(crate) use bt_core::names::clean;
+pub use bt_core::names::{NAME_LIMIT, TITLE_LIMIT};
 
 /// What the strip says, each part ready to be drawn; a part that is `None` is not drawn.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +82,13 @@ pub fn strip(title: Option<&str>, place: Option<&str>, program: Option<&str>) ->
     }
 }
 
+/// `strip` with the view's title as it is now: a program goes on naming what it shows while its
+/// view is up ([`bt_core::Session::view_title`]), and the place, the program and the way out are
+/// what they were.
+pub fn retitled(strip: &Strip, title: Option<&str>) -> Strip {
+    self::strip(title, strip.place.as_deref(), strip.program.as_deref())
+}
+
 /// The name the strip calls the program by: what the program calls itself (`said`: the
 /// `program` of its `open`), as long as something is left of it once it is cleaned, else
 /// what the application reads in the pane (`read`: the process in front, the server's word for
@@ -94,53 +97,6 @@ pub fn strip(title: Option<&str>, place: Option<&str>, program: Option<&str>) ->
 pub fn program_name<'a>(said: Option<&'a str>, read: Option<&'a str>) -> Option<&'a str> {
     said.filter(|text| !clean(text, NAME_LIMIT).is_empty())
         .or(read)
-}
-
-/// `text` as the strip may show it: control characters gone, line breaks and runs of spaces one
-/// space, the characters that hide or reverse text gone, and at most `limit` characters with a
-/// trailing "…" when it was cut.
-pub(crate) fn clean(text: &str, limit: usize) -> String {
-    let mut out = String::new();
-    let mut gap = false;
-    for c in text.chars() {
-        if c.is_whitespace() {
-            gap = !out.is_empty();
-            continue;
-        }
-        if c.is_control() || hides_or_reverses(c) {
-            continue;
-        }
-        if gap {
-            out.push(' ');
-            gap = false;
-        }
-        out.push(c);
-    }
-    if out.chars().count() <= limit {
-        return out;
-    }
-    // One character of the limit is the ellipsis; a space or a joiner before it would dangle.
-    let end = out
-        .char_indices()
-        .nth(limit.saturating_sub(1))
-        .map_or(out.len(), |(at, _)| at);
-    let kept = out[..end].trim_end_matches(|c: char| c.is_whitespace() || c == '\u{200d}');
-    format!("{kept}…")
-}
-
-/// The characters that take no room but change what reads: zero-width spaces and marks, the
-/// embeddings and overrides of text direction, and the byte-order mark. The zero-width joiner
-/// is not among them: an emoji sequence is made with it.
-fn hides_or_reverses(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200b}'..='\u{200c}'
-            | '\u{200e}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}'
-    )
 }
 
 #[cfg(test)]
@@ -185,6 +141,17 @@ mod tests {
             strip.quit_tip,
             "Sends ⌃C to the program. The shell comes back."
         );
+    }
+
+    #[test]
+    fn a_view_that_is_named_again_keeps_where_it_runs_and_its_way_out() {
+        let opened = strip(Some("Files"), Some("prod"), Some("lspen"));
+        let now = retitled(&opened, Some("photos"));
+        assert_eq!(now.title.as_deref(), Some("photos"));
+        assert_eq!(now.place, opened.place);
+        assert_eq!(now.program, opened.program);
+        assert_eq!(now.quit_tip, opened.quit_tip);
+        assert_eq!(retitled(&opened, None).title, None);
     }
 
     #[test]

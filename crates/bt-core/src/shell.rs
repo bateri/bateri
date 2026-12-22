@@ -1691,6 +1691,9 @@ pub struct PaneTitle {
     /// The server the pane stands on, as shown; `None` on this computer. A tab's row says
     /// [`Self::place`] in the server's colour; beside a program's title the summary card has it.
     pub server: Option<String>,
+    /// A program's view covers the pane: [`Self::who`] is the program and [`Self::place`] what it
+    /// shows (`lspen photos`), which is no server's name.
+    pub view: bool,
 }
 
 impl PaneTitle {
@@ -1699,6 +1702,7 @@ impl PaneTitle {
             who,
             place: None,
             server: None,
+            view: false,
         }
     }
 
@@ -1731,8 +1735,12 @@ impl PaneTitle {
     }
 
     /// What a group made for this tab is named after ([`Self::whole`] would name it `zsh api`):
-    /// where it stands, the server rather than the server's folder, else what runs there.
+    /// where it stands, the server rather than the server's folder, else what runs there (a view's
+    /// program: what it shows now is no name for a group).
     pub fn group_seed(&self) -> &str {
+        if self.view {
+            return self.server.as_deref().unwrap_or(&self.who);
+        }
         match (&self.place, &self.server) {
             (Some(_), Some(server)) => server,
             (Some(place), None) => place,
@@ -1815,6 +1823,7 @@ pub(crate) fn title_of(
             format!("{host} · {}", folder_of(dir, None))
         }),
         server: Some(host.to_owned()),
+        view: false,
     };
     if let Some(host) = remote {
         let said = osc_title.filter(|title| here.before_remote != Some(*title));
@@ -1841,10 +1850,33 @@ pub(crate) fn title_of(
             who: shell.to_owned(),
             place,
             server: None,
+            view: false,
         },
         (None, Some(folder)) => PaneTitle::only(folder),
         (None, None) => PaneTitle::only("bateri".to_owned()),
     }
+}
+
+/// A pane's name while a program's view covers it: the program, and what it shows. `None` when the
+/// program gave neither; the name is [`title_of`]'s then.
+pub(crate) fn title_of_view(
+    program: Option<&str>,
+    shown: Option<String>,
+    remote: Option<&str>,
+) -> Option<PaneTitle> {
+    let program = program
+        .map(|name| crate::names::clean(name, crate::names::NAME_LIMIT))
+        .filter(|name| !name.is_empty());
+    let (who, place) = match (program, shown) {
+        (Some(program), shown) => (program, shown),
+        (None, shown) => (shown?, None),
+    };
+    Some(PaneTitle {
+        who,
+        place,
+        server: remote.map(str::to_owned),
+        view: true,
+    })
 }
 
 /// The mirror's current state — the single answer to whether the dock is drawn.
@@ -10628,6 +10660,25 @@ mod tests {
             prompt,
         );
         assert_eq!(left.whole(), "zsh api");
+    }
+
+    #[test]
+    fn a_program_in_its_view_is_named_with_what_it_shows() {
+        let shown = Some("photos".to_owned());
+        let title = title_of_view(Some("lspen"), shown.clone(), Some("rasp")).expect("a name");
+        assert_eq!(title.whole(), "lspen photos");
+        assert_eq!(title.place.as_deref(), Some("photos"));
+        assert_eq!(title.server.as_deref(), Some("rasp"));
+        // A group is not named for what a program happens to show.
+        assert_eq!(title.group_seed(), "rasp");
+        let here = title_of_view(Some("lspen"), shown.clone(), None).expect("a name");
+        assert_eq!(here.group_seed(), "lspen");
+        // Nothing to add, no name, neither.
+        let bare = title_of_view(Some("lspen"), None, None).expect("a name");
+        assert_eq!(bare.whole(), "lspen");
+        let unnamed = title_of_view(Some(" \u{200b}"), shown, None).expect("a name");
+        assert_eq!(unnamed.whole(), "photos");
+        assert_eq!(title_of_view(None, None, None), None);
     }
 
     #[test]

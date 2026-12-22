@@ -880,6 +880,10 @@ shows one group at a time instead (see **In the title row** below).
   Undo Move takes any of them back (not when a window that held only what was
   carried closed with it). A window with no group slides the rows of its column
   as it always did.
+- **What a tab says.** The shell and its folder (`zsh api`), or the title the
+  program in it gives the terminal. A program that draws its own view is said
+  with what it shows (`lspen photos`), and the pane's header says the same. A
+  name you give the tab comes before all of them.
 - **Long names.** A tab's name in the title row or the column and a group
   button's name do not end in "…" where they do not fit: the last 22 pt fade
   out. The card that opens under the pointer says a tab's whole name; the
