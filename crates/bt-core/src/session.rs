@@ -33537,12 +33537,22 @@ e\\314\\201.'; sleep 5";
         /// then the tty coming back to the shell, as at a prompt.
         fn then(name: &str, after: &str) -> Self {
             // `-isig`: a ⌃C written to the pane is a byte for the reader, not
-            // the signal that would end it.
+            // the signal that would end it. Before `set -m`: a job is handed the tty, and one that
+            // sets its modes before it has it is stopped.
             let script = format!(
-                "set -m; stty -opost -icanon -echo -isig; cat \"$1\" & \
+                "stty -opost -icanon -echo -isig; set -m; cat \"$1\" & \
                  sh -c 'echo $$ > \"$3\"; exec cat > \"$2\"' sh \"$1\" \"$2\" \"$3\"{after}"
             );
-            Self::start(name, &script, None)
+            let program = Self::start(name, &script, None);
+            // A program that writes is in front of its shell, and one that said hello while the
+            // shell still held the tty would be taken for the shell and never be answered.
+            let reader = program.reader_pid();
+            wait_until(
+                "the program to hold the tty",
+                Duration::from_secs(10),
+                || program.in_front() == Some(reader),
+            );
+            program
         }
 
         /// A pane whose child is the program itself, started in a shell's place: no `set -m`,
@@ -33631,12 +33641,17 @@ e\\314\\201.'; sleep 5";
             assert_eq!(unsafe { libc::kill(self.reader_pid(), libc::SIGKILL) }, 0);
             let shell = i32::try_from(self.session.child_pid().expect("a pid")).expect("a pid");
             wait_until("the shell to hold the tty", Duration::from_secs(10), || {
-                self.session.with_pty_fd(|master| {
-                    use std::os::fd::AsRawFd as _;
-                    // SAFETY: the master is open for the call.
-                    (unsafe { libc::tcgetpgrp(master.as_raw_fd()) } == shell).then_some(())
-                }) == Some(())
+                self.in_front() == Some(shell)
             });
+        }
+
+        /// The process group that holds the tty.
+        fn in_front(&self) -> Option<i32> {
+            self.session.with_pty_fd(|master| {
+                use std::os::fd::AsRawFd as _;
+                // SAFETY: the master is open for the call.
+                Some(unsafe { libc::tcgetpgrp(master.as_raw_fd()) })
+            })
         }
 
         /// The program writes.
@@ -33659,12 +33674,22 @@ e\\314\\201.'; sleep 5";
 
         /// Waits until the session has written `count` frames; returns them.
         fn wait_written(&self, count: usize) -> Vec<::pencere_host::frame::Message> {
-            let mut frames = Vec::new();
-            wait_until("the session's frames", Duration::from_secs(10), || {
-                frames = self.written();
-                frames.len() >= count
-            });
-            frames
+            let began = Instant::now();
+            loop {
+                let frames = self.written();
+                if frames.len() >= count {
+                    return frames;
+                }
+                assert!(
+                    began.elapsed() < Duration::from_secs(10),
+                    "{count} frames of the session, got {frames:?}; the input {:?}, {:?} holds the \
+                     tty, the program is {}",
+                    String::from_utf8_lossy(&self.input()),
+                    self.in_front(),
+                    self.reader_pid()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
 
         fn state(&self) -> Option<crate::pencere::State> {
