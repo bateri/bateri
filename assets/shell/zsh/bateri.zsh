@@ -69,6 +69,11 @@ source ${ZDOTDIR:-${0:A:h}}/zdotdir.zsh || return 1
 # `source`d at the top level, and for the same reason (its `typeset`s).
 source ${ZDOTDIR:-${0:A:h}}/dock.zsh || return 1
 
+# A PROGRAM TO BRING BACK after a restart is `resume.zsh`'s, shared with the remote wrapper: it
+# takes `KABLO_RUN_FILE` out of the environment here, before the user's files, and runs the
+# command at the first prompt. Without the file the shell is the user's.
+[[ -r ${ZDOTDIR:-${0:A:h}}/resume.zsh ]] && source ${ZDOTDIR:-${0:A:h}}/resume.zsh
+
 # The dock's decisions, once per shell (`.zshenv` is read by every zsh).
 if (( ! ${+__bateri_dock} )); then
   # WHETHER THERE IS A DOCK IN THIS SESSION. A single variable, because it is a
@@ -240,6 +245,8 @@ __bateri_hooks() {
   if [[ -n $__bateri_bin ]] && (( ! ${+aliases[ssh]} && ! ${+functions[ssh]} )); then
     ssh() { __bateri_ssh "$@" }
   fi
+  # LAST: the line that brings a program back is put in place behind everything else.
+  (( $+functions[__bateri_resume_setup] )) && __bateri_resume_setup
 }
 
 # Runs the user's `ssh`: as a terminal kept on the server when bateri says so,

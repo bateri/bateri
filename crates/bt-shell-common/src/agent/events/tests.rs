@@ -325,7 +325,7 @@ fn a_pane_is_placed_where_it_is_and_closed_when_the_terminal_has_none() {
 #[test]
 fn what_a_terminals_row_says_is_told_by_the_key_that_changed() {
     type Change = fn(&mut Row);
-    let cases: [(&str, Change); 10] = [
+    let cases: [(&str, Change); 11] = [
         ("program_changed", |row| {
             row.status.program = Some(b"npm".to_vec());
         }),
@@ -334,6 +334,9 @@ fn what_a_terminals_row_says_is_told_by_the_key_that_changed() {
         }),
         ("directory_changed", |row| {
             row.status.cwd = Some(b"/srv/web".to_vec());
+        }),
+        ("resume_changed", |row| {
+            row.status.resume = Some(b"claude".to_vec());
         }),
         ("size_changed", |row| row.status.size.cols = 120),
         ("label_changed", |row| {
@@ -1155,8 +1158,8 @@ fn apply(state: &mut State, event: &Event) {
             state.placements.remove(&at);
         }
         "terminal_ended" | "terminal_changed" | "program_changed" | "size_changed"
-        | "directory_changed" | "label_changed" | "secret_changed" | "title_changed"
-        | "reply_changed" | "view_changed" => {
+        | "directory_changed" | "resume_changed" | "label_changed" | "secret_changed"
+        | "title_changed" | "reply_changed" | "view_changed" => {
             put(state.terminals.entry(key_of(event)).or_default());
         }
         "program_status_changed" => {

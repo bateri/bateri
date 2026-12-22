@@ -48,6 +48,13 @@ fi
 unset BATERI_HISTFILE
 set +o posix
 
+# A PROGRAM TO BRING BACK after a restart is `resume.bash`'s, shared with the Mac's own
+# wrapper: it takes `KABLO_RUN_FILE` out of the environment here, before the user's files, and
+# runs the command at the first prompt. Without the file the shell is the user's.
+if [[ -r ${BASH_SOURCE[0]%/*}/resume.bash ]]; then
+  . "${BASH_SOURCE[0]%/*}/resume.bash"
+fi
+
 if [ -r /etc/profile ]; then
   . /etc/profile
 fi
@@ -225,4 +232,23 @@ else
   # First, so `$?` is still the command's when it runs; appended to whatever the
   # user's files set (a bash 5.1 array keeps its other elements).
   PROMPT_COMMAND="__bateri_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+fi
+
+# A program brought back is a block of its own (`resume.bash`): the anchor on the line that
+# names it, the line handed back to the grid where there is a dock, and what `PS0` prints in
+# front of a command. Without blocks it is only the line.
+__bateri_resume_open() {
+  if [[ -z $__bateri_blocks ]]; then
+    printf '%s\n' "$1"
+    return
+  fi
+  printf '\033]8;;bateri://rblock/%s.%s\007%s\n' "$__bateri_rshell" "$__bateri_block" "$1"
+  if (( __bateri_dock )); then
+    printf '\033]8133;bt_remote=%s.%s;e\007' "$__bateri_rshell" "$__bateri_block"
+  fi
+  printf '\033]8;;\a\033]133;C;bt_remote=%s.%s\007\033[22t' "$__bateri_rshell" "$__bateri_block"
+  __bateri_ran=1
+}
+if declare -F __bateri_resume_arm > /dev/null; then
+  __bateri_resume_arm
 fi

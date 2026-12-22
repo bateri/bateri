@@ -59,6 +59,14 @@ set -g __bateri_list 1
 test "$BATERI_COMPLETE" = off; and set -g __bateri_list 0
 set -e BATERI_DOCK BATERI_COMPLETE
 
+# A PROGRAM TO BRING BACK after a restart is `resume.fish`'s, shared with the server's
+# wrapper: it takes `KABLO_RUN_FILE` out of the environment and runs the command at the first
+# prompt. Without the file the shell is the user's.
+set -l __bateri_resume_file (status dirname)/../resume.fish
+if test -r $__bateri_resume_file
+    source $__bateri_resume_file
+end
+
 status is-interactive; or return
 
 # `bateri`, the agent's command, as the app wrote it to this Mac (`bin/bateri` under
@@ -173,6 +181,12 @@ function __bateri_end --on-event fish_postexec
         # window itself as it draws the prompt (`fish_title`), after this.
         printf '\e[23t'
     end
+end
+
+# The anchor of the block a program brought back is (`resume.fish`): no prompt is drawn in
+# front of it to carry one.
+function __bateri_resume_anchor
+    printf '\e]8;;bateri://block/%s\a' $__bateri_block
 end
 
 # Right before a command runs: the line is finished (`8133;e`, with a dock), the

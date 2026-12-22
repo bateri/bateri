@@ -131,6 +131,77 @@ bt_login() {
   exec "${SHELL:-/bin/sh}" -l
 }
 
+# A PROGRAM TO BRING BACK after a restart (`KABLO_RUN_FILE`: kablo's pending command, one
+# argument a line) is the integrated shell's job (`resume.*`, beside its files). A shell without
+# the integration would never read it, so it is started from here: behind the login shell's
+# startup files, as `sh`'s arguments — no argument is read as shell text —, with the program
+# found on `PATH` or given by its absolute path, never a builtin. The login shell follows it.
+# It cannot be stopped there: no shell above it could take it back.
+bt_resume() {
+  bt_file=${KABLO_RUN_FILE-}
+  unset KABLO_RUN_FILE
+  if [ -z "$bt_file" ] || [ ! -r "$bt_file" ]; then
+    return 0
+  fi
+  set --
+  while IFS= read -r bt_line; do
+    set -- "$@" "$bt_line"
+  done <"$bt_file"
+  rm -f "$bt_file"
+  [ $# -gt 0 ] || return 0
+  # shellcheck disable=SC2016
+  bt_run='trap : INT QUIT
+bt_from_dir=$1
+shift
+bt_program=
+case $1 in
+  /*) bt_program=$1 ;;
+  *)
+    set -f
+    IFS=:
+    for bt_from in $PATH; do
+      if [ -f "${bt_from:-.}/$1" ] && [ -x "${bt_from:-.}/$1" ]; then
+        bt_program=${bt_from:-.}/$1
+        break
+      fi
+    done
+    unset IFS
+    set +f
+    ;;
+esac
+if [ -n "$bt_program" ]; then
+  bt_name=${1##*/}
+  if [ "$bt_name" = sh ]; then
+    case ${2-} in */*) bt_name=${2##*/} ;; esac
+  fi
+  shift
+  if cd -- "$bt_from_dir"; then
+    printf "\033[2mbateri: resuming %s\033[22m\n" "$(printf %s "$bt_name" | tr -d "[:cntrl:]")"
+    "$bt_program" "$@"
+  fi
+else
+  printf "bateri: %s: command not found\n" "$(printf %s "$1" | tr -d "[:cntrl:]")" >&2
+fi
+exec "${SHELL:-/bin/sh}" -l'
+  case ${SHELL##*/} in
+    sh | bash | zsh | dash | ash | ksh | mksh)
+      exec "$SHELL" -l -i -c 'exec /bin/sh -c "$@"' bateri "$bt_run" bateri "$PWD" "$@"
+      ;;
+    fish)
+      exec "$SHELL" -l -i -c 'exec /bin/sh -c $argv' "$bt_run" bateri "$PWD" "$@"
+      ;;
+    *)
+      exec /bin/sh -c "$bt_run" bateri "$PWD" "$@"
+      ;;
+  esac
+}
+
+# A plain login shell, the program to bring back first.
+bt_plain() {
+  bt_resume
+  bt_login
+}
+
 # 1. The motd: Ubuntu's PAM writes the dynamic one at every login (also this
 # one) and prints it before the static file; the two can be one file. Not for
 # a terminal `kablo bateri` starts (no nonce): that is no login.
@@ -149,7 +220,7 @@ case $bt_shell in
   zsh | bash | fish) ;;
   *)
     bt_fault shell
-    bt_login
+    bt_plain
     ;;
 esac
 
@@ -170,7 +241,11 @@ case $bt_shell in
 esac
 if [ ! -r "$bt_dir/$bt_entry" ]; then
   bt_fault write
-  bt_login
+  bt_plain
+fi
+# Files from before a program could be brought back: it is started as for a plain shell.
+if [ -n "${KABLO_RUN_FILE-}" ] && [ ! -r "$bt_dir/$bt_shell/resume.$bt_shell" ]; then
+  bt_resume
 fi
 
 # The remote blocks' parent: the local block of the `ssh`
@@ -254,6 +329,11 @@ case $bt_shell in
       export BATERI_XDG_UNSET
     fi
     export XDG_DATA_DIRS
+    # A program to bring back is run by `resume.fish` as the init command, behind the startup
+    # files.
+    if [ -n "${KABLO_RUN_FILE-}" ]; then
+      exec "$SHELL" -l -C 'if functions -q __bateri_resume; __bateri_resume; end'
+    fi
     bt_login
     ;;
 esac

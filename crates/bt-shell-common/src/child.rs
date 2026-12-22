@@ -305,7 +305,8 @@ impl PaneRuns {
 ///   parent stays `Direct`.
 ///
 /// `shell_args` are the arguments the shell integration needs the shell started with
-/// (bash's `--posix`; empty for every other case): they follow the shell's own name, before the
+/// (bash's `--posix`, fish's init command [`FISH_INIT`]; empty for every other case): they
+/// follow the shell's own name, before the
 /// `-l` on Linux (bash takes its long options first) and inside the `exec` on macOS.
 pub fn shell_command(shell_args: &[String]) -> (Option<(String, Vec<String>)>, ShellParent) {
     shell_command_for(None, shell_args)
@@ -476,6 +477,16 @@ pub fn zsh_wrapper_dir() -> Option<PathBuf> {
 pub fn fish_wrapper_dir() -> Option<PathBuf> {
     script_dir("fish", "vendor_conf.d/bateri.fish")
 }
+
+/// The arguments the fish integration starts the shell with: the init command, run behind
+/// `config.fish` and before the first prompt, that runs a program to bring back after a restart
+/// (`resume.fish`) and does nothing otherwise. The server's bootstrap names the same command
+/// (`boot.sh`). An `if`, whose status is success where there is nothing to run: an init
+/// command's status is what the first prompt sees as `$status`.
+pub const FISH_INIT: [&str; 2] = [
+    "-C",
+    "if functions -q __bateri_resume; __bateri_resume; end",
+];
 
 /// The bash wrapper's directory: `Contents/Resources/shell/bash` in the bundle, the repo's
 /// `assets/shell/bash` in a debug build — resolved like [`zsh_wrapper_dir`], and verified by the
@@ -978,6 +989,16 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::settings::TempRoot;
+
+    pub(crate) mod resume;
+
+    /// The server's bootstrap starts fish with the same init command this Mac's launch gives it.
+    #[test]
+    fn the_bootstrap_names_fishs_init_command() {
+        let boot = include_str!("../../../assets/shell/remote/boot.sh");
+        let named = format!("{} '{}'", super::FISH_INIT[0], super::FISH_INIT[1]);
+        assert!(boot.contains(&named), "boot.sh does not name {named}");
+    }
 
     #[test]
     fn a_pane_says_the_name_of_the_shell_it_was_asked_for_and_none_for_a_program() {
@@ -1611,6 +1632,7 @@ pub(crate) mod tests {
             "complete.zsh",
             "dock.zsh",
             "agents.zsh",
+            "resume.zsh",
             "zdotdir.zsh",
         ] {
             assert!(dir.join(file).is_file(), "{file} missing from the wrapper");
@@ -1639,6 +1661,7 @@ pub(crate) mod tests {
             "complete.zsh",
             "dock.zsh",
             "agents.zsh",
+            "resume.zsh",
             "zdotdir.zsh",
         ] {
             std::fs::copy(source.join(file), wrapper.join(file))
@@ -2503,17 +2526,12 @@ pub(crate) mod tests {
             env.insert((*key).to_owned(), value.clone());
         }
         let dock = env.get("BATERI_DOCK").is_none_or(|value| value != "off");
+        let mut args = super::FISH_INIT.map(str::to_owned).to_vec();
+        args.extend(["-l".to_owned(), "-i".to_owned()]);
         Session::spawn(
-            // `-l -i`: the shape of our session (`login` makes argv[0] `-fish`).
-            shell_options(
-                (
-                    fish.path.display().to_string(),
-                    vec!["-l".to_owned(), "-i".to_owned()],
-                ),
-                home,
-                env,
-                dock,
-            ),
+            // `-l -i` behind the integration's arguments: the shape of our session (`login`
+            // makes argv[0] `-fish`).
+            shell_options((fish.path.display().to_string(), args), home, env, dock),
             Arc::new(SilentWake),
         )
         .expect("could not open the session")

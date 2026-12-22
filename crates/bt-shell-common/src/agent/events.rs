@@ -453,6 +453,14 @@ impl State {
                         .map(String::from_utf8_lossy)
                         .as_deref()),
                 ),
+                (
+                    "resume",
+                    jo(status
+                        .resume
+                        .as_deref()
+                        .map(String::from_utf8_lossy)
+                        .as_deref()),
+                ),
                 ("cols", status.size.cols.to_string()),
                 ("rows", status.size.rows.to_string()),
                 ("label", jo(status.label.as_deref())),
@@ -636,13 +644,14 @@ fn same(a: &Fields, b: &Fields, names: &[&'static str]) -> bool {
 }
 
 /// The kinds a terminal's row is told in, each with the keys it carries.
-const TERMINAL_PARTS: [(&str, &[&str]); 8] = [
+const TERMINAL_PARTS: [(&str, &[&str]); 9] = [
     (
         "program_changed",
         &["program", "front_started", "front_is_own"],
     ),
     ("size_changed", &["cols", "rows"]),
     ("directory_changed", &["directory"]),
+    ("resume_changed", &["resume"]),
     ("label_changed", &["label"]),
     ("secret_changed", &["secret"]),
     ("title_changed", &["title"]),
@@ -662,6 +671,7 @@ const ROW_KEYS: &[&str] = &[
     "front_started",
     "front_is_own",
     "directory",
+    "resume",
     "cols",
     "rows",
     "label",

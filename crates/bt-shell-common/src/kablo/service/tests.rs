@@ -3457,6 +3457,46 @@ fn a_new_terminal_of_a_pane_opened_for_a_program_runs_that_program() {
         .to_vec();
     let expected: Vec<Vec<u8>> = words.iter().map(|word| word.as_bytes().to_vec()).collect();
     assert_eq!(argv, expected);
+    // A program's terminal is started again only while the program has said how to be brought
+    // back, and then by kablo itself: no shell takes it.
+    // The bridge's lock is taken for one look at a time: its threads need it to hear the request.
+    until("told how to keep it", || {
+        rig.world.bridge().kept(&terminal).is_some()
+    });
+    let spec = rig.world.bridge().kept(&terminal).cloned().expect("kept");
+    assert!(spec.only_resume && !spec.takes_resume, "{spec:?}");
+    assert_eq!(spec.program, Some(kablo_proto::v1::ProgramEnd::Closes));
+    assert_eq!(spec.cwd, None);
+}
+
+/// A saved pane that closes with its terminal does not know whether a shell or a program's own
+/// words run there: it says nothing of how to start it again, so what the server was told when
+/// the terminal was first shown stands.
+#[test]
+fn a_pane_that_cannot_say_what_runs_in_it_says_nothing_of_how_to_start_it_again() {
+    let rig = Rig::new("keep-unsaid");
+    pane_named(&rig.world);
+    {
+        let mut info = rig.world.info.lock().expect("lock");
+        info.program_only = true;
+        info.keep_unsaid = true;
+    }
+    let _holder = Holder::new(&rig.socket(), "b-1");
+    let terminal = rig.terminals(1).remove(0);
+    let unsaid = terminal.clone();
+    // A second terminal says it as usual, behind the first on the same hub: once that is heard,
+    // the first one's would have been.
+    {
+        let mut info = rig.world.info.lock().expect("lock");
+        info.program_only = false;
+        info.keep_unsaid = false;
+    }
+    let _second = Holder::new(&rig.socket(), "b-2");
+    let terminal = rig.terminals(2).remove(1);
+    until("told how to keep the second", || {
+        rig.world.bridge().kept(&terminal).is_some()
+    });
+    assert!(rig.world.bridge().kept(&unsaid).is_none());
 }
 
 /// The request is the words and the folder, whatever else a pane says of itself.
@@ -3878,6 +3918,8 @@ fn a_restarted_bateri_shows_the_terminal_the_one_before_made() {
         let bridge = world.bridge();
         let spec = bridge.kept(terminal).expect("told how to keep it");
         assert!(spec.cwd.is_none() && !spec.argv.is_empty(), "{spec:?}");
+        // Its shell brings back the program that said how.
+        assert!(spec.takes_resume && !spec.only_resume, "{spec:?}");
         let (_, view) = bridge.attaches(terminal).pop().expect("an attach");
         assert!(view.expect("a view").revive, "one that sleeps is started");
     };
@@ -5919,6 +5961,67 @@ fn ask_local(rig: &Rig, pane: &PaneUuid) -> Stream {
     .expect("a request");
     rig.service.submit_local(ask);
     stream
+}
+
+#[test]
+fn a_program_of_a_pane_of_this_mac_is_kept_only_while_it_said_how_to_come_back() {
+    let ledger = Arc::new(Ledger::memory());
+    let world = Fake::new(Bridge::new(Age::Current));
+    let rig = Rig::kept(
+        "local-program-kept",
+        world.clone(),
+        ledger.clone(),
+        END_GRACE,
+    );
+    let pane = a_pane();
+    let mut spec = a_shell();
+    crate::open_with::ask_for_program(&mut spec);
+    spec.cwd = Some(b"/srv/app".to_vec());
+    spec.env.push((b"PWD".to_vec(), b"/srv/app".to_vec()));
+    // What the person's shell has goes to the program and is not written down with it.
+    let persons = [("GITHUB_TOKEN".to_owned(), "a-secret".to_owned())];
+    spec.env
+        .insert(0, (b"GITHUB_TOKEN".to_vec(), b"a-secret".to_vec()));
+    let _stream = rig
+        .service
+        .open_local_asked(&pane, spec, MAC, Duration::from_secs(15), |ask| {
+            ask.kept_from(KeptFrom::Program { persons: &persons }, 1000)
+        })
+        .expect("a terminal");
+    let id = ledger.terminals_of(local::ACCOUNT).remove(0);
+    until("told how to keep it", || world.bridge().kept(&id).is_some());
+    let spec = world.bridge().kept(&id).cloned().expect("kept");
+    assert!(spec.only_resume && !spec.takes_resume, "{spec:?}");
+    assert_eq!(spec.program, Some(kablo_proto::v1::ProgramEnd::Closes));
+    assert!(spec.cwd.is_none(), "{spec:?}");
+    assert!(spec.env.iter().all(|(name, _)| name != b"PWD"), "{spec:?}");
+    assert!(
+        spec.env.iter().all(|(name, _)| name != b"GITHUB_TOKEN"),
+        "{spec:?}"
+    );
+    assert!(
+        spec.env.iter().any(|(name, _)| name == b"TERM_PROGRAM"),
+        "{spec:?}"
+    );
+}
+
+#[test]
+fn a_shell_of_this_mac_is_kept_saying_that_it_brings_programs_back() {
+    let ledger = Arc::new(Ledger::memory());
+    let world = Fake::new(Bridge::new(Age::Current));
+    let rig = Rig::kept("local-shell-kept", world.clone(), ledger.clone(), END_GRACE);
+    let pane = a_pane();
+    let _stream = rig
+        .service
+        .open_local_asked(&pane, a_shell(), MAC, Duration::from_secs(15), |ask| {
+            ask.kept_from(KeptFrom::Shell { resumes: true }, 1000)
+        })
+        .expect("a terminal");
+    let id = ledger.terminals_of(local::ACCOUNT).remove(0);
+    until("told how to keep it", || world.bridge().kept(&id).is_some());
+    let spec = world.bridge().kept(&id).cloned().expect("kept");
+    assert!(spec.takes_resume && !spec.only_resume, "{spec:?}");
+    assert_eq!(spec.program, None);
 }
 
 #[test]

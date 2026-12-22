@@ -38,6 +38,14 @@ id=${id%\"}
 id=${id##*\"}
 [ -n "$id" ] || exit 0
 
+# A session in which nothing was said yet has no transcript, and Claude Code cannot be asked to
+# resume it: what comes back then is a new conversation.
+transcript=$(printf '%s' "$input" |
+    grep -o '"transcript_path"[[:space:]]*:[[:space:]]*"[^"\\]*"' |
+    head -n 1)
+transcript=${transcript%\"}
+transcript=${transcript##*\"}
+
 encoded() {
     printf '%s' "$1" | base64 | tr -d '\n'
 }
@@ -45,7 +53,10 @@ encoded() {
 # The wrapper brings the resumed Claude back with the same hooks, and the flags it kept, one to
 # a line, go with it.
 argv=$(encoded sh),$(encoded "$HOME/.local/share/bateri/shell/wrap/claude")
-argv=$argv,$(encoded claude),$(encoded --resume),$(encoded "$id")
+argv=$argv,$(encoded claude)
+if [ -z "$transcript" ] || [ -e "$transcript" ]; then
+    argv=$argv,$(encoded --resume),$(encoded "$id")
+fi
 if [ -n "${BATERI_CLAUDE_FLAGS:-}" ]; then
     while IFS= read -r flag; do
         [ -z "$flag" ] || argv=$argv,$(encoded "$flag")

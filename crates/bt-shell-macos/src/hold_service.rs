@@ -855,11 +855,7 @@ pub(crate) fn open_local(
     if goes_with_it {
         ask.goes_with_its_terminal();
     }
-    match kept {
-        KeptFrom::Shell => ask.kept(),
-        KeptFrom::AfterPipe(shell) => ask.kept_after(local::new_session(shell, history).0),
-        KeptFrom::Never => {}
-    }
+    ask.kept_from(kept, history);
     match (service, *state) {
         (Some(service), _) => {
             drop(state);

@@ -225,6 +225,7 @@ fn zsh_wrapper_inventory_is_exactly_what_the_bundle_copies() {
             "bateri.zsh",
             "complete.zsh",
             "dock.zsh",
+            "resume.zsh",
             "zdotdir.zsh"
         ],
         "the assets/shell/zsh inventory changed; `make bundle`'s copy and cmp \
@@ -296,8 +297,8 @@ fn font_inventory_is_exactly_what_the_sums_list() {
     }
 }
 
-/// The fish wrapper's inventory is **exactly** four files, `vendor_conf.d/bateri.fish` and the
-/// functions it reads, `dock.fish`, `complete.fish` and `agents.fish`, one level above
+/// The fish wrapper's inventory is **exactly** five files, `vendor_conf.d/bateri.fish` and the
+/// files it reads, `dock.fish`, `complete.fish`, `agents.fish` and `resume.fish`, one level above
 /// `vendor_conf.d` (fish reads every file of that directory by itself, and these are for the
 /// wrappers alone).
 ///
@@ -335,6 +336,7 @@ fn fish_wrapper_inventory_is_exactly_what_the_bundle_copies() {
             "agents.fish",
             "complete.fish",
             "dock.fish",
+            "resume.fish",
             "vendor_conf.d/bateri.fish"
         ],
         "the assets/shell/fish inventory changed; `make bundle`'s copy and cmp \
@@ -342,8 +344,8 @@ fn fish_wrapper_inventory_is_exactly_what_the_bundle_copies() {
     );
 }
 
-/// The bash wrapper's inventory is **exactly** four files, `bateri.bash` and the functions it
-/// reads, `dock.bash`, `complete.bash` and `agents.bash`.
+/// The bash wrapper's inventory is **exactly** five files, `bateri.bash` and the files it
+/// reads, `dock.bash`, `complete.bash`, `agents.bash` and `resume.bash`.
 ///
 /// For the reasons of the zsh test above: `make bundle` copies the files by name and `cmp`s them,
 /// so a file added to the directory never enters the package while everything stays
@@ -364,7 +366,13 @@ fn bash_wrapper_inventory_is_exactly_what_the_bundle_copies() {
     found.sort();
     assert_eq!(
         found,
-        ["agents.bash", "bateri.bash", "complete.bash", "dock.bash"],
+        [
+            "agents.bash",
+            "bateri.bash",
+            "complete.bash",
+            "dock.bash",
+            "resume.bash"
+        ],
         "the assets/shell/bash inventory changed; `make bundle`'s copy and cmp \
          lists must be updated too"
     );

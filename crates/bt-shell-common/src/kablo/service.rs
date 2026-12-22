@@ -166,8 +166,13 @@ pub struct PaneInfo {
     /// it is no part of what the holder asks for.
     pub program: Option<Vec<String>>,
     /// Nothing follows the program the pane is for (one a program on the server asked for
-    /// without `--keep-open`): the server does not keep its terminal to be started again.
+    /// without `--keep-open`): the server keeps its terminal only while the program has said how
+    /// to be brought back.
     pub program_only: bool,
+    /// The pane cannot say how its terminal is started again (a saved pane that closes at the
+    /// end): the server is told nothing and keeps what it was told when the terminal was first
+    /// shown.
+    pub keep_unsaid: bool,
     /// The pane has a dock to put the first connection's row in. A pane opened for a program
     /// reserves none: a person is not asked there, and nothing of it is shown.
     pub rows: bool,
@@ -2440,6 +2445,22 @@ impl Service {
         wait: Duration,
     ) -> Result<bt_core::Stream, Refusal> {
         self.open_local_asked(pane, spec, size, wait, LocalAsk::kept)
+    }
+
+    /// [`Service::open_local_wait`] for a program's pane: it goes with its terminal, which is
+    /// kept only while the program has said how to be brought back.
+    #[cfg(test)]
+    pub(crate) fn open_local_program_wait(
+        &self,
+        pane: &PaneUuid,
+        spec: NewSession,
+        size: Size,
+        wait: Duration,
+    ) -> Result<bt_core::Stream, Refusal> {
+        self.open_local_asked(pane, spec, size, wait, |ask| {
+            ask.goes_with_its_terminal();
+            ask.kept_from(KeptFrom::Program { persons: &[] }, 0);
+        })
     }
 
     /// [`Service::open_local_wait`] for the pipe to a server's terminal, which `shell` follows.
@@ -5118,10 +5139,18 @@ impl Core {
             self.panes.insert(hold, tab.clone());
         }
         // A pane that shows a shell has its terminal kept on the server, to be started again
-        // after the server's own restart.
-        if pane.program.is_none() && !pane.program_only {
-            let spec = kept_session(&self.shared, &pane);
-            self.hub.keep(hold, spec);
+        // after the server's own restart; its shell brings back the program that reported
+        // (the bootstrap does where there is no integration). A program's pane is kept only
+        // while its program said how to come back. A pane that cannot say which it is says
+        // nothing.
+        if !pane.keep_unsaid {
+            let mut kept = kept_session(&self.shared, &pane);
+            if pane.program.is_none() && !pane.program_only {
+                kept.takes_resume = true;
+            } else {
+                kept = kept_program(&kept);
+            }
+            self.hub.keep(hold, kept);
         }
         if pane.program.is_some() {
             // Whatever refuses it from here on, the pane ends: it was made for the program.
@@ -5588,6 +5617,11 @@ impl Core {
         let account = local::ACCOUNT;
         if awaiting.parts.kept {
             self.hub.keep(hold, kept_local(&awaiting.parts.spec));
+        } else if awaiting.parts.kept_for_program {
+            let mut kept = kept_program(&kept_local(&awaiting.parts.spec));
+            kept.env
+                .retain(|pair| !awaiting.parts.not_kept.contains(pair));
+            self.hub.keep(hold, kept);
         } else if let Some(shell) = &awaiting.parts.after_pipe {
             self.hub.keep_after_pipe(hold, kept_local(shell));
         }
@@ -6499,6 +6533,16 @@ fn kept_local(spec: &NewSession) -> NewSession {
     let mut spec = spec.clone();
     spec.cwd = None;
     spec.env.retain(|(name, _)| name != b"PWD");
+    spec
+}
+
+/// How a program's terminal is kept: it is started again only while the program has said how to
+/// be brought back, then by kablo as the terminal's own process, and it ends with it.
+fn kept_program(spec: &NewSession) -> NewSession {
+    let mut spec = spec.clone();
+    spec.only_resume = true;
+    spec.takes_resume = false;
+    spec.program = Some(kablo_proto::v1::ProgramEnd::Closes);
     spec
 }
 

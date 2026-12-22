@@ -69,7 +69,8 @@ impl Identity {
 pub struct Integration {
     /// Added to the child's environment. Empty: no integration, and then so is the rest.
     pub env: Vec<(String, String)>,
-    /// Arguments after the shell's own name (bash's `--posix`; none for zsh and fish).
+    /// Arguments after the shell's own name (bash's `--posix`, fish's init command; none for
+    /// zsh).
     pub shell_args: Vec<String>,
     /// The dock share reserved while the session is born ([`dock_rows_at_birth`]).
     pub dock_rows: u16,
@@ -187,7 +188,10 @@ pub(crate) fn integration_env(
     };
     let (mut env, shell_args) = match kind {
         child::ShellKind::Zsh => (zsh_env(dir, process.zdotdir), Vec::new()),
-        child::ShellKind::Fish => (fish_env(&dir, process.data_dirs), Vec::new()),
+        child::ShellKind::Fish => (
+            fish_env(&dir, process.data_dirs),
+            child::FISH_INIT.map(str::to_owned).to_vec(),
+        ),
         child::ShellKind::Bash => {
             if !bash_version(&shell).is_some_and(child::BashVersion::integrates) {
                 return Integration::default();
@@ -646,11 +650,14 @@ pub(crate) struct Held {
     /// and every pane the user opened leave the shell. The pane keeps it for session restore,
     /// which starts the pipe again with it.
     pub(crate) close_at_end: bool,
-    /// The pane is a program's and no shell follows it: the server does not keep its terminal to
-    /// be started again after a restart of the server (`PaneInfo::program_only` in the kablo service). Not saved:
-    /// a restored pane that closes at the end asks for nothing to be kept, and one that was kept
-    /// the first time stays kept by the server.
+    /// The pane is a program's and no shell follows it (`PaneInfo::program_only` in the kablo
+    /// service): the server keeps its terminal only while the program has said how to be brought
+    /// back. Not saved.
     pub(crate) program_only: bool,
+    /// The pane cannot say how its terminal is to be started again: a saved pane that closes at
+    /// the end, which does not know whether a shell or a program's own words run there. What the
+    /// server was told when the terminal was first shown stands (`PaneInfo::keep_unsaid`).
+    pub(crate) keep_unsaid: bool,
     /// Who asked for the pane, in the words its tab's card says them ("Claude (t4)"): a pane a
     /// program on a server asked for. Kept by the pane for its card and session restore; never
     /// on the pipe's command line, which only says what the pipe does.
@@ -836,6 +843,7 @@ mod tests {
             args: vec!["-p".to_owned(), "2222".to_owned(), "--first".to_owned()],
             close_at_end: false,
             program_only: false,
+            keep_unsaid: false,
             resume: None,
             opener: None,
         };
@@ -880,6 +888,7 @@ mod tests {
             }),
             close_at_end: true,
             program_only: false,
+            keep_unsaid: false,
             opener: Some("Claude (t4)".to_owned()),
         };
         let (_, args) = super::held_command(&held, &environment, &[]).expect("a command");
@@ -918,6 +927,7 @@ mod tests {
             args: vec!["-p".to_owned(), "2222".to_owned(), "ada@prod".to_owned()],
             close_at_end: false,
             program_only: false,
+            keep_unsaid: false,
             resume: Some(super::Resume {
                 account: "ada@prod:2222 via jump:22".to_owned(),
                 terminal: "b-0123".to_owned(),

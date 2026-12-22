@@ -3768,6 +3768,12 @@ impl TerminalPane {
         self.ivars().asked_for.borrow().program_only
     }
 
+    /// Whether nothing is to be said of how the pane's terminal is started again
+    /// ([`Held::keep_unsaid`]).
+    pub(crate) fn keep_unsaid(&self) -> bool {
+        self.ivars().asked_for.borrow().keep_unsaid
+    }
+
     /// Who asked for this pane, when a program on a server did ("Claude (t4)"), while the pane
     /// shows the terminal it was asked for: what its tab's card says.
     pub(crate) fn opener(&self) -> Option<String> {
@@ -4373,14 +4379,17 @@ impl TerminalPane {
     /// moment it starts, and its questions are kept for this pane. `pipe`: the child is the pipe
     /// to a terminal on a server, which is not kept to be started again — the server's is.
     /// `after_pipe`: the shell that follows the pipe in the same terminal, kept once the pipe is
-    /// over.
+    /// over. `resumes`: the shell carries the integration, so it brings a program back itself.
+    /// `program`: a program of the pane's own, with what the person's shell has that was added
+    /// to its environment — which goes to it and is not written to disk with its terminal.
     fn local_terminal(
         &self,
         options: &SessionOptions,
         shell_parent: ShellParent,
-        program: bool,
+        program: Option<&[(String, String)]>,
         pipe: bool,
         after_pipe: Option<&bt_core::ChildLaunch>,
+        resumes: bool,
     ) -> Option<bt_core::Stream> {
         // A tool's process is the pane's own and ends with it: no terminal of kablo's, which
         // would keep it past bateri, and no row for it in the ledger.
@@ -4391,19 +4400,23 @@ impl TerminalPane {
         // A program's pane goes with its terminal: one that is gone before the pane comes for it
         // is not made again as a shell.
         let goes_with_it = self.ivars().runs.borrow().ends_with_its_terminal();
-        // What shows a shell is started again after the Mac's restart; a program, and the pipe
-        // to a server's terminal, are not — the shell that follows a pipe is, once it is there.
-        let kept = match after_pipe {
-            _ if goes_with_it => KeptFrom::Never,
-            Some(shell) => KeptFrom::AfterPipe(shell),
-            None if program || pipe => KeptFrom::Never,
-            None => KeptFrom::Shell,
-        };
+        // What shows a shell is started again after the Mac's restart, a program only when it
+        // said how to be brought back, and the pipe to a server's terminal is not — the shell
+        // that follows a pipe is, once it is there.
+        let persons = program.unwrap_or_default();
+        let kept = KeptFrom::of(
+            goes_with_it,
+            program.is_some(),
+            pipe,
+            after_pipe,
+            resumes,
+            persons,
+        );
         let stream = self.host().open_local_terminal(
             self.uuid(),
             &options.child_launch(),
             history,
-            program,
+            program.is_some(),
             goes_with_it,
             kept,
         )?;
@@ -4662,6 +4675,7 @@ impl TerminalPane {
             self.ivars().asked_for.replace(AskedFor {
                 close_at_end: held.close_at_end,
                 program_only: held.program_only,
+                keep_unsaid: held.keep_unsaid,
                 opener: held.opener.clone(),
             });
         }
@@ -4680,6 +4694,7 @@ impl TerminalPane {
             .filter(|_| held.is_none())
             .map(|program| program.env.clone())
             .unwrap_or_default();
+        let persons = program_env.clone();
         self.ivars()
             .program
             .replace(program.filter(|_| held.is_some()));
@@ -4847,9 +4862,10 @@ impl TerminalPane {
         let (session, shell_parent) = match self.local_terminal(
             &options,
             shell_parent,
-            starts_program,
+            starts_program.then_some(persons.as_slice()),
             held.is_some(),
             after_pipe.as_ref(),
+            shell_marks,
         ) {
             // The shell runs in a terminal of kablo's on this Mac and the session reads its
             // bytes; the child's parent there is what it is for a shell started here.
@@ -10571,6 +10587,8 @@ struct AskedFor {
     close_at_end: bool,
     /// Nothing follows the program it was asked for ([`Held::program_only`]).
     program_only: bool,
+    /// Nothing is to be said of how its terminal is started again ([`Held::keep_unsaid`]).
+    keep_unsaid: bool,
     /// Who asked for it, as its tab's card says.
     opener: Option<String>,
 }

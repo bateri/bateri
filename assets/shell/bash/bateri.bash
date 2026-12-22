@@ -62,6 +62,13 @@ if [ "$HISTFILE" = "$HOME/.sh_history" ] && [[ ${HISTFILE@a} != *x* ]]; then
 fi
 set +o posix
 
+# A PROGRAM TO BRING BACK after a restart is `resume.bash`'s, shared with the server's
+# wrapper: it takes `KABLO_RUN_FILE` out of the environment here, before the user's files, and
+# runs the command at the first prompt. Without the file the shell is the user's.
+if [[ -r ${BASH_SOURCE[0]%/*}/resume.bash ]]; then
+  . "${BASH_SOURCE[0]%/*}/resume.bash"
+fi
+
 if [ -r /etc/profile ]; then
   . /etc/profile
 fi
@@ -351,9 +358,20 @@ __bateri_prompt() {
   return $status
 }
 
+# A program brought back is a block of its own (`resume.bash`): the anchor on the line that
+# names it, then what `PS0` prints in front of a command.
+__bateri_resume_open() {
+  printf '\033]8;;bateri://block/%s\007%s\n' "$__bateri_block" "$1"
+  printf "$__bateri_ps0_marks"
+  __bateri_ran=1
+}
+
 # First in `PROMPT_COMMAND`, so `$?` is still the command's when it runs; the prompt last
 # (`dock.bash`).
 __bateri_hook_prompt_command
+if declare -F __bateri_resume_arm > /dev/null; then
+  __bateri_resume_arm
+fi
 
 # Runs the user's `ssh`: as a terminal kept on the server when bateri says so, else plain
 # `command ssh "$@"`. The zsh wrapper's, word for word in what it does: `bateri ssh-hold -- <args…>`

@@ -16,6 +16,11 @@
 
 source ${ZDOTDIR:-${0:A:h}}/zdotdir.zsh || return 1
 
+# A PROGRAM TO BRING BACK after a restart is `resume.zsh`'s, shared with the Mac's own wrapper:
+# it takes `KABLO_RUN_FILE` out of the environment here, before the user's files, and runs the
+# command at the first prompt.
+[[ -r ${ZDOTDIR:-${0:A:h}}/resume.zsh ]] && source ${ZDOTDIR:-${0:A:h}}/resume.zsh
+
 # THE BLOCKS' PARENT: the local block of the `ssh` command, which the
 # bootstrap exported as `BATERI_RBLOCK` (`boot.sh`). Kept in a shell variable
 # and taken out of the environment — the local wrapper's `BATERI_BIN`
@@ -100,6 +105,8 @@ __bateri_hooks() {
       __bateri_complete_setup
     fi
   fi
+  # LAST: the line that brings a program back is put in place behind everything else.
+  (( $+functions[__bateri_resume_setup] )) && __bateri_resume_setup
 }
 
 # The command blocks on the server: the local wrapper's

@@ -829,7 +829,7 @@ const MAGIC: &str = "bateri_boot=1";
 /// `wrap/claude` reads (`agents/claude.json`) and the skill it hands to the agent
 /// (`agents/claude-plugin/`) are not here: they are the settings' and are written by
 /// [`files_script_of`] ([`Wants`]).
-const REMOTE_FILES: [(&str, &str); 22] = [
+const REMOTE_FILES: [(&str, &str); 25] = [
     (
         "zsh/.zshenv",
         include_str!("../../../assets/shell/zsh/.zshenv"),
@@ -863,6 +863,10 @@ const REMOTE_FILES: [(&str, &str); 22] = [
         include_str!("../../../assets/shell/zsh/agents.zsh"),
     ),
     (
+        "zsh/resume.zsh",
+        include_str!("../../../assets/shell/zsh/resume.zsh"),
+    ),
+    (
         "zsh/bateri.zsh",
         include_str!("../../../assets/shell/remote/zsh/bateri.zsh"),
     ),
@@ -883,6 +887,10 @@ const REMOTE_FILES: [(&str, &str); 22] = [
         include_str!("../../../assets/shell/bash/agents.bash"),
     ),
     (
+        "bash/resume.bash",
+        include_str!("../../../assets/shell/bash/resume.bash"),
+    ),
+    (
         "fish/vendor_conf.d/bateri.fish",
         include_str!("../../../assets/shell/remote/fish/vendor_conf.d/bateri.fish"),
     ),
@@ -897,6 +905,10 @@ const REMOTE_FILES: [(&str, &str); 22] = [
     (
         "fish/agents.fish",
         include_str!("../../../assets/shell/fish/agents.fish"),
+    ),
+    (
+        "fish/resume.fish",
+        include_str!("../../../assets/shell/fish/resume.fish"),
     ),
     (AGENT_COMMAND_PATH, AGENT_COMMAND),
     (START_PATH, START_SCRIPT),
@@ -3023,6 +3035,18 @@ mod tests {
                 "fish/complete.fish",
                 include_str!("../../../assets/shell/fish/complete.fish"),
             ),
+            (
+                "zsh/resume.zsh",
+                include_str!("../../../assets/shell/zsh/resume.zsh"),
+            ),
+            (
+                "bash/resume.bash",
+                include_str!("../../../assets/shell/bash/resume.bash"),
+            ),
+            (
+                "fish/resume.fish",
+                include_str!("../../../assets/shell/fish/resume.fish"),
+            ),
         ] {
             assert!(
                 REMOTE_FILES
@@ -3320,6 +3344,8 @@ mod remote_shells {
     };
     use crate::child::{SilentWake, wait_until};
     use crate::settings::TempRoot;
+
+    mod resume;
 
     /// The first `name` on `PATH`.
     fn which(name: &str) -> Option<PathBuf> {

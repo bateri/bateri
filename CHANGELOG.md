@@ -14,7 +14,8 @@ of every installed copy. A version without a section is not released.
 
 ### Added
 
-- **Your terminals survive a restart of the Mac.** Each pane comes back with its screen and history, its shell started again in the same directory. Programs that were running are not started again.
+- **Your terminals survive a restart of the Mac.** Each pane comes back with its screen and history, its shell started again in the same directory.
+- **Claude Code comes back with them**, in the same conversation, on this Mac and on servers. So does any program that says how (the Program Resume Protocol); others are not started again. `bateri ls --json` names what a pane brings back (`resume`).
 - **For pen authors: lists, bars and dialogs can move.** A list moves its rows as they come and go (`motion`), a progress bar follows its value, and a dialog, modal or palette now fades out as it fades in; `truncate("fade", points)` says how far from the end a cut name starts to thin out. Each is a page option, and `pencere.has` tells whether this bateri has it.
 - **Drag files from one program pane to another.** A pane whose program takes files takes what you drag out of another: on one machine it moves them (⌥ copies), and across machines it copies, a large file arriving while it is still being sent. Dropping on the pane you dragged from does nothing, and the pane you dropped on takes the keyboard.
 - **Drag a folder from one program pane to another, across machines too.** It arrives as a folder from Finder does: the first files are there while the rest is still being sent, files the source could not read are named at the end, and stopping it leaves nothing behind.

@@ -566,6 +566,7 @@ impl<'a> World<'a> {
                         message::runs(place),
                         PaneRuns::Program { keep_open: false }
                     ),
+                    keep_unsaid: false,
                     opener: Some(opener),
                 }),
                 uuid: None,

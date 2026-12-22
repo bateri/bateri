@@ -7102,3 +7102,204 @@ fn a_real_kablo_takes_the_report_of_the_claude_hook() {
         );
     }
 }
+
+// ─── a program that said how to come back ────────────────────────────────
+
+/// A program that reports how it is to be brought back (OSC 7577), as one that speaks the
+/// protocol does, and waits in front of the terminal. Run again, it writes to its last word
+/// where it was started and the word before.
+const REPORTER: &str = r#"#!/bin/sh
+encoded() { printf %s "$1" | base64 | tr -d '\n'; }
+if [ "${1-}" = again ]; then
+    printf 'cwd=%s\nword=%s\n' "$PWD" "$2" >"$3"
+    echo back
+    exec sleep 120
+fi
+body="pid=$$:time=$(date +%s):argv=$(encoded sh),$(encoded "$0"),$(encoded again)"
+body=$body,$(encoded 'a b; $(x)'),$(encoded "$1")
+mac=$(printf '%s:%s' "$body" "$OSC7577_TOKEN" | shasum -a 256)
+printf '\033]7577;%s:mac=%s\033\\' "$body" "${mac%% *}"
+echo reported
+exec sleep 120
+"#;
+
+/// Whether the terminal `id` of the ground's kablo says it comes back with a program.
+fn comes_back(ground: &Ground, kablo: &Path, id: &SessionId) -> bool {
+    let output = Command::new(kablo)
+        .args(["list", "--json"])
+        .env(sockdir_variable(), &ground.sockets)
+        .stdin(Stdio::null())
+        .output()
+        .expect("kablo");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.contains(id.as_str()) && line.contains(r#""resume":""#))
+}
+
+/// The Mac restarts with a program in a shell and one in a pane of its own, both of which said
+/// how to come back: the shell runs the first again as a command of its own, kablo starts the
+/// second in its terminal, and both in the folder they were in.
+#[test]
+#[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+fn a_program_that_said_how_to_come_back_is_back_after_the_machine_restarts() {
+    use bt_core::{RecordState, ShellPhase};
+
+    let (Some(first), Some(second)) = (release(), release()) else {
+        eprintln!("SKIPPED: there is no kablo release to run (../kablo/dist or KABLO_DIST)");
+        return;
+    };
+    let mut ground = Ground::new("resume");
+    let service_dir = ground.root.join("svc");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&service_dir)
+        .expect("the service's directory");
+    let kablo = PathBuf::from(
+        kablo_proto::install::install_path_in(&ground.home.to_string_lossy(), first.version())
+            .expect("a path"),
+    );
+    let wrapper = ground.root.join("wrapper");
+    std::fs::create_dir(&wrapper).expect("the wrapper");
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/shell/zsh");
+    for entry in std::fs::read_dir(assets).expect("the wrapper's files") {
+        let entry = entry.expect("a file");
+        std::fs::copy(entry.path(), wrapper.join(entry.file_name())).expect("copied");
+    }
+    let work = std::fs::canonicalize(&ground.root)
+        .expect("the ground")
+        .join("work");
+    std::fs::create_dir(&work).expect("the folder");
+    let reporter = work.join("reporter");
+    std::fs::write(&reporter, REPORTER).expect("the program");
+    let (in_the_shell, in_its_own) = (ground.root.join("shell"), ground.root.join("own"));
+
+    let ledger = Arc::new(Ledger::memory());
+    let home = ground.home.clone();
+    let sockets = ground.sockets.clone();
+    let service = |bundle: Bundle| {
+        let backend = RealMac {
+            bundle,
+            home: home.clone(),
+            sockets: sockets.clone(),
+            streams: Default::default(),
+            stand_in: Default::default(),
+        };
+        Service::start(&service_dir, Arc::new(backend), Arc::clone(&ledger)).expect("a service")
+    };
+    let options = |argv: &[&str]| {
+        let mut options = bt_core::SessionOptions {
+            command: Some((
+                argv[0].to_owned(),
+                argv[1..].iter().map(|word| (*word).to_owned()).collect(),
+            )),
+            dock: true,
+            shell_marks: true,
+            ..plain_options("", &home)
+        };
+        options.terminal.scrollback = 1000;
+        for (name, value) in [("HOME", &home), ("ZDOTDIR", &wrapper)] {
+            options
+                .env
+                .insert(name.to_owned(), value.to_str().expect("text").to_owned());
+        }
+        options
+    };
+    let attach = |options: bt_core::SessionOptions, stream: bt_core::Stream| {
+        bt_core::Session::streamed(
+            options,
+            Arc::new(Ends::default()) as Arc<dyn bt_core::Wake>,
+            stream,
+        )
+        .expect("a session over the stream")
+    };
+    // A pane that shows a shell, and one whose program is `REPORTER` itself.
+    let shell_pane = plain_options("", &home).pane_uuid.expect("a pane");
+    let program_pane =
+        bt_core::PaneUuid::parse("7C3A4F5E-6D7C-4B9A-8FB1-C7D6E5F4A312").expect("a second pane");
+    let open = |service: &Service| {
+        let shell = options(&["/bin/zsh", "-l", "-i"]);
+        let (mut spec, size) = new_session(&shell.child_launch(), 1000);
+        spec.takes_resume = true;
+        let stream = service
+            .open_local_kept_wait(&shell_pane, spec, size, Duration::from_secs(30))
+            .expect("a terminal of this Mac");
+        let shell = attach(shell, stream);
+        let mut program = options(&[
+            "/bin/sh",
+            reporter.to_str().expect("text"),
+            in_its_own.to_str().expect("text"),
+        ]);
+        program.pane_uuid = Some(program_pane.clone());
+        let (mut spec, size) = new_session(&program.child_launch(), 1000);
+        crate::open_with::ask_for_program(&mut spec);
+        let stream = service
+            .open_local_program_wait(&program_pane, spec, size, Duration::from_secs(30))
+            .expect("a terminal of this Mac");
+        (shell, attach(program, stream))
+    };
+
+    let first_service = service(first);
+    let (shell, program) = open(&first_service);
+    let shell_id = ledger
+        .local_terminal_of(&shell_pane)
+        .expect("the shell's terminal");
+    let program_id = ledger
+        .local_terminal_of(&program_pane)
+        .expect("the program's terminal");
+    ground.kept = Some(kablo.clone());
+    ground.made.push(shell_id.clone());
+    ground.made.push(program_id.clone());
+    waits_for("the first prompt", || {
+        shell
+            .shell_state()
+            .is_some_and(|state| state.phase == ShellPhase::Input)
+    });
+    shell.write(
+        format!(
+            "cd {} && sh {} {}\r",
+            work.display(),
+            reporter.display(),
+            in_the_shell.display()
+        )
+        .as_bytes(),
+    );
+    waits_for("the shell's program to report", || {
+        shows(&shell, "reported") && comes_back(&ground, &kablo, &shell_id)
+    });
+    waits_for("the pane's program to report", || {
+        shows(&program, "reported") && comes_back(&ground, &kablo, &program_id)
+    });
+    drop((shell, program));
+    first_service.stop();
+    ground.switch_off();
+    assert!(!in_the_shell.exists() && !in_its_own.exists());
+
+    let second_service = service(second);
+    let (shell, program) = open(&second_service);
+    let said = |file: &Path| std::fs::read_to_string(file).unwrap_or_default();
+    let in_work = format!("cwd={}\nword=a b; $(x)\n", work.display());
+    waits_for("the shell to run its program again", || {
+        said(&in_the_shell) == in_work
+    });
+    waits_for("the pane's program started again", || {
+        said(&in_its_own).ends_with("word=a b; $(x)\n")
+    });
+    waits_for("the line that says so", || {
+        shows(&shell, "resuming reporter") && shows(&shell, "back")
+    });
+    assert!(
+        shell
+            .command_records()
+            .iter()
+            .any(|record| record.text.contains("resum")
+                && matches!(record.state, RecordState::Running(_))),
+        "{:?}",
+        shell.command_records()
+    );
+    // ⌃C is the program's, and the shell is the person's again.
+    shell.write(b"\x03");
+    shell.write(b"echo one-$((6*7))\r");
+    waits_for("the shell after it", || shows(&shell, "one-42"));
+    drop((shell, program));
+    second_service.stop();
+}

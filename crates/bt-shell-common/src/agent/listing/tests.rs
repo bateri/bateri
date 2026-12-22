@@ -210,6 +210,7 @@ fn scene() -> Scene {
     ended.started = Some(NOW - 400);
     ended.output_at = Some(NOW - 300);
     ended.label = Some("build".to_owned());
+    ended.resume = Some(b"claude".to_vec());
 
     let mut killed = status("p13", "make");
     killed.state = State::ENDED;
@@ -1036,6 +1037,7 @@ fn the_json_is_json_and_says_what_the_text_says() {
             "activity",
             "program",
             "directory",
+            "resume",
             "cols",
             "rows",
             "exit",
@@ -1065,6 +1067,8 @@ fn the_json_is_json_and_says_what_the_text_says() {
     assert_eq!(by_id("p4").get("activity").string(), "idle");
     assert_eq!(by_id("p4").get("state").string(), "running");
     assert_eq!(by_id("p4").get("directory").string(), "/home/ada/api");
+    assert_eq!(by_id("p4").get("resume"), &Json::Null);
+    assert_eq!(by_id("p12").get("resume").string(), "claude");
     assert_eq!(by_id("p4").get("cols"), &Json::Number(120.0));
     assert_eq!(by_id("p4").get("front_is_own"), &Json::Bool(true));
     assert_eq!(by_id("p4").get("front_started"), &Json::Null);
@@ -1136,7 +1140,7 @@ fn the_json_of_a_small_scene_is_this_exactly() {
     let expected = "{\"caller\":\"p4\",\"typing\":null,\"windows\":[
 {\"id\":\"w1\",\"visible\":true,\"groups\":[{\"id\":\"g1\",\"label\":\"api\"}],\"tabs\":[{\"id\":\"t3\",\"group\":\"g1\",\"keys\":\"⌘1\",\"label\":null,\"title\":null,\"selected\":true,\"zoomed\":null,\"tree\":{\"axis\":\"stacked\",\"ratio\":0.333,\"first\":{\"id\":\"p4\",\"name\":null,\"machine\":null,\"label\":null,\"on_screen\":true,\"floating\":false,\"minimized\":false},\"second\":{\"id\":\"p5\",\"name\":null,\"machine\":null,\"label\":null,\"on_screen\":true,\"floating\":false,\"minimized\":false}},\"cards\":[]}]}
 ],\"terminals\":[
-{\"id\":\"p4\",\"name\":null,\"machine\":null,\"state\":\"running\",\"activity\":\"idle\",\"program\":\"zsh\",\"directory\":\"/home/ada\",\"cols\":120,\"rows\":30,\"exit\":null,\"secret\":false,\"label\":null,\"started\":100,\"front_started\":null,\"front_is_own\":true,\"output_at\":160,\"opened_by\":null,\"view\":null,\"status\":null,\"title\":null,\"reply\":null,\"focus_rank\":null,\"placed\":\"tab\",\"window\":\"w1\",\"group\":\"g1\",\"tab\":\"t3\"}
+{\"id\":\"p4\",\"name\":null,\"machine\":null,\"state\":\"running\",\"activity\":\"idle\",\"program\":\"zsh\",\"directory\":\"/home/ada\",\"resume\":null,\"cols\":120,\"rows\":30,\"exit\":null,\"secret\":false,\"label\":null,\"started\":100,\"front_started\":null,\"front_is_own\":true,\"output_at\":160,\"opened_by\":null,\"view\":null,\"status\":null,\"title\":null,\"reply\":null,\"focus_rank\":null,\"placed\":\"tab\",\"window\":\"w1\",\"group\":\"g1\",\"tab\":\"t3\"}
 ]}
 ";
     assert_eq!(scene.json(), expected);

@@ -2560,6 +2560,8 @@ level = "own"
 # a --settings you pass yourself and a Claude Code started from inside another
 # one are left exactly as they are. A Claude Code that a program of yours or the
 # `bateri` command starts in a terminal (`bateri split -- claude`) gets the hook too.
+# The hook also tells the terminal how to bring the conversation back after a
+# restart of its machine (see Quitting and coming back).
 claude_integration = true
 # true | false. Teaches Claude Code the `bateri` command: a skill that tells it
 # how to open a pane beside itself, run something there and read what another

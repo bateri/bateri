@@ -191,13 +191,46 @@ impl PtyOps for LocalOps {
 /// the Mac.
 #[derive(Clone, Copy, Debug)]
 pub enum KeptFrom<'a> {
-    /// The pane shows a shell: from the start ([`LocalAsk::kept`]).
-    Shell,
+    /// The pane shows a shell: from the start ([`LocalAsk::kept`]). `resumes`: the shell has
+    /// bateri's integration, which brings a program back itself; without it kablo starts the
+    /// program.
+    Shell { resumes: bool },
     /// The terminal runs the pipe to a server's terminal and this shell follows it there: from
     /// when the pipe is over ([`LocalAsk::kept_after`]).
-    AfterPipe(&'a bt_core::ChildLaunch),
-    /// A program of the pane's own, or a pipe that nothing follows.
+    AfterPipe {
+        shell: &'a bt_core::ChildLaunch,
+        resumes: bool,
+    },
+    /// A program of the pane's own: kept only while it has said how to be brought back
+    /// ([`LocalAsk::kept_for_program`]). `persons` is what the person's shell has that was added
+    /// to the program's environment.
+    Program { persons: &'a [(String, String)] },
+    /// A pipe that nothing follows.
     Never,
+}
+
+impl<'a> KeptFrom<'a> {
+    /// How the terminal of a pane is kept: `program` is a program started in the shell's place,
+    /// `pipe` the pipe to a server's terminal that `after_pipe` (a shell) may follow, `resumes`
+    /// says that the pane's shell carries the integration, and `persons` is what a program's
+    /// environment got of the person's shell.
+    pub fn of(
+        goes_with_its_terminal: bool,
+        program: bool,
+        pipe: bool,
+        after_pipe: Option<&'a bt_core::ChildLaunch>,
+        resumes: bool,
+        persons: &'a [(String, String)],
+    ) -> Self {
+        match after_pipe {
+            _ if goes_with_its_terminal && pipe => KeptFrom::Never,
+            _ if goes_with_its_terminal => KeptFrom::Program { persons },
+            Some(shell) => KeptFrom::AfterPipe { shell, resumes },
+            None if pipe => KeptFrom::Never,
+            None if program => KeptFrom::Program { persons },
+            None => KeptFrom::Shell { resumes },
+        }
+    }
 }
 
 /// A pane's request for a terminal of this Mac. Dropping it without having been answered refuses
@@ -232,6 +265,11 @@ pub(super) struct Parts {
     pub(super) goes_with_its_terminal: bool,
     /// The pane's terminal is kept on disk and started again if it sleeps ([`LocalAsk::kept`]).
     pub(super) kept: bool,
+    /// The pane runs a program of its own ([`LocalAsk::kept_for_program`]).
+    pub(super) kept_for_program: bool,
+    /// The variables of the request that are not written to disk with it: what the person's
+    /// shell added to a program's environment, their secrets among them.
+    pub(super) not_kept: Vec<(Vec<u8>, Vec<u8>)>,
     /// The shell that follows the pipe the terminal runs ([`LocalAsk::kept_after`]).
     pub(super) after_pipe: Option<NewSession>,
 }
@@ -288,6 +326,8 @@ impl LocalAsk {
             name: None,
             goes_with_its_terminal: false,
             kept: false,
+            kept_for_program: false,
+            not_kept: Vec::new(),
             after_pipe: None,
         };
         Ok((
@@ -344,12 +384,50 @@ impl LocalAsk {
         }
     }
 
+    /// Has the pane's terminal kept as `kept` says; `history` is the pane's scrollback, for the
+    /// shell that follows a pipe.
+    pub fn kept_from(&mut self, kept: KeptFrom<'_>, history: u32) {
+        match kept {
+            KeptFrom::Shell { resumes } => {
+                if let Some(parts) = &mut self.parts {
+                    parts.spec.takes_resume = resumes;
+                }
+                self.kept();
+            }
+            KeptFrom::AfterPipe { shell, resumes } => {
+                let mut follows = crate::kablo::local::new_session(shell, history).0;
+                follows.takes_resume = resumes;
+                self.kept_after(follows);
+            }
+            KeptFrom::Program { persons } => self.kept_for_program(persons),
+            KeptFrom::Never => {}
+        }
+    }
+
     /// The pane shows a shell: its terminal is to be kept on this Mac's disk and, after a
-    /// restart that left nothing of it running, started again with what was on its screen. A
-    /// pane that runs a program of its own, or the pipe to a terminal on a server, is not.
+    /// restart that left nothing of it running, started again with what was on its screen. The
+    /// pipe to a terminal on a server is not, and a program of the pane's own is only as
+    /// [`LocalAsk::kept_for_program`] says.
     pub fn kept(&mut self) {
         if let Some(parts) = &mut self.parts {
             parts.kept = true;
+        }
+    }
+
+    /// The pane runs a program of its own, and goes with it: its terminal is kept so that a
+    /// program which said how it is to be brought back (OSC 7577) comes back in it, as the
+    /// terminal's own process, and one that said nothing is not there any more.
+    ///
+    /// `persons`, what the person's shell added to the program's environment, goes to the
+    /// program and nowhere else: the kept request is written to disk without it, and a program
+    /// that comes back reads the startup files again.
+    pub fn kept_for_program(&mut self, persons: &[(String, String)]) {
+        if let Some(parts) = &mut self.parts {
+            parts.kept_for_program = true;
+            parts.not_kept = persons
+                .iter()
+                .map(|(name, value)| (name.clone().into_bytes(), value.clone().into_bytes()))
+                .collect();
         }
     }
 
@@ -692,5 +770,95 @@ pub(super) fn ordinary_carried(behind: Behind, out: Sender<Out>, why: &str) -> O
             pid.settle();
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a_launch() -> ChildLaunch {
+        ChildLaunch {
+            argv: vec!["/bin/zsh".to_owned()],
+            env: Vec::new(),
+            cwd: None,
+            size: PtySize {
+                cols: 80,
+                rows: 24,
+                cell_width: 8,
+                cell_height: 16,
+            },
+        }
+    }
+
+    /// What the request asks of the terminal's keeping once `kept` was applied to it: whether a
+    /// shell is kept and how, whether a program's pane is, and what follows a pipe.
+    fn asked(kept: KeptFrom<'_>) -> (bool, bool, bool, Option<bool>) {
+        let (spec, size) = crate::kablo::local::new_session(&a_launch(), 100);
+        let pane = PaneUuid::parse("5A1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0").expect("a pane");
+        let (_stream, mut ask) =
+            LocalAsk::new(&pane, spec, size, a_launch(), false).expect("a request");
+        ask.kept_from(kept, 100);
+        let parts = ask.parts.as_ref().expect("not handed yet");
+        (
+            parts.kept,
+            parts.spec.takes_resume,
+            parts.kept_for_program,
+            parts.after_pipe.as_ref().map(|shell| shell.takes_resume),
+        )
+    }
+
+    #[test]
+    fn a_pane_is_kept_by_what_it_runs_and_a_shell_says_whether_it_brings_programs_back() {
+        let launch = a_launch();
+        let of = |goes, program, pipe, after_pipe, resumes| match KeptFrom::of(
+            goes,
+            program,
+            pipe,
+            after_pipe,
+            resumes,
+            &[],
+        ) {
+            KeptFrom::Shell { resumes } => format!("shell {resumes}"),
+            KeptFrom::AfterPipe { resumes, .. } => format!("after the pipe {resumes}"),
+            KeptFrom::Program { .. } => "program".to_owned(),
+            KeptFrom::Never => "never".to_owned(),
+        };
+        assert_eq!(of(false, false, false, None, true), "shell true");
+        assert_eq!(of(false, false, false, None, false), "shell false");
+        // A program of the pane's own, whether or not the pane goes with its terminal.
+        assert_eq!(of(true, true, false, None, false), "program");
+        assert_eq!(of(false, true, false, None, false), "program");
+        assert_eq!(of(true, false, false, None, false), "program");
+        // The pipe to a server's terminal is not, the shell that follows it is.
+        assert_eq!(of(false, true, true, None, true), "never");
+        assert_eq!(of(true, true, true, Some(&launch), true), "never");
+        assert_eq!(
+            of(false, true, true, Some(&launch), true),
+            "after the pipe true"
+        );
+    }
+
+    #[test]
+    fn what_is_kept_reaches_the_request_with_who_brings_a_program_back() {
+        let launch = a_launch();
+        assert_eq!(
+            asked(KeptFrom::Shell { resumes: true }),
+            (true, true, false, None)
+        );
+        assert_eq!(
+            asked(KeptFrom::Shell { resumes: false }),
+            (true, false, false, None)
+        );
+        assert_eq!(
+            asked(KeptFrom::Program { persons: &[] }),
+            (false, false, true, None)
+        );
+        assert_eq!(asked(KeptFrom::Never), (false, false, false, None));
+        let shell = KeptFrom::AfterPipe {
+            shell: &launch,
+            resumes: true,
+        };
+        assert_eq!(asked(shell), (false, false, false, Some(true)));
     }
 }

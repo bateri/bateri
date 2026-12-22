@@ -509,6 +509,7 @@ fn held_start(
         args: args.to_vec(),
         close_at_end: false,
         program_only: false,
+        keep_unsaid: false,
         resume: None,
         opener: None,
     })
@@ -602,6 +603,7 @@ fn restored_launch(pane: &SavedPane, keeps: impl Fn(&SavedKept) -> bool) -> Laun
                 args: kept.args.clone(),
                 close_at_end: kept.close_at_end,
                 program_only: kept.close_at_end,
+                keep_unsaid: kept.close_at_end,
                 resume: Some(Resume {
                     account: kept.account.clone(),
                     terminal: kept.terminal.as_str().to_owned(),
@@ -3205,6 +3207,7 @@ impl AppDelegate {
                 .or_else(|| crate::hold_service::take_directory(pane.id())),
             program: program.map(|program| program.argv),
             program_only: pane.program_only(),
+            keep_unsaid: pane.keep_unsaid(),
         })
     }
 
@@ -5829,6 +5832,7 @@ impl AppDelegate {
                 args,
                 close_at_end: false,
                 program_only: false,
+                keep_unsaid: false,
                 resume: Some(Resume {
                     account: found.account.clone(),
                     terminal: found.terminal.as_str().to_owned(),
@@ -6722,6 +6726,7 @@ impl AppDelegate {
                     // The pane is the program's and no more: it goes when the program does.
                     close_at_end: true,
                     program_only: true,
+                    keep_unsaid: false,
                     opener: None,
                 }),
                 program: Some(launch::ProgramStart {
@@ -9663,6 +9668,9 @@ mod tests {
         let launch = restored_launch(&pane, |_| true);
         let held = launch.held.as_ref().expect("the pipe again");
         assert!(held.close_at_end);
+        // It does not know whether a shell runs there (`bateri split`) or a program's own words,
+        // so it tells the server nothing new of how to start the terminal again.
+        assert!(held.keep_unsaid);
         assert_eq!(held.opener.as_deref(), Some("Claude (t4)"));
         assert!(!gone_with_its_terminal(&pane, &launch, false));
         let mut stays = asked_pane();
@@ -9673,6 +9681,7 @@ mod tests {
             .held
             .expect("the pipe again");
         assert!(!held.close_at_end);
+        assert!(!held.keep_unsaid);
         assert_eq!(held.opener.as_deref(), Some("Claude (t4)"));
     }
 
@@ -9723,6 +9732,7 @@ mod tests {
                 args: vec!["-p".to_owned(), "2222".to_owned(), "prod".to_owned()],
                 close_at_end: false,
                 program_only: false,
+                keep_unsaid: false,
                 resume: Some(Resume {
                     account: "ada@prod:2222".to_owned(),
                     terminal: "b-0123".to_owned(),
@@ -10012,6 +10022,7 @@ mod tests {
             args: vec!["-p".to_owned(), "2222".to_owned(), "prod".to_owned()],
             close_at_end: false,
             program_only: false,
+            keep_unsaid: false,
             resume: None,
             opener: None,
         });
@@ -10092,6 +10103,7 @@ mod tests {
             args: vec!["rasp".to_owned()],
             close_at_end: false,
             program_only: false,
+            keep_unsaid: false,
             resume: Some(Resume {
                 account: "u@rasp:22".to_owned(),
                 terminal: "b-7".to_owned(),
@@ -10219,6 +10231,25 @@ mod tests {
 
     fn pair(key: &str, value: &str) -> (String, String) {
         (key.to_owned(), value.to_owned())
+    }
+
+    #[test]
+    fn fish_is_started_with_the_command_that_brings_a_program_back() {
+        let (shell, dir) = fish_and_dir();
+        let got = super::shell_integration_env(
+            &Inputs::User { config_root: None },
+            ShellIntegration::Auto,
+            true,
+            shell,
+            dir,
+            |_| None,
+            ProcessEnv {
+                zdotdir: None,
+                data_dirs: None,
+                env: None,
+            },
+        );
+        assert_eq!(got.shell_args, child::FISH_INIT.map(str::to_owned).to_vec());
     }
 
     #[test]

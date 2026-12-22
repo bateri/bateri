@@ -179,6 +179,50 @@ fn a_report_brings_the_conversation_back_with_the_flags_the_wrapper_kept() {
 
 #[test]
 #[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
+fn a_session_in_which_nothing_was_said_comes_back_as_a_new_one() {
+    let machine = Machine::new("resume-empty");
+    machine.program("date", "echo 1700000000\n");
+    let transcript = machine.home.join("a conversation.jsonl");
+    let input = format!(
+        r#"{{"session_id":"{ID}","transcript_path":"{}","hook_event_name":"SessionStart"}}"#,
+        transcript.display()
+    );
+    let wrapper = format!(
+        "{}/.local/share/bateri/shell/wrap/claude",
+        machine.home.display()
+    );
+    let cwd = encoded(&[&machine.home.display().to_string()]);
+    let said = |words: &[&str]| {
+        report(&format!(
+            "pid=7:time=1700000000:argv={}:cwd={cwd}",
+            encoded(words)
+        ))
+    };
+    let run = || {
+        let tty = machine.tty();
+        let ran = machine.resume(
+            &[
+                ("OSC7577_TOKEN", TOKEN),
+                ("BATERI_CLAUDE_PID", "7"),
+                ("BATERI_CLAUDE_TTY", &tty.display().to_string()),
+                ("BATERI_CLAUDE_FLAGS", "--model\nopus\n"),
+            ],
+            &input,
+        );
+        assert_eq!((ran.status, ran.err.as_str()), (Some(0), ""), "{}", ran.out);
+        std::fs::read(&tty).expect("the terminal")
+    };
+    // Claude Code has no transcript of it, so `--resume` of it would fail.
+    assert_eq!(run(), said(&["sh", &wrapper, "claude", "--model", "opus"]));
+    std::fs::write(&transcript, "{}\n").expect("the transcript");
+    assert_eq!(
+        run(),
+        said(&["sh", &wrapper, "claude", "--resume", ID, "--model", "opus"])
+    );
+}
+
+#[test]
+#[ignore = "heavy: starts real processes or waits on a clock; make test-heavy"]
 fn nothing_is_said_without_a_token_a_terminal_or_a_session() {
     let machine = Machine::new("resume-silent");
     let tty = machine.tty();
@@ -366,6 +410,36 @@ fn the_wrapper_tells_the_hook_its_process_its_terminal_and_the_flags_it_keeps() 
          flags=--model\nopus\n--permission-mode=plan\n--dangerously-skip-permissions\n\
          --allow-dangerously-skip-permissions\n--agent\na b\n--model=sonnet"
     );
+
+    // Where the tools were narrowed, what widens what Claude may do without asking is not kept
+    // either.
+    for narrowed in [
+        &["--disallowedTools", "Bash"][..],
+        &["--disallowed-tools=Bash"],
+        &["--tools", "Read"],
+        &["--tools="],
+    ] {
+        let mut words = vec![
+            "--dangerously-skip-permissions",
+            "--allow-dangerously-skip-permissions",
+            "--permission-mode",
+            "bypassPermissions",
+            "--permission-mode=acceptEdits",
+            "--permission-mode",
+            "auto",
+            "--permission-mode=bypassPermissions",
+            "--permission-mode",
+            "plan",
+            "--model",
+            "opus",
+        ];
+        words.extend_from_slice(narrowed);
+        let (_, _, rest) = said(&machine.wrapper(&words, &[]));
+        assert_eq!(
+            rest, "tty=/dev/ttys999\nflags=--permission-mode\nplan\n--model\nopus",
+            "{narrowed:?}"
+        );
+    }
 
     // What an outer Claude left in the environment is not passed on to one that reports
     // nothing: a `-p` run, the person's own `--settings`, no terminal, the hook switched off.

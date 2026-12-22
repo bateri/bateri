@@ -78,8 +78,21 @@ if [ -n "$bt_hook" ] && bt_tty=$(tty 2>/dev/null); then
   bt_kept=
   bt_take=
   bt_once=
+  # Which tools Claude Code has is not kept. Where it was narrowed, what widens what it may do
+  # without asking is not kept either: the resumed conversation asks again.
+  bt_narrowed=
+  for bt_arg in "$@"; do
+    case $bt_arg in
+      --) break ;;
+      --disallowedTools* | --disallowed-tools* | --tools | --tools=*) bt_narrowed=1 ;;
+    esac
+  done
   for bt_arg in "$@"; do
     if [ -n "$bt_take" ]; then
+      case $bt_narrowed/$bt_take/$bt_arg in
+        1/--permission-mode/bypassPermissions | 1/--permission-mode/acceptEdits) bt_arg= ;;
+        1/--permission-mode/auto) bt_arg= ;;
+      esac
       case $bt_arg in
         '' | *"$bt_nl"*) ;;
         *) bt_kept=$bt_kept$bt_take$bt_nl$bt_arg$bt_nl ;;
@@ -92,13 +105,15 @@ if [ -n "$bt_hook" ] && bt_tty=$(tty 2>/dev/null); then
       -p | --print) bt_once=1 ;;
       --model | --permission-mode | --agent) bt_take=$bt_arg ;;
       --model=?* | --permission-mode=?* | --agent=?*)
-        case $bt_arg in
+        case $bt_narrowed/$bt_arg in
           *"$bt_nl"*) ;;
+          1/--permission-mode=bypassPermissions | 1/--permission-mode=acceptEdits) ;;
+          1/--permission-mode=auto) ;;
           *) bt_kept=$bt_kept$bt_arg$bt_nl ;;
         esac
         ;;
       --dangerously-skip-permissions | --allow-dangerously-skip-permissions)
-        bt_kept=$bt_kept$bt_arg$bt_nl
+        [ -n "$bt_narrowed" ] || bt_kept=$bt_kept$bt_arg$bt_nl
         ;;
     esac
   done

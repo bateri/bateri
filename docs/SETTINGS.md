@@ -567,6 +567,8 @@ level = "own"
 # a --settings you pass yourself and a Claude Code started from inside another
 # one are left exactly as they are. A Claude Code that a program of yours or the
 # `bateri` command starts in a terminal (`bateri split -- claude`) gets the hook too.
+# The hook also tells the terminal how to bring the conversation back after a
+# restart of its machine (see Quitting and coming back).
 claude_integration = true
 # true | false. Teaches Claude Code the `bateri` command: a skill that tells it
 # how to open a pane beside itself, run something there and read what another
@@ -1205,10 +1207,24 @@ same processes again with their screens. Nothing is asked.
   kept. The next bateri shows the same windows, and each pane starts its shell
   again: in the directory the old one was in, with the screen and history it
   showed above the new prompt and the success/error marks of finished
-  commands. Programs that were running are not started again, and neither is a
+  commands. A program that said how to come back comes back (below); other
+  programs that were running are not started again, and neither is a
   full-screen program's screen, a picture or a line you were typing. A power
   cut comes back the same way but can lose the last seconds. After a crash of
   bateri alone nothing ends: kept programs come back as they were.
+- **A program that comes back.** A program can tell its terminal how to bring
+  it back after a restart (the Program Resume Protocol, OSC 7577). Claude Code
+  does with `claude_integration` on (`[agents]`), and opens the same
+  conversation again (`--resume`, with the model and permission flags it was
+  started with; where its tools were narrowed, not the flags that let it act
+  without asking). The pane's shell runs the command before you get a prompt,
+  behind your startup files and prompt hooks, in the directory it was in: a dim
+  `bateri: resuming claude` line, then a command like one you typed, with its
+  block, its status, ⌃Z and `fg`, and nothing in the shell's history. A pane
+  opened for a program (`bateri split -- claude`) starts it again itself. On a
+  server the same happens when the server restarts. A program that ends by
+  itself or that you end is not brought back, and one that fails to start is
+  not tried again. `bateri ls --json` names it (`resume`).
 - **A terminal that cannot be started again** says why in a dim line; its pane
   gets a new shell, and what was kept of the old one stays on disk.
 - **A pane in ssh whose terminal did not survive** (the terminal ended while
@@ -1230,7 +1246,8 @@ same processes again with their screens. Nothing is asked.
 - **What is kept of each terminal** is written by kablo under
   `~/.local/share/bateri/kept/` (for a terminal on a server, in your home
   there), readable by you only: how its shell was started (with the
-  environment variables bateri added), its directory, and its screen and
+  environment variables bateri added), the command a program said it comes back
+  with, its directory, and its screen and
   history as **plain text** with colors — including a token or a password
   printed on screen. It is written a few seconds after output, and Time Machine
   backs it up with the rest of your home. A terminal takes at most 8 MiB and
@@ -2698,7 +2715,8 @@ way a lost connection is mended (a key, an agent or a saved password logs in by
 itself, otherwise the line says `Needs your password · ⏎ log in`). A pane whose
 terminal was ended, or is gone from the server, comes back as a shell with the
 `ssh` line ready and a dim line saying so. A terminal on a server that
-restarted is started again there, with its history, as one on this Mac is.
+restarted is started again there, with its history and the program that said
+how to come back, as one on this Mac is.
 bateri remembers which terminals it
 keeps, and where, in `~/Library/Application Support/bateri/session/` beside the
 saved windows; nothing secret is in it (no password, no key).

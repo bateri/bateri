@@ -783,6 +783,16 @@ impl Scene {
                 .map(String::from_utf8_lossy)
                 .as_deref(),
         );
+        // The program the terminal comes back with after a restart of its machine, by name.
+        out.push_str(",\"resume\":");
+        json_optional(
+            out,
+            status
+                .resume
+                .as_deref()
+                .map(String::from_utf8_lossy)
+                .as_deref(),
+        );
         let _ = write!(
             out,
             ",\"cols\":{},\"rows\":{},\"exit\":",
