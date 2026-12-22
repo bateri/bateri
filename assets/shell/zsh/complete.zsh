@@ -42,7 +42,8 @@
 typeset -ga __bateri_cmp_hit __bateri_cmp_shown __bateri_cmp_call
 # The calls, one place each: the options to add a match again with (quoted, one string), the
 # four parameters zsh matched against, the text in front of a word that is not in the match, the
-# directory its files are in, the letter of its tag's kind, its head's place in the heads.
+# directory its files are in, the letter of its tag's kind, its head's place in the heads. And the
+# quote the caret is in: the matches are quoted for it, without the quote itself.
 typeset -ga __bateri_cmp_args __bateri_cmp_ipre __bateri_cmp_pre __bateri_cmp_suf __bateri_cmp_isuf
 typeset -ga __bateri_cmp_front __bateri_cmp_dir __bateri_cmp_letter __bateri_cmp_under
 # The heads, `s` or `u` (zsh sorts what is under it) and the text.
@@ -54,7 +55,11 @@ typeset -gi __bateri_cmp_id=0 __bateri_cmp_open=0 __bateri_cmp_lost=0 __bateri_c
 typeset -gi __bateri_cmp_missed=0 __bateri_cmp_rest=0 __bateri_cmp_fell=0
 # The widget Tab had, what was typed while the shell waited, and the separator between a match and
 # its description in zsh's list (the `list-separator` style).
-typeset -g __bateri_cmp_tab= __bateri_cmp_typed= __bateri_cmp_sep=
+typeset -g __bateri_cmp_tab= __bateri_cmp_typed= __bateri_cmp_sep= __bateri_cmp_quote=
+# How a hook is called so that the widget behind it still counts as the last one: zsh 5.9 has the
+# option, an older one says it does not know it.
+typeset -ga __bateri_cmp_nolast=()
+[[ $ZSH_VERSION == (5.<9->|<6->.)* ]] && __bateri_cmp_nolast=( -f nolast )
 
 # The most matches a request carries (`complete.rs`'s `MAX_ITEMS`) and the most bytes, under the
 # terminal's bound for the payload by what stands in front of the columns.
@@ -91,6 +96,21 @@ __bateri_complete_letter() {
 # descriptions not cut — because a call can add tens of thousands and only the ones that are sent
 # need it.
 __bateri_complete_add() {
+  # `_approximate` corrects what is typed through a `compadd` of its own, which it defines only
+  # where there is none: what its function does to the word and to the call is done here.
+  local __bt_prefix=$PREFIX
+  if (( ${_comp_correct:-0} )); then
+    [[ ${argv[(I)-[a-zA-Z]#U[a-zA-Z]#]} -eq 0 && ${#:-$PREFIX$SUFFIX} -le $_comp_correct ]] && return
+    local -i __bt_at=${argv[(I)-p]}
+    if [[ $PREFIX == \~* && ( $__bt_at -eq 0 || $argv[__bt_at+1] != \~* ) ]]; then
+      PREFIX="~(#a$_comp_correct)$PREFIX[2,-1]"
+    else
+      PREFIX="(#a$_comp_correct)$PREFIX"
+    fi
+    (( _correct_group && ${${argv[1,(r)-(|-)]}[(I)-*[JV]]} )) \
+      && _correct_expl[_correct_group]=${argv[1,(r)-(-|)][(R)-*[JV]]}
+    set -- "${(@)_correct_expl}" "$@"
+  fi
   local -a __bt_front __bt_hidden __bt_suffix __bt_dir __bt_file __bt_shown __bt_text __bt_group
   local -a __bt_order __bt_drop __bt_asks __bt_keep __bt_hits __bt_lines
   if ! zparseopts -a __bt_keep \
@@ -137,14 +157,16 @@ __bateri_complete_add() {
         elif [[ $IPREFIX$__bt_hidden[2] == *[\$\`~]* ]]; then
           __bt_where=-
         else
-          __bt_where=${(Q)${:-$IPREFIX$__bt_hidden[2]}}
+          __bt_where=${(Q)${:-$__bateri_cmp_quote$IPREFIX$__bt_hidden[2]$__bateri_cmp_quote}}
         fi
       fi
       __bt_keep+=( "${(@)__bt_front}" "${(@)__bt_hidden}" "${(@)__bt_suffix}" "${(@)__bt_dir}" $__bt_file )
+      # Found by a pattern: the word it takes the place of does not match it when it is added again.
+      [[ -z $compstate[pattern_match] ]] || __bt_keep+=( -U )
       __bateri_cmp_args+=( "${(j: :)${(@q)__bt_keep}}" )
-      __bateri_cmp_ipre+=( "$IPREFIX" ) __bateri_cmp_pre+=( "$PREFIX" )
+      __bateri_cmp_ipre+=( "$IPREFIX" ) __bateri_cmp_pre+=( "$__bt_prefix" )
       __bateri_cmp_suf+=( "$SUFFIX" ) __bateri_cmp_isuf+=( "$ISUFFIX" )
-      __bateri_cmp_front+=( "${(Q)${:-$__bt_front[2]$__bt_hidden[2]}}" )
+      __bateri_cmp_front+=( "${(Q)${:-$__bateri_cmp_quote$__bt_front[2]$__bt_hidden[2]$__bateri_cmp_quote}}" )
       __bateri_cmp_dir+=( "$__bt_where" ) __bateri_cmp_letter+=( $REPLY ) __bateri_cmp_under+=( $__bt_under )
       __bateri_cmp_hit+=( "${(@)__bt_hits}" )
       __bateri_cmp_shown+=( "${(@)__bt_lines}" )
@@ -162,19 +184,30 @@ __bateri_complete_add() {
 # is longer than what is typed: a completer that corrects a word can find a shorter one, and the
 # line does not lose a letter to a list. Then `open` asks the caller to send the matches.
 #
-# The heads are the completion's plain descriptions: `format` is `%d` while this runs, set where
-# the user has none, and theirs goes by when `_description` renders it; matches that share a
-# description come one by one. `COLUMNS` is wide so that no description is cut to the window.
+# The heads are the completion's plain descriptions: `format` is answered with `%d` while this
+# runs, and one of the user's for a single tag goes by when `_description` renders it; matches that
+# share a description come one by one. The user's styles are asked and never written: one that is
+# computed (`zstyle -e`) cannot be read and put back. `COLUMNS` is wide so that no description is
+# cut to the window.
 __bateri_complete_run() {
   setopt local_options no_ksh_arrays no_sh_word_split no_aliases
-  local -a __bt_format __bt_grouped
-  local __bt_compadd=${functions[compadd]-} __bt_zformat=${functions[zformat]-}
-  zstyle -g __bt_format ':completion:*:descriptions' format
-  zstyle -g __bt_grouped ':completion:*' list-grouped
+  local -A __bt_own
+  local __bt_name
+  for __bt_name in compadd zformat zstyle; do
+    (( ${+functions[$__bt_name]} )) && __bt_own[$__bt_name]=$functions[$__bt_name]
+  done
+  __bateri_cmp_quote=${compstate[quote]:#\`}
   {
-    zstyle ':completion:*:descriptions' format '%d'
-    zstyle ':completion:*' list-grouped false
     compadd() { __bateri_complete_add "$@" }
+    zstyle() {
+      if [[ $1 == -s && $2 == *:descriptions && $3 == format ]]; then
+        : ${(P)4::=%d}
+      elif [[ $1 == -T && $3 == list-grouped ]]; then
+        return 1
+      else
+        builtin zstyle "$@"
+      fi
+    }
     zformat() {
       if [[ $1 == -[fF] && ${funcstack[2]-} == _description ]]; then
         builtin zformat "$1" "$2" '%d' "${(@)argv[4,-1]}"
@@ -184,13 +217,10 @@ __bateri_complete_run() {
     }
     COLUMNS=500 _main_complete
   } always {
-    unfunction compadd zformat 2>/dev/null
-    [[ -z $__bt_compadd ]] || functions[compadd]=$__bt_compadd
-    [[ -z $__bt_zformat ]] || functions[zformat]=$__bt_zformat
-    zstyle -d ':completion:*:descriptions' format
-    (( $#__bt_format )) && zstyle ':completion:*:descriptions' format "${(@)__bt_format}"
-    zstyle -d ':completion:*' list-grouped
-    (( $#__bt_grouped )) && zstyle ':completion:*' list-grouped "${(@)__bt_grouped}"
+    for __bt_name in compadd zformat zstyle; do
+      unfunction $__bt_name 2>/dev/null
+      (( ${+__bt_own[$__bt_name]} )) && functions[$__bt_name]=$__bt_own[$__bt_name]
+    done
   }
   local -aU __bt_words
   __bt_words=( "${(@)__bateri_cmp_hit}" )
@@ -240,7 +270,9 @@ __bateri_complete_columns() {
       front=$__bateri_cmp_front[call] dir=$__bateri_cmp_dir[call]
       base=$__bateri_cmp_letter[call] under=$__bateri_cmp_under[call]
     fi
-    bare=${(Q)__bateri_cmp_hit[place]}
+    bare=${(Q)${:-$__bateri_cmp_quote$__bateri_cmp_hit[place]$__bateri_cmp_quote}}
+    # (In double quotes a `!` keeps its backslash: it is the history's, not the quote's.)
+    [[ $__bateri_cmp_quote == \" ]] && bare=${bare//\\\!/!}
     # What bateri's scripts keep in the shell is nobody's to complete.
     [[ $bare == __bateri_* ]] && continue
     word=$front$bare
@@ -407,13 +439,17 @@ __bateri_complete_find() {
   emulate -L zsh
   setopt extended_glob
   local REPLY __bt_lead= ch hit shown pattern='(#i)*'
-  local -a found
-  local -i place=0
+  local -a found names
+  local -i place=0 call
   for ch in ${(s::)${1// /}}; do
     pattern+="${(b)ch}*"
   done
+  # The words as the list shows them, with what stands in front.
+  for (( call = 1; call <= $#__bateri_cmp_front; call++ )); do
+    names+=( "${(@)__bateri_cmp_hit[${__bateri_cmp_call[(ie)$call]},${__bateri_cmp_call[(Ie)$call]}]/#/$__bateri_cmp_front[call]}" )
+  done
   # Not by index: a look into a long array costs its length.
-  for hit shown in "${(@)__bateri_cmp_hit:^__bateri_cmp_shown}"; do
+  for hit shown in "${(@)names:^__bateri_cmp_shown}"; do
     (( ++place ))
     if [[ $hit == ${~pattern} || $shown == ${~pattern} ]]; then
       found+=( $place )
@@ -482,7 +518,7 @@ __bateri_complete() {
   zle __bateri_complete_run
   local -i ret=$?
   (( __bateri_cmp_open )) || return ret
-  (( ${+widgets[zle-line-pre-redraw]} )) && zle zle-line-pre-redraw -f nolast -Nw
+  (( ${+widgets[zle-line-pre-redraw]} )) && zle zle-line-pre-redraw $__bateri_cmp_nolast -Nw
   zle -R
   __bateri_complete_ask
   case $? in

@@ -196,12 +196,12 @@ function __bateri_complete_put
 end
 
 # Match `$argv[1]` (its place) on the line, with a space behind it unless it is one that goes on:
-# fish's own rule, by its last character.
+# fish's own rule, by its last character. A `~user` goes on too: it is a folder.
 function __bateri_complete_pick
     set -l word $__bateri_cmp_words[$argv[1]]
     set -l new (__bateri_complete_quoted $word (commandline -ct | string collect))
     set -l behind (string sub -s (math (commandline -C) + 1) -l 1 -- (commandline | string collect))
-    if not string match -qr -- '[/=@:.,-]$' $word; and test "$behind" != ' '
+    if not string match -qr -- '[/=@:.,-]$|^~[^/]*$' $word; and test "$behind" != ' '
         set new "$new "
     end
     __bateri_complete_put $new

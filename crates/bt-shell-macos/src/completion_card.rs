@@ -19,7 +19,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use block2::RcBlock;
-use bt_core::{Completion, CompletionAnswer, CompletionKind, Completions, Theme};
+use bt_core::{Completion, CompletionAnswer, CompletionKind, Completions, Session, Theme};
 use bt_shell_common::complete::{self as rules, Act, Close, Ground, Key, List, What};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -458,21 +458,35 @@ define_class!(
     }
 );
 
-/// The letter ⌃ is held with in the event being handled: a chord AppKit binds to no command
-/// reaches the hook as `noop:`.
-fn held_with_control(mtm: MainThreadMarker) -> Option<char> {
+/// The list's key for the ⌃ chord being handled: one AppKit binds to no command reaches the hook
+/// as `noop:`.
+fn control_chord(mtm: MainThreadMarker) -> Option<Key> {
     let event = NSApplication::sharedApplication(mtm).currentEvent()?;
     let flags = event.modifierFlags();
     if !flags.contains(NSEventModifierFlags::Control)
-        || flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Option)
+        || flags.intersects(
+            NSEventModifierFlags::Command
+                | NSEventModifierFlags::Option
+                // Its Enter types ⌃C's character.
+                | NSEventModifierFlags::NumericPad,
+        )
     {
         return None;
     }
-    let letters = event.charactersIgnoringModifiers()?.to_string();
-    letters
-        .chars()
-        .next()
-        .map(|letter| letter.to_ascii_lowercase())
+    key_of_control(&event.characters()?.to_string())
+}
+
+/// The list's key for the character a ⌃ chord types. **Not for its letter**: a keyboard whose
+/// letters are not Latin has another one on the key and types the same character with ⌃.
+fn key_of_control(typed: &str) -> Option<Key> {
+    match typed {
+        "\u{3}" => Some(Key::Interrupt),
+        "\u{7}" => Some(Key::Close),
+        "\u{e}" => Some(Key::Down),
+        "\u{10}" => Some(Key::Up),
+        "\u{15}" | "\u{17}" => Some(Key::EraseWord),
+        _ => None,
+    }
 }
 
 impl CompletionCard {
@@ -678,7 +692,7 @@ impl CompletionCard {
     }
 
     /// What the shell found for a filter.
-    fn take(&self, found: Arc<Completions>) {
+    fn take(&self, found: &Completions) {
         self.ivars().list.borrow_mut().take(found);
         self.ask();
         self.stand(true);
@@ -723,12 +737,7 @@ impl CompletionCard {
         } else if command == sel!(deleteBackward:) && empty {
             Key::EraseNothing
         } else if command == sel!(noop:) {
-            match held_with_control(self.mtm())? {
-                'c' => Key::Interrupt,
-                'g' => Key::Close,
-                'u' | 'w' => Key::EraseWord,
-                _ => return None,
-            }
+            return control_chord(self.mtm());
         } else {
             return None;
         })
@@ -1132,12 +1141,26 @@ impl TerminalPane {
                 .filter(|request| request.asked.id == card.ivars().list.borrow().id());
             if let Some(request) = same {
                 if let Some(found) = &request.found {
-                    card.take(Arc::clone(found));
+                    card.take(found);
                 }
                 return;
             }
-            // Nobody waits for this card any more: there is nothing to answer.
+            // Nobody waits for this card any more: there is nothing to answer. What was typed in
+            // it was typed to whoever reads the terminal, and goes there.
             self.take_completion_down(true);
+            let left = card.ivars().list.borrow().query().to_owned();
+            if !left.is_empty() {
+                match &request {
+                    // The shell asks again already: a text follows a list that is up.
+                    Some(request) => {
+                        session.answer_completion(request.asked.id, CompletionAnswer::Shown);
+                        Self::tell(&session, request.asked.id, &Close::Keep(left));
+                    }
+                    None if CompletionAnswer::carries(&left) => session.type_text(&left),
+                    None => session.paste(left.into_bytes()),
+                }
+                return;
+            }
         }
         let Some(request) = request else {
             return;
@@ -1272,13 +1295,21 @@ impl TerminalPane {
             return;
         };
         let id = card.ivars().list.borrow().id();
+        Self::tell(session, id, close);
+        self.note_interaction();
+    }
+
+    /// The request `id` ends as `close` says.
+    fn tell(session: &Session, id: u32, close: &Close) {
         if let Some(answer) = close.answer() {
             session.answer_completion(id, answer);
+        }
+        if let Some(text) = close.paste() {
+            session.paste(text.as_bytes().to_vec());
         }
         if !close.bytes().is_empty() {
             session.write(close.bytes());
         }
-        self.note_interaction();
     }
 
     /// The pane is left or closed, or its lists are turned off: a list that is open goes, with
@@ -1343,6 +1374,16 @@ mod tests {
         CompletionKind::Page,
         CompletionKind::Other,
     ];
+
+    #[test]
+    fn a_control_chord_is_known_by_the_character_it_types() {
+        assert_eq!(key_of_control("\u{3}"), Some(Key::Interrupt));
+        assert_eq!(key_of_control("\u{7}"), Some(Key::Close));
+        assert_eq!(key_of_control("\u{17}"), Some(Key::EraseWord));
+        for other in ["c", "с", "\u{1}", ""] {
+            assert_eq!(key_of_control(other), None, "{other:?}");
+        }
+    }
 
     #[test]
     fn every_kind_has_a_symbol_the_system_draws() {

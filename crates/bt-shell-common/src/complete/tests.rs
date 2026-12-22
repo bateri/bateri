@@ -203,6 +203,19 @@ fn a_key_that_closes_says_what_goes_on_the_line() {
     assert_eq!(Close::Interrupt.bytes(), b"\x03");
 }
 
+/// An address pasted into the filter reaches the line whole.
+#[test]
+fn a_text_longer_than_an_answer_is_pasted_behind_it() {
+    let short = Close::Keep("rc/x".to_owned());
+    assert_eq!(short.answer(), Some(CompletionAnswer::Keep("rc/x")));
+    assert_eq!(short.paste(), None);
+    let address = format!("https://example.com/{}", "a".repeat(400));
+    let long = Close::Keep(address.clone());
+    assert_eq!(long.answer(), Some(CompletionAnswer::Keep("")));
+    assert_eq!(long.paste(), Some(&*address));
+    assert_eq!(Close::Pick(1).paste(), None);
+}
+
 /// Enter over an empty list does not close it: the filter is there to be corrected.
 #[test]
 fn with_nothing_found_there_is_nothing_to_pick() {
@@ -239,11 +252,11 @@ fn a_list_that_is_not_whole_has_the_shell_look_for_the_filter() {
         for item in &mut found.items {
             item.number += 5000;
         }
-        Arc::new(found)
+        found
     };
-    list.take(found("z", true, &["zulu", "zero"]));
+    list.take(&found("z", true, &["zulu", "zero"]));
     assert_eq!(list.wants(), Some("ze".to_owned()), "the next question");
-    list.take(found("ze", false, &["zero", "zeta"]));
+    list.take(&found("ze", false, &["zero", "zeta"]));
     assert_eq!(words(&list), ["zero", "zeta"]);
     assert_eq!(list.count(), "2 of 2+");
     assert_eq!(list.picked(), Some(5001), "the shell's own number");
@@ -261,20 +274,64 @@ fn a_list_that_is_not_whole_has_the_shell_look_for_the_filter() {
 
 #[test]
 fn an_answer_keeps_the_match_one_has_moved_to() {
-    let mut asked = all("", &["ab", "ac", "ad"]);
+    // By name: what the shell adds stands before what is in hand.
+    let by_name = |mut all: Completions| {
+        all.groups = vec![CompletionGroup {
+            title: "files".to_owned(),
+            sorted: true,
+        }];
+        for item in &mut all.items {
+            item.group = Some(0);
+        }
+        all
+    };
+    let mut asked = by_name(all("", &["ab", "ac", "ad"]));
     asked.more = true;
     let mut list = List::new(Arc::new(asked));
     list.filter("a");
     list.wants();
     list.press(Key::Down);
     assert_eq!(list.picked(), Some(2));
-    let mut found = all("", &["aa", "ab", "ac"]);
+    let mut found = by_name(all("", &["aa", "ab", "ac"]));
     found.typed = "a".to_owned();
     for (item, number) in found.items.iter_mut().zip([9, 1, 2]) {
         item.number = number;
     }
-    list.take(Arc::new(found));
+    list.take(&found);
     assert_eq!((list.cursor(), list.picked()), (2, Some(2)));
+}
+
+/// The shell looks for the letters as they are typed. A match in sight that only
+/// the list finds — an accent, letters of another case — stays when it answers.
+#[test]
+fn an_answer_takes_no_match_away() {
+    let head = |title: &str| CompletionGroup {
+        title: title.to_owned(),
+        sorted: true,
+    };
+    let mut asked = all("", &["Şemsiye.md", "beta", "semver"]);
+    asked.more = true;
+    asked.groups = vec![head("files"), head("branches")];
+    for (item, group) in asked.items.iter_mut().zip([0, 1, 0]) {
+        item.group = Some(group);
+    }
+    let mut list = List::new(Arc::new(asked));
+    list.filter("sem");
+    assert_eq!(words(&list), ["Şemsiye.md", "semver"]);
+    let mut found = all("", &["semver", "assembly"]);
+    found.typed = "sem".to_owned();
+    found.groups = vec![head("files")];
+    for (item, number) in found.items.iter_mut().zip([3, 4001]) {
+        (item.number, item.group) = (number, Some(0));
+    }
+    list.wants();
+    list.take(&found);
+    assert_eq!(words(&list), ["Şemsiye.md", "semver", "assembly"]);
+    assert_eq!(list.count(), "3 of 3+");
+    let items = list.items();
+    let beta = items.items.iter().find(|item| item.word == "beta");
+    let under = beta.and_then(|item| item.group).expect("its head");
+    assert_eq!(items.groups[under].title, "branches");
 }
 
 #[test]

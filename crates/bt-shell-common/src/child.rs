@@ -2976,6 +2976,31 @@ pub(crate) mod tests {
         session.write(b"\x7f");
         line("ls");
 
+        // A text too long for an answer is pasted behind it (`Close::paste`).
+        let address = format!("https://example.com/{}", "a".repeat(400));
+        let all = asked("ls s");
+        assert!(session.answer_completion(all.id, CompletionAnswer::Shown));
+        assert!(session.answer_completion(all.id, CompletionAnswer::Keep("")));
+        session.paste(address.clone().into_bytes());
+        line(&format!("ls s{address}"));
+
+        if name == "bash" {
+            // With the caret in front of a quote that closes, the match takes it over; the
+            // history's `!` is out of double quotes, or bash would run what it stands for.
+            session.write(b"\x15touch 'w!x' wy; echo touched\n");
+            line("");
+            session.write(b"cat \"s\" tail\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D\t");
+            wait_until("bash: no request in a quote", || {
+                session.completion().is_some()
+            });
+            pick(&session.completion().expect("the request").asked, "s p.txt");
+            line("cat \"s p.txt\" tail");
+            // (^U takes what is left of the caret.)
+            session.write(b"\x05");
+            pick(&asked("cat \"w"), "w!x");
+            line("cat \"w\"\\!\"x\"");
+        }
+
         // A ^C in the list is a ^C and no answer (`Close::Interrupt`): the line goes. (After a
         // moment, as a person's would come: one in the same instant as the `ok` can be lost.)
         let all = asked("ls s");

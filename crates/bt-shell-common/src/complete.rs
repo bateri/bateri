@@ -15,9 +15,10 @@
 //!   the card: the card grows and shrinks at its far end and the filter never
 //!   moves while one types in it.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use bt_core::{CompletionAnswer, Completions};
+use bt_core::{Completion, CompletionAnswer, Completions};
 
 use crate::palette::fold::Folded;
 use crate::palette::matching::fuzzy;
@@ -106,7 +107,7 @@ pub struct List {
     asked: Arc<Completions>,
     /// What the shell found for a filter among all it has, for a request that
     /// does not carry them all.
-    found: Option<Arc<Completions>>,
+    found: Option<Completions>,
     /// The filter the shell is looking for.
     looking: Option<String>,
     query: String,
@@ -209,10 +210,10 @@ impl List {
 
     /// The shell's answer to a question of the list ([`List::wants`]). The
     /// highlighted match stays highlighted if the person had moved to it.
-    pub fn take(&mut self, found: Arc<Completions>) {
+    pub fn take(&mut self, found: &Completions) {
         self.looking = None;
         let held = (self.cursor > 0).then(|| self.picked()).flatten();
-        self.found = Some(found);
+        self.found = Some(joined(&self.asked, found));
         self.cursor = 0;
         self.derive();
         if let Some(number) = held {
@@ -353,6 +354,35 @@ impl List {
 /// filter, or for the start of it and nothing was left out.
 fn covers(found: &Completions, query: &str) -> bool {
     !query.is_empty() && (found.typed == query || (!found.more && query.starts_with(&found.typed)))
+}
+
+/// What the shell found with the matches in hand, in the shell's order. The shell
+/// looks for the letters as they are and this list folds them: `Şemsiye.md`, in
+/// sight for `sem`, is not in the shell's answer and must not go with it.
+fn joined(asked: &Completions, found: &Completions) -> Completions {
+    let mut all = found.clone();
+    let have: HashSet<u32> = found.items.iter().map(|item| item.number).collect();
+    let places: Vec<usize> = asked
+        .groups
+        .iter()
+        .map(|head| {
+            let place = all.groups.iter().position(|known| known == head);
+            place.unwrap_or_else(|| {
+                all.groups.push(head.clone());
+                all.groups.len() - 1
+            })
+        })
+        .collect();
+    let missing = asked
+        .items
+        .iter()
+        .filter(|item| !have.contains(&item.number));
+    all.items.extend(missing.map(|item| Completion {
+        group: item.group.and_then(|at| places.get(at).copied()),
+        ..item.clone()
+    }));
+    all.items.sort_by_key(|item| item.number);
+    all
 }
 
 /// Whether the heads are shown: only when they tell matches apart.
@@ -535,10 +565,19 @@ impl Close {
     pub fn answer(&self) -> Option<CompletionAnswer<'_>> {
         Some(match self {
             Self::Pick(number) => CompletionAnswer::Pick(*number),
-            Self::Keep(text) => CompletionAnswer::Keep(text),
-            Self::Erase => CompletionAnswer::Keep(""),
+            Self::Keep(text) if CompletionAnswer::carries(text) => CompletionAnswer::Keep(text),
+            Self::Keep(_) | Self::Erase => CompletionAnswer::Keep(""),
             Self::Interrupt => return None,
         })
+    }
+
+    /// What is pasted behind the answer: a text longer than an answer is (an
+    /// address pasted into the filter).
+    pub fn paste(&self) -> Option<&str> {
+        match self {
+            Self::Keep(text) if !CompletionAnswer::carries(text) => Some(text),
+            _ => None,
+        }
     }
 
     /// The bytes that follow the answer.

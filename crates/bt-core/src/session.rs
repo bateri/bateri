@@ -19674,6 +19674,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// What the user's completion does around `compadd` still happens: `_approximate` corrects
+    /// the word, a style of theirs that is computed stays one, and a name with a quote in it is
+    /// read and written in the quote that is open.
+    #[test]
+    fn the_users_completion_is_left_as_it_is() {
+        let (session, home) = spawn_completing_zsh(
+            "complete-styles",
+            true,
+            &format!(
+                "{PATIENT}zstyle ':completion:*' completer _complete _approximate\n\
+                 zstyle -e ':completion:*:descriptions' format 'reply=(\"<%d>\")'\n\
+                 mkdir Documents; touch \"it's\" itself\n"
+            ),
+        );
+        let mut dock = DockState::default();
+        session.write(b"ls Docunents\t");
+        wait_edited(&session, &mut dock, "ls Documents/");
+        session.write(b"\x15");
+        wait_edited(&session, &mut dock, "");
+
+        let asked = completion_of(&session, "cat \"it").asked;
+        assert_eq!(asked.groups[0].title, "file", "the plain description");
+        let quoted = asked.items.iter().find(|item| item.word == "it's");
+        let pick = CompletionAnswer::Pick(quoted.expect("the name without its quoting").number);
+        assert!(session.answer_completion(asked.id, CompletionAnswer::Shown));
+        assert!(session.answer_completion(asked.id, pick));
+        wait_edited(&session, &mut dock, "cat \"it's\" ");
+        session.write(b"\x15");
+        wait_edited(&session, &mut dock, "");
+
+        session.write(b"{ zstyle -L; typeset -f compadd zformat zstyle } >~/out; echo >~/done\r");
+        let done = home.join("done");
+        wait_until("the line did not run", Duration::from_secs(5), || {
+            done.exists()
+        });
+        let styles = std::fs::read_to_string(home.join("out")).expect("the styles");
+        assert!(
+            styles.contains("zstyle -e ':completion:*:descriptions' format"),
+            "{styles}"
+        );
+        assert!(
+            !styles.contains("'%d'") && !styles.contains("compadd ()"),
+            "{styles}"
+        );
+        session.shutdown();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn a_list_that_is_left_keeps_what_was_typed_and_gives_the_shell_its_keys_back() {
         let (session, home) = spawn_completing_zsh("complete-leave", true, PATIENT);

@@ -53,6 +53,8 @@ __bateri_cmp_tab= __bateri_cmp_maps=() __bateri_cmp_taken=0
 # The line and the caret Tab was last left to readline on, and whether the line being typed is a
 # later one of its command (`PS2` sets it).
 __bateri_cmp_left= __bateri_cmp_later=0
+# Whether `compopt` is ours now (`__bateri_complete_ask_spec`), and a `!` between double quotes.
+__bateri_cmp_opting=0 __bateri_cmp_bang='"\!"'
 
 # ─── The word at the caret ────────────────────────────────────────────────
 
@@ -188,6 +190,13 @@ __bateri_complete_opt() {
   return 0
 }
 
+# Takes it away again: here, or at the next prompt when a `^C` ended the function.
+__bateri_complete_unopt() {
+  (( __bateri_cmp_opting )) || return 0
+  __bateri_cmp_opting=0
+  unset -f compopt
+}
+
 # Runs the specification that was read, for the command named $1; its matches are in
 # `__bt_found`. Status 124: the function put another specification in its place, to be asked now.
 __bateri_complete_ask_spec() {
@@ -199,10 +208,13 @@ __bateri_complete_ask_spec() {
   __bt_found=()
   if [[ -n $__bt_func ]]; then
     declare -F compopt > /dev/null && __bt_theirs=1
-    [[ -n $__bt_theirs ]] || compopt() { __bateri_complete_opt "$@"; }
+    if [[ -z $__bt_theirs ]]; then
+      __bateri_cmp_opting=1
+      compopt() { __bateri_complete_opt "$@"; }
+    fi
     "$__bt_func" "$1" "$__bt_at" "$__bt_before"
     local -i __bt_status=$?
-    [[ -n $__bt_theirs ]] || unset -f compopt
+    __bateri_complete_unopt
     (( __bt_status != 124 )) || return 124
     __bt_found=( "${COMPREPLY[@]}" )
   fi
@@ -362,6 +374,9 @@ __bateri_complete_keep() {
 # $1 as it stands on the line in the word's place, in REPLY: what is typed stays as it is typed when
 # $1 goes on from it, so `~`, `$HOME` and an open quote stay. A file's name is quoted, the way the
 # word is; any other word is its completion's to quote.
+#
+# In double quotes nothing keeps a `!` from the history, whose text would be on the line, and run:
+# the quotes are closed around it.
 __bateri_complete_quoted() {
   local rest=$1 head=
   if [[ -n $__bt_raw && $rest == "$__bt_word"* ]]; then
@@ -377,6 +392,7 @@ __bateri_complete_quoted() {
       "'") rest=${rest//\'/\'\\\'\'} ;;
       '"')
         rest=${rest//\\/\\\\} rest=${rest//\"/\\\"} rest=${rest//\$/\\\$} rest=${rest//\`/\\\`}
+        [[ $- != *H* ]] || rest=${rest//\!/"$__bateri_cmp_bang"}
         ;;
       *) builtin printf -v rest %q "$rest" ;;
     esac
@@ -406,8 +422,11 @@ __bateri_complete_pick() {
   local REPLY word=${__bateri_cmp_words[$1]}
   __bateri_complete_quoted "$word"
   if [[ ${__bateri_cmp_kinds[$1]} != d ]]; then
-    if [[ -n $__bt_quote && $REPLY != *[!\\]"$__bt_quote" ]]; then
-      [[ $__bt_right == "$__bt_quote"* ]] || REPLY+=$__bt_quote
+    if [[ -n $__bt_quote ]] && { [[ $__bt_opts == *' filenames '* && $__bt_opts != *' noquote '* ]] \
+      || [[ $REPLY != *[!\\]"$__bt_quote" ]]; }; then
+      # The quote right of the caret is the one that closes it.
+      [[ $__bt_right != "$__bt_quote"* ]] || __bt_right=${__bt_right:1}
+      REPLY+=$__bt_quote
     fi
     [[ $__bt_opts == *' nospace '* || $REPLY == *' ' || $__bt_right == ' '* ]] || REPLY+=' '
   fi
@@ -426,10 +445,16 @@ __bateri_complete_draw() {
     __bt_prompt=${PS1@P}
     __bt_prompt=${__bt_prompt//[$'\001\002']/}
     __bt_prompt=${__bt_prompt##*$'\n'}
+    # What of it takes cells.
+    local escape=$'\e\\[[^[:alpha:]@~]*[[:alpha:]@~]|\e\\][^\a\e]*(\a|\e\\\\)|\e.'
+    __bt_shown=$__bt_prompt
+    while [[ $__bt_shown =~ $escape ]]; do __bt_shown=${__bt_shown/"${BASH_REMATCH[0]}"/}; done
+    __bt_shown=${__bt_shown//[[:cntrl:]]/}
   fi
-  local line=$__bt_left$__bt_right
-  local -i wide=${#line} rows
-  [[ $line == *[!$' '-~]* ]] && (( wide *= 2 ))
+  local line=$__bt_left$__bt_right wide=$__bt_shown$__bt_left$__bt_right rows
+  # A character outside ASCII is at most two cells.
+  local wider=${wide//[[:ascii:]]/}
+  (( wide = ${#wide} + ${#wider} ))
   (( rows = (wide + 2) / (${COLUMNS:-80} > 0 ? ${COLUMNS:-80} : 80) ))
   if (( rows )); then
     local down=
@@ -648,7 +673,7 @@ __bateri_complete() {
   local __bt_code=$? __bt_hand=1
   local __bt_line= __bt_raw= __bt_word= __bt_quote= __bt_name= __bt_file= __bt_value= __bt_opts=' ' __bt_ran=
   local -a __bt_split=()
-  local __bt_left= __bt_right= __bt_prompt= __bt_typed=
+  local __bt_left= __bt_right= __bt_prompt= __bt_shown= __bt_typed=
   # `^C` ends the function where it stands, and the second key is still to come: it does nothing
   # until this says otherwise.
   __bateri_complete_type ''
@@ -784,6 +809,7 @@ __bateri_complete_late() {
 # command, through an arithmetic subscript that prints nothing (`PS0`'s way in `bateri.bash`).
 __bateri_complete_arm() {
   local map own
+  __bateri_complete_unopt
   __bateri_cmp_later=0 __bateri_cmp_left=
   if [[ -z $__bateri_cmp_tab ]]; then
     __bateri_cmp_tab=none

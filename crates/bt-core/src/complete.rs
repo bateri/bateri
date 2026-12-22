@@ -178,6 +178,12 @@ pub enum CompletionAnswer<'a> {
 }
 
 impl CompletionAnswer<'_> {
+    /// Whether an answer carries `text` as it is ([`Self::Keep`]). What does not
+    /// fit is put on the line by a paste, behind an answer without a text.
+    pub fn carries(text: &str) -> bool {
+        text.chars().count() <= MAX_ANSWER_TEXT && !text.contains(char::is_control)
+    }
+
     /// Whether the shell stops waiting with this answer.
     pub(crate) fn ends(&self) -> bool {
         matches!(self, Self::Declined | Self::Pick(_) | Self::Keep(_))
