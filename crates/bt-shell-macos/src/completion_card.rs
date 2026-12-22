@@ -127,11 +127,7 @@ fn draw_sign(image: &NSImage, at: NSPoint, side: f64) {
 
 /// `font`'s own bold face; `font` where its family has none.
 fn bold(font: Retained<NSFont>) -> Retained<NSFont> {
-    let descriptor = font.fontDescriptor();
-    let descriptor = descriptor.fontDescriptorWithSymbolicTraits(
-        descriptor.symbolicTraits() | NSFontDescriptorSymbolicTraits::TraitBold,
-    );
-    NSFont::fontWithDescriptor_size(&descriptor, font.pointSize()).unwrap_or(font)
+    crate::wait_line::with_traits(font, NSFontDescriptorSymbolicTraits::TraitBold)
 }
 
 // ─── The faces and the columns ────────────────────────────────────────────

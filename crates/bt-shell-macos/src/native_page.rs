@@ -2800,10 +2800,7 @@ fn face(family: Option<&str>, font: &Font) -> Retained<NSFont> {
     if traits.is_empty() {
         return face;
     }
-    let descriptor = face
-        .fontDescriptor()
-        .fontDescriptorWithSymbolicTraits(face.fontDescriptor().symbolicTraits() | traits);
-    NSFont::fontWithDescriptor_size(&descriptor, size).unwrap_or(face)
+    crate::wait_line::with_traits(face, traits)
 }
 
 /// A weight on the CSS scale (100–900) as AppKit's (`NSFontWeight`, -1 to 1): the system's own

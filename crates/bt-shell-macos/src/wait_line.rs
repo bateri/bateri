@@ -38,8 +38,9 @@ use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearanceCustomization, NSAutoresizingMaskOptions, NSColor, NSFont, NSFontAttributeName,
-    NSForegroundColorAttributeName, NSLineBreakMode, NSMutableParagraphStyle,
-    NSParagraphStyleAttributeName, NSStringDrawing, NSTextField, NSView,
+    NSFontDescriptor, NSFontDescriptorSymbolicTraits, NSForegroundColorAttributeName,
+    NSLineBreakMode, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSStringDrawing,
+    NSTextField, NSView,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
@@ -467,6 +468,33 @@ pub(crate) fn resolve(family: Option<&str>, size: f64) -> Retained<NSFont> {
         .unwrap_or_else(|| NSFont::monospacedSystemFontOfSize_weight(size, 0.0))
 }
 
+/// `font` with `traits` beside its own (its family's bold, its italic); `font` itself where AppKit
+/// has none to give.
+pub(crate) fn with_traits(
+    font: Retained<NSFont>,
+    traits: NSFontDescriptorSymbolicTraits,
+) -> Retained<NSFont> {
+    let own = font.fontDescriptor();
+    // SAFETY: the method takes the traits by value and returns an autoreleased descriptor or nil.
+    // Sent by hand because AppKit's header says it is never nil, and it now and then is, for a
+    // family that has the face at every other ask: the binding made from the header ends the
+    // process there (Monaco's bold, as Tab opened its list).
+    let descriptor: Option<Retained<NSFontDescriptor>> = unsafe {
+        msg_send![&*own, fontDescriptorWithSymbolicTraits: own.symbolicTraits() | traits]
+    };
+    of_descriptor(font, descriptor.as_deref())
+}
+
+/// The font of `descriptor` at `font`'s size; `font` where there is none.
+fn of_descriptor(
+    font: Retained<NSFont>,
+    descriptor: Option<&NSFontDescriptor>,
+) -> Retained<NSFont> {
+    descriptor
+        .and_then(|descriptor| NSFont::fontWithDescriptor_size(descriptor, font.pointSize()))
+        .unwrap_or(font)
+}
+
 /// The face named `postscript` at `size`, if AppKit opens it as a face of `family` by the
 /// terminal's own rule ([`bt_gpu::same_family`]). By its name: AppKit's matching of a family by a
 /// descriptor alone now and then answered nothing while other threads asked it for fonts too, and
@@ -846,6 +874,28 @@ fn link_title(words: &str, font: &NSFont) -> Retained<NSAttributedString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A family's bold is asked of AppKit in one place, which takes an answer of nothing: Tab's
+    /// list ended bateri where AppKit had no bold of Monaco to give at that moment. When it has
+    /// none cannot be made to happen here, so what is done then is asked with no descriptor.
+    #[test]
+    fn a_face_appkit_has_no_bold_of_is_kept_as_it_is() {
+        let menlo = || NSFont::fontWithName_size(ns_string!("Menlo"), 13.0).expect("Menlo");
+        let bold = with_traits(menlo(), NSFontDescriptorSymbolicTraits::TraitBold);
+        assert_eq!(bold.fontName().to_string(), "Menlo-Bold");
+        assert!((bold.pointSize() - 13.0).abs() < 1e-9);
+        let kept = of_descriptor(menlo(), None);
+        assert_eq!(kept.fontName().to_string(), "Menlo-Regular");
+        // The binding that ends the process on nothing is called nowhere.
+        let call = concat!(".fontDescriptorWith", "SymbolicTraits(");
+        for (name, source) in [
+            ("completion_card", include_str!("completion_card.rs")),
+            ("native_page", include_str!("native_page.rs")),
+            ("wait_line", include_str!("wait_line.rs")),
+        ] {
+            assert!(!source.contains(call), "{name}");
+        }
+    }
 
     /// The words are set in a font that has one width for every character, whatever the machine
     /// has to give: the system's, a family that exists, a family that does not.
