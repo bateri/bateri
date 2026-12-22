@@ -1477,9 +1477,8 @@ tab_position = "top"
   the window: the title row goes, the traffic lights sit at the head of the
   column and the panes start at the window's top. A row is a tab's chip stood
   upright — its icon, its title, an × on the right when the pointer is over it
-  (⌘1–9 takes the place while ⌘ is held), a marked remote host's mark as a
-  stripe at the left edge — and the same tick, dot, transfer fill and summary
-  card, the card opening to the right of the row. The column's head holds,
+  (⌘1–9 takes the place while ⌘ is held) — and the same tick, dot, transfer
+  fill and summary card, the card opening to the right of the row. The column's head holds,
   beside the traffic lights, the sidebar button and, at its right end, New
   Tab — plain glyphs that take a face only under the pointer — and the ⚠ of a
   settings problem stands in the column's bottom-left corner; a list longer
@@ -2623,9 +2622,9 @@ command line of a program running as root, so a script run with `sudo`
   pattern is the host without its `user@`, or a Kubernetes context's whole
   name. Comments and the array's formatting are not touched; if the file
   cannot be parsed or the list is broken, nothing is written.
-- A marked remote host's tab carries a small dot in the mark's color next to
-  its title while the tab bar is visible (a stripe at the left edge of its row
-  with the tabs at the side); an unmarked remote tab has no dot. A database
+- A marked remote host's tab says the host's name in the mark's color. Where
+  the title has no host in it (the tab has a name you gave it, or a program
+  titles it) a small dot in that color sits on the tab's icon. A database
   client's or a context's mark shows in its guide and the dock's top line
   only.
 - It takes effect the moment you save, even while ssh, a database client or

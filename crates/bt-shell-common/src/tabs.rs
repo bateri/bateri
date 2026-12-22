@@ -1759,8 +1759,6 @@ pub struct Row {
     /// The ⌘ hint's box: it is right-aligned in it, and the title ends where it starts while the
     /// hint (or the `×`) shows.
     pub key: Span,
-    /// The vertical stripe of a marked host, on the row's left edge.
-    pub host_mark: Rect,
 }
 
 impl Row {
@@ -1795,7 +1793,6 @@ impl Row {
                 CLOSE_SIDE,
             ),
             key: Span::new(width - inset - CHIP_PAD, CHIP_PAD),
-            host_mark: Rect::new(2.0, 7.0, 2.5, TAB_HEIGHT - 14.0),
         }
     }
 
@@ -6101,11 +6098,6 @@ mod tests {
             title_row(169.5, 500.0, Some(22.0)).2,
             long.title.width,
             "the strip's title and the column's take the same room"
-        );
-        assert_eq!(row.host_mark, Rect::new(2.0, 7.0, 2.5, 16.0));
-        assert!(
-            row.host_mark.x + row.host_mark.width < ROW_LEAD,
-            "the stripe stops short of the icon"
         );
         // The name field takes the longest title's place, beside the lead: the same ends.
         assert_eq!(

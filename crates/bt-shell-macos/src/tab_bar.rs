@@ -51,8 +51,9 @@
 //! today's title bar and shows none of it): left of the title one
 //! indicator, the most urgent of the tab's signals (`tabs::indicator`) — a
 //! question waiting, a running command's ring, a tick or a dot for a
-//! command that ended while the tab was away, a transfer's arrow; a marked
-//! host's colour as a line along its top; a transfer's progress as its
+//! command that ended while the tab was away, a transfer's arrow; a
+//! server's colour in its name at the title's end, or as a dot on the icon
+//! ([`Label::server_dot`]); how far a transfer or a program's work is as its
 //! ground filling from the left ([`TransferFill`]) — and, when it is over, the
 //! ground running to the end, resting and fading away, a tick or a dot left
 //! on the tab if the user was elsewhere. Between two quiet tabs a separator
@@ -247,8 +248,8 @@ const SINGLE_TEXT: f64 = 13.0;
 const HINT_TEXT: f64 = 11.0;
 const CARD_TEXT: f64 = 11.5;
 
-/// The host line along a chip's top and the dwell line under it (the design's 2 pt), and a
-/// separator's height between two quiet tabs.
+/// The dwell line along a chip's bottom (the design's 2 pt), and a separator's height between two
+/// quiet tabs.
 const LINE: f64 = 2.0;
 const SEPARATOR_HEIGHT: f64 = 16.0;
 
@@ -3094,93 +3095,9 @@ fn paint(layer: &CALayer, side: f64, scale: f64, draw: impl Fn() + 'static) {
     paint_in(layer, NSSize::new(side, side), scale, move |_| draw());
 }
 
-// ─── A chip's top and bottom lines ───────────────────────────────────────
-
-/// What a chip's lines show ([`ChipLines`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Lines {
-    /// A marked host's colour along the top; `None` for an unmarked host.
-    top: Option<u32>,
-    /// The same colour as a vertical stripe on the left edge, which is where a side row wears it.
-    left: Option<u32>,
-}
-
-/// Where a 2 pt line runs along a `width` chip: inside its rounded corners.
+/// Where the 2 pt dwell line runs along a `width` chip: inside its rounded corners.
 fn line_span(width: f64) -> (f64, f64) {
     (ROW_RADIUS, (width - 2.0 * ROW_RADIUS).max(0.0))
-}
-
-pub(crate) struct LinesIvars {
-    lines: Cell<Lines>,
-}
-
-define_class!(
-    // SAFETY: NSView is designed for subclassing; ChipLines implements no
-    // `Drop` and is born with `initWithFrame:`.
-    #[unsafe(super(NSView))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "BateriTabLines"]
-    #[ivars = LinesIvars]
-    pub(crate) struct ChipLines;
-
-    unsafe impl NSObjectProtocol for ChipLines {}
-
-    impl ChipLines {
-        #[unsafe(method(isFlipped))]
-        fn is_flipped(&self) -> bool {
-            true
-        }
-
-        #[unsafe(method_id(hitTest:))]
-        fn hit_test(&self, _point: NSPoint) -> Option<Retained<NSView>> {
-            None
-        }
-
-        /// The host's line along the top, or its stripe down the left edge in a side row — above
-        /// the chip's faces, so a light theme's white face does not cover it.
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: NSRect) {
-            let Lines { top, left } = self.ivars().lines.get();
-            let (x, width) = line_span(self.bounds().size.width);
-            if let Some(rgb) = top {
-                rounded(
-                    NSRect::new(NSPoint::new(x, 0.0), NSSize::new(width, LINE)),
-                    LINE / 2.0,
-                    Tint::of(rgb, 1.0),
-                    None,
-                );
-            }
-            if let Some(rgb) = left {
-                let stripe = tabs::Row::of(self.bounds().size.width, None, 0.0, false).host_mark;
-                rounded(
-                    NSRect::new(
-                        NSPoint::new(stripe.x, stripe.y),
-                        NSSize::new(stripe.width, stripe.height),
-                    ),
-                    stripe.width / 2.0,
-                    Tint::of(rgb, 1.0),
-                    None,
-                );
-            }
-        }
-    }
-);
-
-impl ChipLines {
-    fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(LinesIvars {
-            lines: Cell::new(Lines::default()),
-        });
-        // SAFETY: `initWithFrame:` is NSView's designated initializer and the
-        // ivars are set.
-        unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
-    }
-
-    fn set(&self, lines: Lines) {
-        if self.ivars().lines.replace(lines) != lines {
-            self.setNeedsDisplay(true);
-        }
-    }
 }
 
 // ─── A chip: one tab ──────────────────────────────────────────────────────
@@ -3216,8 +3133,6 @@ pub(crate) struct ChipIvars {
     /// How much of the title's end is its place (`Look::place_len`) and the colour it says it in
     /// (`Look::server_tone`), as they were last written.
     place_len: Cell<(usize, Option<u32>)>,
-    /// The host's line along the top.
-    lines: Retained<ChipLines>,
     /// The indicator, left of the title.
     glyph: Retained<Glyph>,
     title: tab_title::Title,
@@ -3378,7 +3293,6 @@ impl Chip {
         let hover = ChipFace::new(mtm, Face::Hovered);
         let pick = ChipFace::new(mtm, Face::Picked);
         let face = ChipFace::new(mtm, Face::Selected);
-        let lines = ChipLines::new(mtm);
         let fill_view = TransferFill::new(mtm, ROW_RADIUS, false);
         let glyph = Glyph::new(mtm);
         let title = tab_title::Title::new(mtm, NSTextAlignment::Center);
@@ -3401,7 +3315,6 @@ impl Chip {
             fill: fill_view.clone(),
             glowing: Cell::new(false),
             place_len: Cell::new((0, None)),
-            lines: lines.clone(),
             glyph: glyph.clone(),
             title,
             hint: hint.clone(),
@@ -3421,7 +3334,6 @@ impl Chip {
             &**pick,
             &**face,
             &**fill_view,
-            &**lines,
             &**agents,
         ] {
             view.setAutoresizingMask(resizing);
@@ -3430,7 +3342,6 @@ impl Chip {
         this.addSubview(&pick);
         this.addSubview(&face);
         this.addSubview(&fill_view);
-        this.addSubview(&lines);
         this.addSubview(&glyph);
         this.addSubview(this.ivars().title.view());
         this.addSubview(&hint);
@@ -3455,17 +3366,16 @@ impl Chip {
         self.ivars().tab.get()
     }
 
-    /// The parts that fill the whole chip: the hover's and a pick's faces, the transfer's fill, the
-    /// lines and an agent's lines in the column. They are given the chip's size wherever it gets a
+    /// The parts that fill the whole chip: the hover's and a pick's faces, the transfer's fill and
+    /// an agent's lines in the column. They are given the chip's size wherever it gets a
     /// new one ([`Self::set`]): at once with it, or along its slide. The selected face goes with
     /// them and reaches further ([`FACE_ROOM`]).
-    fn parts(&self) -> [Retained<NSView>; 5] {
+    fn parts(&self) -> [Retained<NSView>; 4] {
         let iv = self.ivars();
         [
             Retained::into_super(iv.hover.clone()),
             Retained::into_super(iv.pick.clone()),
             Retained::into_super(iv.fill.clone()),
-            Retained::into_super(iv.lines.clone()),
             Retained::into_super(iv.agents.clone()),
         ]
     }
@@ -3584,7 +3494,6 @@ impl Chip {
             turn,
             down,
             style,
-            lines,
             fill,
             glowing,
             reduce,
@@ -3600,6 +3509,7 @@ impl Chip {
             place_len,
             view,
             server_tone,
+            server_dot,
             server,
         } = look;
         let (style, side) = (*style, *side);
@@ -3615,10 +3525,8 @@ impl Chip {
         let picked = *picked && !single;
         let ghost = *ghost && !single;
         let glowing = *glowing && !single;
-        // The one-tab form is today's title bar: no indicator, no lines, no
-        // hint — the icon stays, it says what the window runs.
+        // The one-tab form is today's title bar: no indicator and no hint — the icon stays, it says what the window runs.
         let indicator = indicator.filter(|_| !single);
-        let lines = if single { Lines::default() } else { *lines };
         let hint = hint.as_deref().filter(|_| !single);
         let iv = self.ivars();
         // Every field is written whatever came before it: `|`, not `||`.
@@ -3634,7 +3542,7 @@ impl Chip {
         // hint) leaves it to arrive rather than snapping it.
         let moved = iv.target.replace(frame) != frame;
         // Whether the chip was put at `frame` at once in this call: then its
-        // parts (faces, fill, lines) are sized to it here, at once too.
+        // parts (faces, fill) are sized to it here, at once too.
         let placed = match slide {
             Some(secs) if fresh => {
                 self.setFrame(frame);
@@ -3699,7 +3607,6 @@ impl Chip {
         if iv.ghost.replace(ghost) != ghost {
             self.setAlphaValue(if ghost { GHOST_ALPHA } else { 1.0 });
         }
-        iv.lines.set(lines);
         if single {
             iv.fill.reset();
         } else {
@@ -3817,8 +3724,7 @@ impl Chip {
             .map(|emblem| GlyphLook {
                 emblem,
                 style,
-                // A server's mark on the tile says it already; a program's does not.
-                dot: server_tone.filter(|_| emblem.kind != ProgramKind::Remote),
+                dot: *server_dot,
                 indicator,
                 down: *down,
             });
@@ -3933,9 +3839,10 @@ struct Look<'a> {
     place_len: usize,
     /// The title's end is what a program's view shows (`Label::view`).
     view: bool,
-    /// The server's colour, where the tab stands on one: its name in the title and the dot on a
-    /// program's tile.
+    /// The server's colour, where the tab stands on one: its name in the title has it.
     server_tone: Option<u32>,
+    /// That colour as a dot on the icon, where the title does not say it ([`Label::server_dot`]).
+    server_dot: Option<u32>,
     /// The server the tab stands on (`Label::server`), which a title may not name.
     server: Option<&'a str>,
     /// What the icon before the title is of; `None` while the tab is being named.
@@ -3947,7 +3854,6 @@ struct Look<'a> {
     down: bool,
     /// How icons are drawn now (the settings).
     style: IconStyle,
-    lines: Lines,
     /// How far its transfer is, `0..=1`: its ground fills to there; `None` when none flows.
     fill: Option<f64>,
     /// Its ground is the transfer's fill now — it flows or its end rests ([`TransferFill::lit`]): the
@@ -4025,16 +3931,15 @@ impl Seen {
             ghost,
             side,
         } = standing;
-        let mark = (label.mark != HostMark::None).then(|| self.theme.mark_rgb(label.mark));
+        // A notice after the title leaves its end no place of the title's.
+        let place_len = if noticed { 0 } else { label.place_len };
+        let tone = self.theme.mark_rgb(label.mark);
         Look {
             title,
-            // A notice after the title leaves its end no place of the title's.
-            place_len: if noticed { 0 } else { label.place_len },
+            place_len,
             view: label.view,
-            server_tone: label
-                .server
-                .as_ref()
-                .map(|_| self.theme.mark_rgb(label.mark)),
+            server_tone: label.server.as_ref().map(|_| tone),
+            server_dot: label.server_dot(place_len).then_some(tone),
             server: label.server.as_deref(),
             emblem: (!naming || side).then_some(label.emblem),
             indicator: label.indicator.filter(|_| !naming || side),
@@ -4044,17 +3949,6 @@ impl Seen {
                 .and_then(|elapsed| tabs::ring_turn(elapsed, self.reduce, self.style.running)),
             down: label.upload.is_some_and(|upload| upload.down),
             style: self.style,
-            lines: if side {
-                Lines {
-                    top: None,
-                    left: mark,
-                }
-            } else {
-                Lines {
-                    top: mark,
-                    left: None,
-                }
-            },
             fill: label.fill(),
             glowing,
             reduce: self.reduce,
@@ -5476,6 +5370,17 @@ impl Label {
         self.upload
             .map(|upload| upload.fraction)
             .or_else(|| self.work.map(|percent| f64::from(percent) / 100.0))
+    }
+
+    /// Whether its icon wears the server's colour as a dot. A program's icon on a server does: it
+    /// says nothing of the server itself. The server's own mark says it is one, so it wears the dot
+    /// only for a marked host whose colour the title does not carry, `place_len` of whose end is
+    /// the server's name: a tab with a name of its own, or one a program titles. A marked host is
+    /// never without its colour.
+    fn server_dot(&self, place_len: usize) -> bool {
+        let own_mark = self.emblem.kind == ProgramKind::Remote && self.emblem.face.is_none();
+        let named = place_len > 0 && !self.view;
+        self.server.is_some() && (!own_mark || (self.mark != HostMark::None && !named))
     }
 
     /// The percentage said beside its indicator (`tabs::percent_of`).
@@ -8822,7 +8727,7 @@ mod tests {
     use crate::program::identity::{Agent, Kind as ProgramKind};
     use crate::split::Rect;
     use crate::tabs::{self, Indicator, Tone};
-    use bt_core::{IconColors, TabRunning, Theme};
+    use bt_core::{HostMark, IconColors, TabRunning, Theme};
     use objc2_app_kit::NSEventModifierFlags;
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
@@ -9226,9 +9131,9 @@ mod tests {
         );
     }
 
-    /// The lines run inside a chip's rounded corners and never go negative.
+    /// The dwell line runs inside a chip's rounded corners and never goes negative.
     #[test]
-    fn a_chips_lines_stay_inside_its_corners() {
+    fn a_chips_line_stays_inside_its_corners() {
         assert_eq!(line_span(184.0), (ROW_RADIUS, 184.0 - 2.0 * ROW_RADIUS));
         assert_eq!(line_span(4.0).1, 0.0);
     }
@@ -9592,6 +9497,38 @@ mod tests {
         assert_eq!((sends.fill(), sends.percent()), (Some(0.07), Some(7)));
     }
 
+    /// A marked host's colour is always on its tab once: in the server's name at the title's end, or
+    /// as a dot on the icon where the title has no server in it.
+    #[test]
+    fn a_marked_hosts_colour_is_in_its_name_or_on_the_icon() {
+        let on = |kind, mark| Label {
+            server: Some("prod".to_owned()),
+            emblem: Emblem {
+                kind,
+                edges: 0,
+                face: None,
+            },
+            mark,
+            ..row(1)
+        };
+        let shell = on(ProgramKind::Remote, HostMark::Production);
+        assert!(!shell.server_dot(4), "`zsh prod`: the name has the colour");
+        assert!(shell.server_dot(0), "the tab has a name of its own");
+        let plain = on(ProgramKind::Remote, HostMark::None);
+        assert!(
+            !plain.server_dot(0),
+            "an unmarked host has no colour to say, and the icon is the server's"
+        );
+        let claude = on(ProgramKind::Agent(Agent::ClaudeCode), HostMark::None);
+        assert!(claude.server_dot(0), "a program's icon says no server");
+        let view = Label {
+            view: true,
+            ..on(ProgramKind::Remote, HostMark::Production)
+        };
+        assert!(view.server_dot(6), "what a view shows is no server's name");
+        assert!(!row(1).server_dot(0), "a tab on this computer");
+    }
+
     /// The picks live with the tab on screen they were made from: another tab on screen, a mode
     /// without a column, a tab no longer listed, or what is left being the tab on screen alone
     /// ends them; otherwise what is listed stays.
@@ -9696,7 +9633,7 @@ mod tests {
         }
     }
 
-    /// A sliding chip takes its faces, fill and lines to its new size in the same animation, and
+    /// A sliding chip takes its faces and fill to its new size in the same animation, and
     /// a chip put at once sizes them at once: the parts are never left to AppKit's autoresizing,
     /// which a slide cut short by another one (a tab opened and closed within it) leaves at a
     /// wrong size that no later layout corrects — the selected face then ran over the next tab.
@@ -9747,7 +9684,7 @@ mod tests {
                 && source.contains("face.animator().setFrame(selected_frame(whole));"),
             "the selected face goes with them, its room round it"
         );
-        for part in ["hover", "pick", "fill", "lines", "agents"] {
+        for part in ["hover", "pick", "fill", "agents"] {
             assert!(
                 parts.contains(&format!("iv.{part}.clone()")),
                 "{part} fills the chip and is one of its parts"
